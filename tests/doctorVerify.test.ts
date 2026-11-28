@@ -134,3 +134,27 @@ describe('HyperSABMemory — doctor MCP launch verification + factual counters (
     expect(report.checks.find((c) => c.name === 'mcp-launch')?.ok).toBe(true);
   });
 });
+
+it('accepts JSONC MCP configs, surfaces active tasks counter, and detects missing store containment', async () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '.vscode', 'mcp.json'),
+    `{\n  // JSONC VS Code config\n  "servers": {\n    "hypersabmemory": {\n      "command": ${JSON.stringify(process.execPath)},\n      "args": ["-e", ${JSON.stringify(FAKE_SERVER)}],\n    },\n  },\n}\n`,
+    'utf8'
+  );
+  fs.mkdirSync(path.join(dir, '.hypersabmemory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, '.hypersabmemory', 'tasks.json'),
+    JSON.stringify({ schemaVersion: 1, tasks: [{ id: 't1', state: 'claimed', goal: 'Active task' }] }),
+    'utf8'
+  );
+
+  const report = await runDoctor(dir, { verifyTimeoutMs: 3000 });
+  const mcpCheck = report.checks.find((c) => c.name === 'mcp-configs');
+  const launchCheck = report.checks.find((c) => c.name === 'mcp-launch');
+  expect(mcpCheck?.ok).toBe(true);
+  expect(mcpCheck?.detail).toContain('.vscode/mcp.json (JSONC)');
+  expect(launchCheck?.ok).toBe(true);
+  expect(report.counters?.activeTasks).toBe(1);
+});

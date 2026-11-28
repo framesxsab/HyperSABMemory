@@ -118,4 +118,30 @@ describe('HyperSABMemory — remove command (H1)', () => {
     const payload = JSON.parse(fs.readFileSync(claudeJson, 'utf-8')) as { instructions?: string };
     expect(payload.instructions === undefined || !payload.instructions.includes('HYPERSABMEMORY:START')).toBe(true);
   });
+
+  it('removes empty generated untracked rule files and preserves JSONC comments in MCP configs', () => {
+    const dir = tmpDir();
+    fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.vscode', 'mcp.json'),
+      `{\n  // Keep this comment\n  "servers": {\n    "other": { "command": "npx", "args": ["other"], },\n  },\n}\n`,
+      'utf8'
+    );
+
+    const memory = new TemporalMemoryEngine(dir);
+    memory.remember('architecture', 'Clean uninstall check');
+    new UniversalAdaptersEngine(dir).syncAllAdapters({ contextBlock: memory.getContextBlock() });
+    new McpAccessEngine(dir).connect();
+
+    const result = removeInjection(dir);
+    expect(fs.existsSync(path.join(dir, 'CLAUDE.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.windsurfrules'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.agents', 'skills', 'hypersabmemory', 'SKILL.md'))).toBe(false);
+    expect(result.removedFiles.some((f) => f.endsWith('CLAUDE.md'))).toBe(true);
+
+    const vscodeAfter = fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8');
+    expect(vscodeAfter).toContain('// Keep this comment');
+    expect(vscodeAfter).not.toContain('hypersabmemory');
+    expect(vscodeAfter).toContain('"other"');
+  });
 });

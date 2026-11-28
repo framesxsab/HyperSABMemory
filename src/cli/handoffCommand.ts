@@ -6,15 +6,17 @@
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { readStoreRecords } from './cliUtils.js';
+import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
+import type { TaskRecord } from '../memory/taskLedger.js';
 
 const execFileAsync = promisify(execFile);
 
 const TOKEN_BUDGET = 600;
 const FACT_LIMIT = 8;
+const TASK_LIMIT = 4;
 const NEXT_STEP_LIMIT = 6;
 const CHECKPOINT_LIMIT = 5;
 
@@ -83,8 +85,26 @@ function topFacts(records: MemoryRecord[]): MemoryRecord[] {
     .slice(0, FACT_LIMIT);
 }
 
-function openNextSteps(records: MemoryRecord[]): string[] {
+function topActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
+  return [...tasks]
+    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id))
+    .slice(0, TASK_LIMIT);
+}
+
+function formatTaskLine(task: TaskRecord): string {
+  const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+  const owner = task.owner ? ` (${task.owner})` : '';
+  const summary = task.summary?.trim() ? ` — ${task.summary.trim()}` : '';
+  return `- [${task.state}${owner}] ${shortId}: ${task.goal}${summary}`;
+}
+
+function openNextSteps(records: MemoryRecord[], tasks: TaskRecord[]): string[] {
   const steps = new Set<string>();
+  for (const task of tasks) {
+    const step = task.nextAction?.trim();
+    if (step) steps.add(step);
+    if (steps.size >= NEXT_STEP_LIMIT) return Array.from(steps);
+  }
   for (const record of records.filter(isActive)) {
     const step = record.nextSteps?.trim();
     if (step) steps.add(step);
@@ -95,15 +115,20 @@ function openNextSteps(records: MemoryRecord[]): string[] {
 
 async function buildForwardBrief(workspaceDir: string): Promise<string> {
   const records = readStoreRecords(workspaceDir);
+  const activeTasks = topActiveTasks(readActiveTasks(workspaceDir));
   const [focus, checkpoints] = await Promise.all([
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
   ]);
   const facts = topFacts(records);
-  const nextSteps = openNextSteps(records);
+  const nextSteps = openNextSteps(records, activeTasks);
 
   const lines: string[] = ['# HyperSABMemory Handoff', '', '## Active focus'];
   lines.push(...(focus.length > 0 ? focus : ['- no git state captured']));
+  if (activeTasks.length > 0) {
+    lines.push('', '## Active tasks');
+    lines.push(...activeTasks.map(formatTaskLine));
+  }
   lines.push('', '## Top active facts');
   lines.push(...(facts.length > 0
     ? facts.map((r) => `- [${r.category}] ${r.content}`)
@@ -121,6 +146,7 @@ async function buildForwardBrief(workspaceDir: string): Promise<string> {
 async function buildStoryBrief(workspaceDir: string): Promise<string> {
   const today = new Date().toISOString().slice(0, 10);
   const records = readStoreRecords(workspaceDir);
+  const activeTasks = readActiveTasks(workspaceDir);
   const learnedToday = records.filter((r) => r.timestamp?.slice(0, 10) === today).length;
   const forgottenToday = records.filter(
     (r) => r.status === 'forgotten' && r.invalidAt?.slice(0, 10) === today
@@ -138,7 +164,8 @@ async function buildStoryBrief(workspaceDir: string): Promise<string> {
     `- Facts learned today: ${learnedToday}`,
     `- Facts forgotten today: ${forgottenToday}`,
     `- Checkpoints recorded: ${checkpoints}`,
-    `- Graph nodes mapped: ${graphNodes}`
+    `- Graph nodes mapped: ${graphNodes}`,
+    ...(activeTasks.length > 0 ? [`- Active tasks open: ${activeTasks.length}`] : [])
   ];
 
   return TokenCompressor.compressText(lines.join('\n'), TOKEN_BUDGET);

@@ -19,9 +19,9 @@ import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { OneShotSetupEngine, printSetupOutcome } from './oneShotSetup.js';
 import { DashboardServer } from '../server/dashboardServer.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
-import { McpAccessEngine, MCP_TOOL_FLOW } from '../harness/mcpAccess.js';
+import { inspectMcpConfigFile, McpAccessEngine, MCP_HOST_TARGETS, MCP_TOOL_FLOW } from '../harness/mcpAccess.js';
 import { getPackageVersion } from '../version.js';
-import { parseIntervalMinutes } from './cliUtils.js';
+import { parseIntervalMinutes, readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { registerMemoryCommands } from './memoryCommands.js';
 import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
@@ -75,12 +75,14 @@ program
   .description('One-shot setup: Installs IDE adapters, local memory, MCP access, and project context')
   .option('--checkpoint', 'Create an initial local Git checkpoint during setup')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
+  .option('--mcp-only', 'Wire MCP configs and local store without creating IDE instruction/rule files', false)
   .action(async (options) => {
     console.log(picocolors.cyan('\n[HyperSABMemory :: One-Shot Setup] Deploying complete ecosystem...'));
     const setupEngine = new OneShotSetupEngine(process.cwd());
     const result = await setupEngine.executeSetup({
       checkpoint: options.checkpoint === true,
-      injectTracked: options.injectTracked === true
+      injectTracked: options.injectTracked === true,
+      mcpOnly: options.mcpOnly === true
     });
     printSetupOutcome(result);
     if (!result.success) process.exitCode = 1;
@@ -287,22 +289,36 @@ program
   .description('Show whether MCP access files exist and which tools agents can call')
   .action(() => {
     const root = process.cwd();
-    const checks = [
-      path.join(root, '.cursor', 'mcp.json'),
-      path.join(root, '.mcp.json'),
-      path.join(root, '.vscode', 'mcp.json')
-    ];
+    let anyUnwired = false;
     console.log(picocolors.cyan('\nHyperSABMemory access status\n'));
-    for (const file of checks) {
-      const ok = fs.existsSync(file);
-      const mark = ok ? picocolors.green('✔') : picocolors.yellow('○');
-      console.log(`  ${mark} ${path.relative(root, file) || file}`);
+    for (const target of MCP_HOST_TARGETS) {
+      const inspection = inspectMcpConfigFile(root, target.file, target.key);
+      if (!inspection.exists) {
+        anyUnwired = true;
+        console.log(`  ${picocolors.yellow('○')} ${target.file} (missing)`);
+      } else if (!inspection.valid) {
+        anyUnwired = true;
+        console.log(`  ${picocolors.red('✘')} ${target.file} (${inspection.error ?? 'invalid'})`);
+      } else if (inspection.hasHypersabmemory) {
+        const tag = inspection.isJsonc ? ' (wired, JSONC)' : ' (wired)';
+        console.log(`  ${picocolors.green('✔')} ${target.file}${tag}`);
+      } else {
+        anyUnwired = true;
+        console.log(`  ${picocolors.yellow('○')} ${target.file} (exists, hypersabmemory not configured)`);
+      }
     }
+    const activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
+    const activeTasks = readActiveTasks(root).length;
+    console.log(picocolors.cyan(`\nLocal store: ${activeRecords} active memory record(s), ${activeTasks} active task(s)`));
     console.log(picocolors.cyan('\nAgent tools:'));
     for (const tool of MCP_TOOL_FLOW) {
       console.log(picocolors.gray(`  ${tool}`));
     }
-    console.log(picocolors.cyan('\nIf a file is missing, run `npx hypersabmemory connect` then reload the IDE.\n'));
+    if (anyUnwired) {
+      console.log(picocolors.cyan('\nIf a host is unwired, run `npx hypersabmemory connect` (or `setup --mcp-only`) then run `hypersabmemory doctor` and reload the IDE.\n'));
+    } else {
+      console.log(picocolors.cyan('\nRun `hypersabmemory doctor` to test the live MCP handshake.\n'));
+    }
   });
 
 // Command: eval
@@ -414,6 +430,9 @@ program
       const counters = report.counters;
       console.log(picocolors.cyan('\nMeasured counters:'));
       console.log(`  memory records: ${counters.activeRecords} active / ${counters.forgottenRecords} forgotten`);
+      if (typeof counters.activeTasks === 'number') {
+        console.log(`  active tasks: ${counters.activeTasks}`);
+      }
       console.log(`  checkpoint commits: ${counters.checkpointCommits ?? 'unknown (not a git repo)'}`);
       if (counters.lastRollbackHash) {
         console.log(`  last rollback: ${counters.lastRollbackHash} (safety checkpoint)`);

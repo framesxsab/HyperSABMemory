@@ -3,12 +3,12 @@ import { promisify } from 'util';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import type { McpLaunch } from '../harness/mcpAccess.js';
+import { inspectMcpConfigFile, MCP_HOST_TARGETS, type McpLaunch } from '../harness/mcpAccess.js';
 import { resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { estimateNaiveCorpusTokens } from '../eval/tokenEfficiency.js';
 import { buildContextBlock } from '../memory/contextBlock.js';
-import { readStoreRecords } from './cliUtils.js';
+import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +27,7 @@ export interface DoctorReport {
 export interface DoctorCounters {
   activeRecords: number;
   forgottenRecords: number;
+  activeTasks?: number;
   checkpointCommits: number | null;
   lastRollbackHash?: string;
   estTokensSavedPct?: number;
@@ -71,6 +72,28 @@ async function checkInsideWorkTree(cwd: string): Promise<DoctorCheck> {
   }
 }
 
+async function checkStoreContainment(cwd: string): Promise<DoctorCheck> {
+  const storeDir = path.join(cwd, '.hypersabmemory');
+  if (!fs.existsSync(storeDir)) {
+    return { name: 'store-containment', ok: true, detail: 'no .hypersabmemory/ directory yet' };
+  }
+  const verified = await resolveVerifiedGitWorktree(cwd);
+  if (verified.status !== 'valid') {
+    return { name: 'store-containment', ok: true, detail: 'skipped outside valid git worktree' };
+  }
+  const excludePath = path.join(verified.worktree.commonDir, 'info', 'exclude');
+  const excludeText = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf-8') : '';
+  const excluded = excludeText.split(/\r?\n/).some((line) => line.trim() === '.hypersabmemory/' || line.trim() === '.hypersabmemory');
+  if (!excluded) {
+    return {
+      name: 'store-containment',
+      ok: false,
+      detail: '.hypersabmemory/ is missing from .git/info/exclude — run setup to prevent accidental commits'
+    };
+  }
+  return { name: 'store-containment', ok: true, detail: '.hypersabmemory/ excluded in git info/exclude' };
+}
+
 function checkStoreParseable(cwd: string): DoctorCheck {
   const storePath = path.join(cwd, '.hypersabmemory', 'memory_store.json');
   if (!fs.existsSync(storePath)) {
@@ -86,49 +109,46 @@ function checkStoreParseable(cwd: string): DoctorCheck {
 }
 
 function checkMcpConfigs(cwd: string): DoctorCheck {
-  const candidates = ['.cursor/mcp.json', '.mcp.json', '.vscode/mcp.json'];
-  const present: string[] = [];
+  const wired: string[] = [];
+  const presentWithoutEntry: string[] = [];
   const corrupt: string[] = [];
-  for (const candidate of candidates) {
-    const full = path.join(cwd, candidate);
-    if (!fs.existsSync(full)) continue;
-    try {
-      JSON.parse(fs.readFileSync(full, 'utf-8'));
-      present.push(candidate);
-    } catch {
-      corrupt.push(candidate);
+  for (const target of MCP_HOST_TARGETS) {
+    const inspection = inspectMcpConfigFile(cwd, target.file, target.key);
+    if (!inspection.exists) continue;
+    if (!inspection.valid) {
+      corrupt.push(target.file);
+    } else if (inspection.hasHypersabmemory) {
+      wired.push(inspection.isJsonc ? `${target.file} (JSONC)` : target.file);
+    } else {
+      presentWithoutEntry.push(target.file);
     }
   }
   if (corrupt.length > 0) {
     return { name: 'mcp-configs', ok: false, detail: `unparseable: ${corrupt.join(', ')}` };
   }
+  if (wired.length > 0) {
+    const extra = presentWithoutEntry.length > 0 ? ` (missing entry in: ${presentWithoutEntry.join(', ')})` : '';
+    return { name: 'mcp-configs', ok: true, detail: `${wired.join(', ')}${extra}` };
+  }
+  if (presentWithoutEntry.length > 0) {
+    return {
+      name: 'mcp-configs',
+      ok: true,
+      detail: `${presentWithoutEntry.join(', ')} present without hypersabmemory — run connect or setup --mcp-only`
+    };
+  }
   return {
     name: 'mcp-configs',
     ok: true,
-    detail: present.length > 0 ? present.join(', ') : 'none yet — run `npx hypersabmemory connect`'
+    detail: 'none yet — run `npx hypersabmemory connect` or `npx hypersabmemory setup --mcp-only`'
   };
 }
 
 function readConfiguredLaunch(cwd: string): McpLaunch | null {
-  const candidates: Array<{ file: string; key: 'mcpServers' | 'servers' }> = [
-    { file: '.cursor/mcp.json', key: 'mcpServers' },
-    { file: '.mcp.json', key: 'mcpServers' },
-    { file: '.vscode/mcp.json', key: 'servers' }
-  ];
-  for (const candidate of candidates) {
-    const abs = path.join(cwd, candidate.file);
-    if (!fs.existsSync(abs)) continue;
-    try {
-      const payload = JSON.parse(fs.readFileSync(abs, 'utf-8')) as Record<string, unknown>;
-      const bucket = payload[candidate.key];
-      if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
-      const entry = (bucket as Record<string, unknown>).hypersabmemory;
-      if (!entry || typeof entry !== 'object') continue;
-      const record = entry as Record<string, unknown>;
-      if (typeof record.command !== 'string' || !Array.isArray(record.args)) continue;
-      return { command: record.command, args: record.args.map(String) };
-    } catch {
-      continue; // corrupt configs are already reported by checkMcpConfigs
+  for (const target of MCP_HOST_TARGETS) {
+    const inspection = inspectMcpConfigFile(cwd, target.file, target.key);
+    if (inspection.valid && inspection.launch) {
+      return inspection.launch;
     }
   }
   return null;
@@ -222,9 +242,11 @@ export function verifyMcpLaunch(cwd: string, timeoutMs: number = 5000): Promise<
 async function collectCounters(cwd: string): Promise<DoctorCounters> {
   const records = readStoreRecords(cwd);
   const active = records.filter((record) => (record.status ?? 'active') === 'active');
+  const activeTasks = readActiveTasks(cwd);
   const counters: DoctorCounters = {
     activeRecords: active.length,
     forgottenRecords: records.filter((record) => record.status === 'forgotten').length,
+    ...(activeTasks.length > 0 ? { activeTasks: activeTasks.length } : {}),
     checkpointCommits: null
   };
 
@@ -279,6 +301,7 @@ export async function runDoctor(cwd: string = process.cwd(), options: DoctorOpti
   const checks: DoctorCheck[] = [
     await checkGitOnPath(),
     await checkInsideWorkTree(cwd),
+    await checkStoreContainment(cwd),
     {
       name: 'checkpoint-scope',
       ok: true,

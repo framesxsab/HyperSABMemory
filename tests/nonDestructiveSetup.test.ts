@@ -171,4 +171,37 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     expect(updated).toContain('Keep clean by default.');
     expect(updated).toContain('<!-- HYPERSABMEMORY:START -->');
   }, 30_000);
+
+  it('supports --mcp-only setup without creating untracked rule adapters while preserving JSONC MCP comments', async () => {
+    const dir = makeTempDir('hm-mcp-only-');
+    initRepo(dir);
+    fs.writeFileSync(path.join(dir, 'README.md'), '# Clean Repo\n', 'utf8');
+    git(dir, ['add', 'README.md']);
+    git(dir, ['commit', '-m', 'init']);
+
+    fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.vscode', 'mcp.json'),
+      `{\n  // Team MCP comment\n  "servers": {\n    "peer": { "command": "node", "args": ["peer.js"], },\n  },\n}\n`,
+      'utf8'
+    );
+
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    execFileSync(process.execPath, [cli, 'setup', '--mcp-only'], { cwd: dir, encoding: 'utf8' });
+
+    expect(fs.existsSync(path.join(dir, 'AGENTS.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'CLAUDE.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.windsurfrules'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.cursor', 'rules', 'hypersabmemory.mdc'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.cursor', 'mcp.json'))).toBe(true);
+    const vscodeText = fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8');
+    expect(vscodeText).toContain('// Team MCP comment');
+    expect(vscodeText).toContain('"hypersabmemory"');
+    expect(vscodeText).toContain('"peer"');
+
+    // status reports accurate wiring for JSONC without false positives
+    const statusOut = execFileSync(process.execPath, [cli, 'status'], { cwd: dir, encoding: 'utf8' });
+    expect(statusOut).toContain('.vscode/mcp.json (wired, JSONC)');
+  }, 30_000);
 });

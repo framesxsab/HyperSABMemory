@@ -1,0 +1,447 @@
+/**
+ * HyperSABMemory — Comment-Preserving JSONC Utilities
+ * Supports // line comments, /* block comments * /, and trailing commas in
+ * existing IDE MCP configs (.vscode/mcp.json, .cursor/mcp.json, .mcp.json)
+ * with zero external dependencies and fail-closed validation.
+ */
+
+interface JsoncEntrySpan {
+  key: string;
+  keyStart: number;
+  valueStart: number;
+  valueEnd: number;
+  commaAfter?: number;
+}
+
+interface ScannedObject {
+  openBrace: number;
+  closeBrace: number;
+  entries: JsoncEntrySpan[];
+  hasTrailingComma: boolean;
+}
+
+function stripBom(input: string): { hasBom: boolean; body: string } {
+  if (input.startsWith('\uFEFF')) {
+    return { hasBom: true, body: input.slice(1) };
+  }
+  return { hasBom: false, body: input };
+}
+
+function detectEol(text: string): string {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strips // line comments, /* block comments * /, and trailing commas before } or ]
+ * while preserving strings and failing closed on unterminated strings or block comments.
+ */
+export function stripJsoncComments(input: string): string {
+  const { body } = stripBom(input);
+  let noComments = '';
+  let inString = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    const next = body[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\r' || ch === '\n') {
+        inLineComment = false;
+        noComments += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      } else if (ch === '\r' || ch === '\n') {
+        noComments += ch;
+      }
+      continue;
+    }
+
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+
+    noComments += ch;
+  }
+
+  if (inString) {
+    throw new SyntaxError('Unterminated string literal in JSONC');
+  }
+  if (inBlockComment) {
+    throw new SyntaxError('Unterminated block comment in JSONC');
+  }
+
+  // Strip trailing commas outside strings before } or ].
+  let out = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let look = i + 1;
+      while (look < noComments.length && /\s/.test(noComments[look])) {
+        look += 1;
+      }
+      if (noComments[look] === '}' || noComments[look] === ']') {
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+export function parseJsonc<T = unknown>(input: string): T {
+  return JSON.parse(stripJsoncComments(input)) as T;
+}
+
+export function hasJsoncSyntax(input: string): boolean {
+  const { body } = stripBom(input);
+  try {
+    JSON.parse(body);
+    return false;
+  } catch {
+    parseJsonc(input);
+    return true;
+  }
+}
+
+function skipWsAndComments(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (/\s/.test(ch)) {
+      i += 1;
+    } else if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      if (i >= text.length) throw new SyntaxError('Unterminated block comment');
+      i += 2;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function scanStringEnd(text: string, quoteIdx: number): number {
+  let i = quoteIdx + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+    } else if (ch === '"') {
+      return i + 1;
+    } else {
+      i += 1;
+    }
+  }
+  throw new SyntaxError('Unterminated string literal');
+}
+
+function scanCompositeEnd(text: string, openIdx: number): number {
+  const closeChar = text[openIdx] === '{' ? '}' : ']';
+  let depth = 0;
+  let i = openIdx;
+  while (i < text.length) {
+    i = skipWsAndComments(text, i);
+    if (i >= text.length) break;
+    const ch = text[i];
+    if (ch === '"') {
+      i = scanStringEnd(text, i);
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+      i += 1;
+    } else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      i += 1;
+      if (depth === 0 && ch === closeChar) return i;
+    } else {
+      i += 1;
+    }
+  }
+  throw new SyntaxError('Unterminated JSONC object or array');
+}
+
+function scanValueSpan(text: string, start: number): { valueStart: number; valueEnd: number } {
+  const valueStart = skipWsAndComments(text, start);
+  const ch = text[valueStart];
+  if (ch === '"') return { valueStart, valueEnd: scanStringEnd(text, valueStart) };
+  if (ch === '{' || ch === '[') return { valueStart, valueEnd: scanCompositeEnd(text, valueStart) };
+  let i = valueStart;
+  while (i < text.length) {
+    const c = text[i];
+    if (/\s/.test(c) || c === ',' || c === '}' || c === ']' || (c === '/' && (text[i + 1] === '/' || text[i + 1] === '*'))) {
+      break;
+    }
+    i += 1;
+  }
+  return { valueStart, valueEnd: i };
+}
+
+function scanObject(text: string, openBrace: number): ScannedObject {
+  const entries: JsoncEntrySpan[] = [];
+  let i = skipWsAndComments(text, openBrace + 1);
+  let hasTrailingComma = false;
+
+  while (i < text.length) {
+    if (text[i] === '}') {
+      return { openBrace, closeBrace: i, entries, hasTrailingComma };
+    }
+    if (text[i] !== '"') {
+      throw new SyntaxError('Expected object property key in JSONC');
+    }
+    const keyStart = i;
+    const keyEnd = scanStringEnd(text, keyStart);
+    const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
+    const colon = skipWsAndComments(text, keyEnd);
+    if (text[colon] !== ':') {
+      throw new SyntaxError('Expected colon after key in JSONC');
+    }
+    const { valueStart, valueEnd } = scanValueSpan(text, colon + 1);
+    const afterVal = skipWsAndComments(text, valueEnd);
+    let commaAfter: number | undefined;
+    if (text[afterVal] === ',') {
+      commaAfter = afterVal;
+      i = skipWsAndComments(text, afterVal + 1);
+      hasTrailingComma = text[i] === '}';
+    } else {
+      hasTrailingComma = false;
+      i = afterVal;
+    }
+    entries.push({ key, keyStart, valueStart, valueEnd, commaAfter });
+  }
+  throw new SyntaxError('Unterminated JSONC object');
+}
+
+function lineIndentAt(text: string, pos: number): string {
+  const lineStart = Math.max(text.lastIndexOf('\n', pos - 1), text.lastIndexOf('\r', pos - 1)) + 1;
+  const match = text.slice(lineStart, pos).match(/^[ \t]*/);
+  return match?.[0] ?? '';
+}
+
+function formatIndentedValue(value: unknown, indent: string, eol: string): string {
+  return JSON.stringify(value, null, 2)
+    .split('\n')
+    .map((line, index) => (index === 0 ? line : indent + line))
+    .join(eol);
+}
+
+function insertPropertyIntoObject(
+  body: string,
+  obj: ScannedObject,
+  propKey: string,
+  propValue: unknown,
+  eol: string
+): string {
+  const baseIndent = lineIndentAt(body, obj.openBrace);
+  const propIndent = obj.entries.length > 0
+    ? lineIndentAt(body, obj.entries[obj.entries.length - 1].keyStart)
+    : baseIndent + '  ';
+
+  let updated = body;
+  let closePos = obj.closeBrace;
+
+  if (obj.entries.length > 0) {
+    const last = obj.entries[obj.entries.length - 1];
+    if (last.commaAfter === undefined) {
+      updated = updated.slice(0, last.valueEnd) + ',' + updated.slice(last.valueEnd);
+      closePos += 1;
+    }
+  }
+
+  // Insert right before the closing brace line's leading indentation when multiline.
+  let insertPos = closePos;
+  while (insertPos > obj.openBrace && (updated[insertPos - 1] === ' ' || updated[insertPos - 1] === '\t')) {
+    insertPos -= 1;
+  }
+  const precedesNewline = insertPos > obj.openBrace && (updated[insertPos - 1] === '\n' || updated[insertPos - 1] === '\r');
+  const formatted = JSON.stringify(propKey) + ': ' + formatIndentedValue(propValue, propIndent, eol) + (obj.hasTrailingComma ? ',' : '');
+
+  if (precedesNewline) {
+    return updated.slice(0, insertPos) + propIndent + formatted + eol + updated.slice(insertPos);
+  }
+  const leadingBreak = updated.slice(0, closePos).trimEnd().endsWith('{') && obj.entries.length === 0 ? '' : eol;
+  return updated.slice(0, closePos) + leadingBreak + propIndent + formatted + eol + baseIndent + updated.slice(closePos);
+}
+
+export function upsertJsoncServerEntry(
+  originalText: string,
+  bucketKey: 'mcpServers' | 'servers',
+  serverName: string,
+  entryValue: Record<string, unknown>
+): string {
+  const parsed: unknown = parseJsonc(originalText);
+  if (!isPlainObject(parsed)) {
+    throw new Error('expected a JSON object');
+  }
+  const bucket = parsed[bucketKey];
+  if (bucket !== undefined && !isPlainObject(bucket)) {
+    throw new Error(bucketKey + ' must be a JSON object');
+  }
+
+  const { hasBom, body } = stripBom(originalText);
+  const eol = detectEol(body);
+
+  let nextBody: string;
+  if (!hasJsoncSyntax(originalText)) {
+    const updated: Record<string, unknown> = {
+      ...parsed,
+      [bucketKey]: {
+        ...bucket,
+        [serverName]: entryValue
+      }
+    };
+    nextBody = JSON.stringify(updated, null, 2).replace(/\n/g, eol) + eol;
+  } else {
+    const rootOpen = skipWsAndComments(body, 0);
+    if (body[rootOpen] !== '{') {
+      throw new Error('expected a JSON object');
+    }
+    const rootObj = scanObject(body, rootOpen);
+    const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
+    if (!bucketSpan) {
+      nextBody = insertPropertyIntoObject(body, rootObj, bucketKey, { [serverName]: entryValue }, eol);
+    } else {
+      const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
+      if (body[bucketOpen] !== '{') {
+        throw new Error(bucketKey + ' must be a JSON object');
+      }
+      const bucketObj = scanObject(body, bucketOpen);
+      const existingServer = bucketObj.entries.find((entry) => entry.key === serverName);
+      if (existingServer) {
+        const indent = lineIndentAt(body, existingServer.keyStart);
+        nextBody = body.slice(0, existingServer.valueStart) + formatIndentedValue(entryValue, indent, eol) + body.slice(existingServer.valueEnd);
+      } else {
+        nextBody = insertPropertyIntoObject(body, bucketObj, serverName, entryValue, eol);
+      }
+    }
+  }
+
+  const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
+  const verified = parseJsonc<Record<string, unknown>>(finalText);
+  const verifiedBucket = verified[bucketKey];
+  if (!isPlainObject(verifiedBucket) || JSON.stringify(verifiedBucket[serverName]) !== JSON.stringify(entryValue)) {
+    throw new Error('JSONC merge failed verification');
+  }
+  return finalText;
+}
+
+export function removeJsoncServerEntry(
+  originalText: string,
+  bucketKey: 'mcpServers' | 'servers',
+  serverName: string
+): { changed: boolean; text: string } {
+  const parsed: unknown = parseJsonc(originalText);
+  if (!isPlainObject(parsed)) {
+    return { changed: false, text: originalText };
+  }
+  const bucket = parsed[bucketKey];
+  if (!isPlainObject(bucket) || !(serverName in bucket)) {
+    return { changed: false, text: originalText };
+  }
+
+  const { hasBom, body } = stripBom(originalText);
+  const eol = detectEol(body);
+
+  let nextBody: string;
+  if (!hasJsoncSyntax(originalText)) {
+    const remaining: Record<string, unknown> = { ...bucket };
+    delete remaining[serverName];
+    const updated: Record<string, unknown> = { ...parsed, [bucketKey]: remaining };
+    nextBody = JSON.stringify(updated, null, 2).replace(/\n/g, eol) + eol;
+  } else {
+    const rootOpen = skipWsAndComments(body, 0);
+    const rootObj = scanObject(body, rootOpen);
+    const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
+    if (!bucketSpan) return { changed: false, text: originalText };
+    const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
+    const bucketObj = scanObject(body, bucketOpen);
+    const idx = bucketObj.entries.findIndex((entry) => entry.key === serverName);
+    if (idx === -1) return { changed: false, text: originalText };
+    const target = bucketObj.entries[idx];
+
+    let removeStart = target.keyStart;
+    while (removeStart > 0 && (body[removeStart - 1] === ' ' || body[removeStart - 1] === '\t')) {
+      removeStart -= 1;
+    }
+    let removeEnd = target.commaAfter !== undefined ? target.commaAfter + 1 : target.valueEnd;
+    if (removeStart === 0 || body[removeStart - 1] === '\n' || body[removeStart - 1] === '\r') {
+      let after = removeEnd;
+      while (after < body.length && (body[after] === ' ' || body[after] === '\t')) after += 1;
+      if (body[after] === '\r' && body[after + 1] === '\n') removeEnd = after + 2;
+      else if (body[after] === '\n' || body[after] === '\r') removeEnd = after + 1;
+    }
+
+    nextBody = body.slice(0, removeStart) + body.slice(removeEnd);
+    if (target.commaAfter === undefined && idx > 0) {
+      const prev = bucketObj.entries[idx - 1];
+      if (prev.commaAfter !== undefined) {
+        nextBody = nextBody.slice(0, prev.commaAfter) + nextBody.slice(prev.commaAfter + 1);
+      }
+    }
+  }
+
+  const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
+  const verified = parseJsonc<Record<string, unknown>>(finalText);
+  const verifiedBucket = verified[bucketKey];
+  if (!isPlainObject(verifiedBucket) || serverName in verifiedBucket) {
+    throw new Error('JSONC entry removal failed verification');
+  }
+  return { changed: true, text: finalText };
+}

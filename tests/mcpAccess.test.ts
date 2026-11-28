@@ -226,3 +226,36 @@ it('rolls back earlier MCP file replacements and removes new directories after a
   expect(fs.readdirSync(consumer).sort()).toEqual(['.cursor']);
   expect(new McpAccessEngine(consumer).connect().written).toHaveLength(3);
 });
+
+it('merges into JSONC MCP configurations while preserving comments, trailing commas, and sibling servers', () => {
+  const consumer = makeTempDir('hm-jsonc-mcp-');
+  const vscodePath = path.join(consumer, '.vscode', 'mcp.json');
+  fs.mkdirSync(path.dirname(vscodePath), { recursive: true });
+  const initialJsonc = [
+    '{',
+    '  // Team VS Code MCP servers',
+    '  "servers": {',
+    '    /* keep peer server */',
+    '    "github": {',
+    '      "type": "stdio",',
+    '      "command": "npx",',
+    '      "args": ["-y", "@modelcontextprotocol/server-github"],',
+    '    },',
+    '  },',
+    '}',
+    ''
+  ].join('\n');
+  fs.writeFileSync(vscodePath, initialJsonc, 'utf8');
+
+  const result = new McpAccessEngine(consumer).connect();
+  expect(result.written).toContain(vscodePath);
+  const after = fs.readFileSync(vscodePath, 'utf8');
+  expect(after).toContain('// Team VS Code MCP servers');
+  expect(after).toContain('/* keep peer server */');
+
+  // Repeated connect updates idempotently and preserves comments
+  expect(new McpAccessEngine(consumer).connect().written).toContain(vscodePath);
+  const afterRepeat = fs.readFileSync(vscodePath, 'utf8');
+  expect(afterRepeat).toContain('// Team VS Code MCP servers');
+  expect(afterRepeat.match(/"hypersabmemory"/g)?.length).toBe(1);
+});

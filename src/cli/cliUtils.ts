@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
+import type { TaskRecord } from '../memory/taskLedger.js';
 
 /**
  * Parses the --interval CLI option. Returns null for anything that is not a
@@ -23,6 +24,22 @@ export function readStoreRecords(workspaceDir: string): MemoryRecord[] {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(storePath, 'utf-8'));
     return Array.isArray(parsed) ? (parsed as MemoryRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read-only peek at active tasks in .hypersabmemory/tasks.json.
+ * Returns [] when absent or unreadable; never creates files or locks.
+ */
+export function readActiveTasks(workspaceDir: string): TaskRecord[] {
+  const tasksPath = path.join(workspaceDir, '.hypersabmemory', 'tasks.json');
+  if (!fs.existsSync(tasksPath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(tasksPath, 'utf-8')) as { tasks?: unknown };
+    if (!parsed || !Array.isArray(parsed.tasks)) return [];
+    return (parsed.tasks as TaskRecord[]).filter((task) => task && task.state !== 'reported_complete');
   } catch {
     return [];
   }

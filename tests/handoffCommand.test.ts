@@ -7,6 +7,7 @@ import * as path from 'path';
 import { buildHandoffBrief } from '../src/cli/handoffCommand.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
 
 const dirs: string[] = [];
 
@@ -103,5 +104,35 @@ describe('HyperSABMemory — handoff command (F2)', () => {
     expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
     expect(story).toContain("Captain's Log");
     expect(story).toContain('Facts learned today: 0');
+    expect(fs.existsSync(path.join(dir, '.hypersabmemory'))).toBe(false);
+  });
+
+  it('includes active MCP tasks and their nextAction in the forward handoff brief without exceeding 600 tokens', async () => {
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    seedStore(dir);
+
+    const ledger = new TaskLedger(dir);
+    const task = ledger.create({
+      goal: 'Preserve JSONC comments in VS Code MCP config',
+      acceptanceCriteria: ['Comments remain intact'],
+      nextAction: 'Run doctor to verify live handshake'
+    });
+    const claimed = ledger.claim({ taskId: task.id, agentId: 'usability-agent' });
+    ledger.checkpoint({
+      taskId: task.id,
+      agentId: 'usability-agent',
+      expectedRevision: claimed.revision,
+      leaseGeneration: claimed.leaseGeneration,
+      summary: 'Added comment-preserving JSONC merger',
+      nextAction: 'Run doctor to verify live handshake'
+    });
+
+    const brief = await buildHandoffBrief(dir);
+    expect(brief).toContain('## Active tasks');
+    expect(brief).toContain('Preserve JSONC comments in VS Code MCP config');
+    expect(brief).toContain('Added comment-preserving JSONC merger');
+    expect(brief).toContain('Run doctor to verify live handshake');
+    expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
   });
 });

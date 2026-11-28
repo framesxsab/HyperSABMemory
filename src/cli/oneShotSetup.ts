@@ -78,6 +78,7 @@ export interface SetupOutcome {
   success: boolean;
   createdFiles: string[];
   skippedTrackedFiles?: string[];
+  mcpOnly?: boolean;
   genesisHash?: string;
   error?: string;
 }
@@ -92,7 +93,7 @@ export class OneShotSetupEngine {
   /**
    * Executes the full one-shot setup sequence.
    */
-  public async executeSetup(options: { checkpoint?: boolean; injectTracked?: boolean } = {}): Promise<SetupOutcome> {
+  public async executeSetup(options: { checkpoint?: boolean; injectTracked?: boolean; mcpOnly?: boolean } = {}): Promise<SetupOutcome> {
     let createdFiles: string[] = [];
 
     try {
@@ -117,11 +118,13 @@ export class OneShotSetupEngine {
       const memory = new TemporalMemoryEngine(this.targetDir);
       memory.remember('architecture', 'Initialized HyperSABMemory one-shot setup with universal IDE adapters.');
 
-      const adapters = new UniversalAdaptersEngine(this.targetDir);
-      const adapterResult = adapters.syncAllAdapters({
-        contextBlock: memory.getContextBlock(),
-        preserveTrackedFiles: options.injectTracked !== true
-      });
+      const mcpOnly = options.mcpOnly === true;
+      const adapterResult = mcpOnly
+        ? { createdFiles: [] as string[], skippedTrackedFiles: [] as string[] }
+        : new UniversalAdaptersEngine(this.targetDir).syncAllAdapters({
+            contextBlock: memory.getContextBlock(),
+            preserveTrackedFiles: options.injectTracked !== true
+          });
       createdFiles = createdFiles.concat(adapterResult.createdFiles);
 
       const contained = await containStoreInGit(this.targetDir);
@@ -143,6 +146,7 @@ export class OneShotSetupEngine {
         success: true,
         createdFiles,
         skippedTrackedFiles: adapterResult.skippedTrackedFiles,
+        ...(mcpOnly ? { mcpOnly: true } : {}),
         ...(genesisHash ? { genesisHash } : {})
       };
     } catch (err) {
@@ -191,7 +195,11 @@ export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = 
   if (outcome.success) {
     console.log(picocolors.green('✔ Structural graph support ready (uses local graph inputs when present).'));
     console.log(picocolors.green('✔ Temporal memory store initialized.'));
-    console.log(picocolors.green('✔ Minimal-change rules installed (.agents/skills/hypersabmemory/SKILL.md).'));
+    if (outcome.mcpOnly) {
+      console.log(picocolors.yellow('ℹ Skipped IDE instruction/rule adapters (--mcp-only).'));
+    } else {
+      console.log(picocolors.green('✔ Minimal-change rules installed (.agents/skills/hypersabmemory/SKILL.md).'));
+    }
     if (outcome.skippedTrackedFiles && outcome.skippedTrackedFiles.length > 0) {
       console.log(
         picocolors.yellow(
@@ -199,11 +207,11 @@ export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = 
         )
       );
     }
-    console.log(picocolors.green('✔ Auto-checkpoints configured (3-minute default).'));
+    console.log(picocolors.cyan('ℹ Periodic auto-checkpoints are off by default; run `hypersabmemory watch` to enable them.'));
     console.log(picocolors.yellow('Setup does not create Git commits unless run with --checkpoint.'));
     console.log(picocolors.yellow('Note: checkpoints stage all trackable changes at the repository root; review ignore rules for private/generated files.'));
     console.log(picocolors.green('✔ Direct MCP access written (Cursor, Claude Code, VS Code).'));
-    console.log(picocolors.cyan('\nFlow: reload the IDE → enable the hypersabmemory MCP server → call hypersabmemory_get_context.'));
+    console.log(picocolors.cyan('\nFlow: run `hypersabmemory doctor` → reload the IDE → enable the hypersabmemory MCP server → call hypersabmemory_get_context.'));
     return;
   }
 
