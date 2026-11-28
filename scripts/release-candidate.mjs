@@ -1,8 +1,8 @@
-
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runReleasePreflight } from './release-preflight.mjs';
@@ -69,6 +69,84 @@ async function registryMetadata() {
   return response.json();
 }
 
+export function buildNpmPublishArgs(tarball, tag, userConfig, globalConfig, dryRun = false) {
+  assert.ok(typeof tarball === 'string' && tarball.length > 0, 'tarball path is required');
+  assert.equal(tag, 'preview', 'isolated npm publish only supports preview dist-tag');
+  assert.ok(typeof userConfig === 'string' && userConfig.length > 0, 'userconfig path is required');
+  assert.ok(typeof globalConfig === 'string' && globalConfig.length > 0, 'globalconfig path is required');
+  assert.notEqual(path.resolve(userConfig), path.resolve(globalConfig), 'userconfig and globalconfig must be distinct paths');
+  return [
+    'publish',
+    tarball,
+    ...(dryRun ? ['--dry-run'] : []),
+    '--tag',
+    tag,
+    '--registry',
+    registry,
+    '--ignore-scripts',
+    '--userconfig',
+    userConfig,
+    '--globalconfig',
+    globalConfig
+  ];
+}
+
+export function invokeNpm(args, options = {}) {
+  const npmCli = process.env.npm_execpath;
+  if (npmCli && npmCli.endsWith('.js')) {
+    return spawnSync(process.execPath, [npmCli, ...args], options);
+  }
+  if (process.platform === 'win32') {
+    return spawnSync('cmd.exe', ['/d', '/c', 'npm', ...args], options);
+  }
+  return spawnSync('npm', args, options);
+}
+
+export function isolatedNpmEnv(baseEnv = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!/^npm_config_(userconfig|globalconfig)$/i.test(key)) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+export function runIsolatedNpmPublish(tarball, tag, { dryRun = false, cwd, captureOutput = false } = {}) {
+  const cfgDir = mkdtempSync(path.join(os.tmpdir(), 'hm-npm-publish-cfg-'));
+  try {
+    const userConfig = path.join(cfgDir, 'user.npmrc');
+    const globalConfig = path.join(cfgDir, 'global.npmrc');
+    writeFileSync(userConfig, '', 'utf8');
+    writeFileSync(globalConfig, '', 'utf8');
+    const args = buildNpmPublishArgs(path.resolve(tarball), tag, userConfig, globalConfig, dryRun);
+    const result = invokeNpm(args, {
+      cwd: cwd ?? cfgDir,
+      env: isolatedNpmEnv(),
+      encoding: 'utf8',
+      stdio: captureOutput ? 'pipe' : 'inherit',
+      timeout: 120_000
+    });
+    if (result.error) {
+      throw result.error;
+    }
+    if (result.status !== 0) {
+      const stderrPreview = typeof result.stderr === 'string' && result.stderr.trim()
+        ? ': ' + result.stderr.trim().slice(0, 400)
+        : '';
+      throw new Error('npm publish' + (dryRun ? ' --dry-run' : '') + ' exited with code ' + String(result.status) + stderrPreview);
+    }
+    return {
+      args,
+      status: result.status,
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? ''
+    };
+  } finally {
+    rmSync(cfgDir, { recursive: true, force: true });
+  }
+}
+
 export function validateScopedDeltaGitDiff(baselineCommit, candidateCommit, commit, allowed, runGit = git) {
   assert.match(String(baselineCommit ?? ''), /^[a-f0-9]{40}$/, 'scoped_delta requires baseline evaluatedCommit');
   assert.ok(Array.isArray(allowed) && allowed.length > 0, 'scoped_delta requires allowedChangedSrcPaths');
@@ -121,6 +199,22 @@ function candidateIdentity(bindAcceptance = true) {
   };
 }
 
+function verifyCandidateReceipt(directory, file, identity, sourceMode) {
+  const receipt = json(path.join(directory, sourceMode + '.json'));
+  assert.equal(receipt.schemaVersion, 1);
+  assert.equal(receipt.mode, sourceMode);
+  assert.equal(receipt.passed, true, 'candidate ' + sourceMode + ' did not pass');
+  if (sourceMode === 'prepare') {
+    assert.equal(receipt.preflight?.eligible, true, 'candidate has no passing preflight');
+  }
+  const hashes = inspectTarball(file);
+  assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
+  for (const [key, value] of Object.entries({ ...identity, ...hashes })) {
+    assert.equal(receipt.candidate[key], value, 'candidate binding mismatch: ' + key);
+  }
+  return receipt.candidate;
+}
+
 function pack(directory, file, identity) {
   const npmCli = process.env.npm_execpath;
   assert.ok(npmCli, 'run pack or prepare through npm run release:candidate');
@@ -142,7 +236,10 @@ function pack(directory, file, identity) {
 }
 
 async function main(mode, directory) {
-  assert.ok(['pack', 'prepare', 'verify', 'published'].includes(mode) && directory, 'usage: release-candidate.mjs pack|prepare|verify|published DIRECTORY');
+  assert.ok(
+    ['pack', 'prepare', 'publish-dry-run', 'verify', 'publish', 'published'].includes(mode) && directory,
+    'usage: release-candidate.mjs pack|prepare|publish-dry-run|verify|publish|published DIRECTORY'
+  );
   const report = { schemaVersion: 1, mode, passed: false };
   mkdirSync(directory, { recursive: true });
   try {
@@ -160,19 +257,21 @@ async function main(mode, directory) {
       const hashes = pack(directory, file, identity);
       Object.assign(report.candidate, hashes, { latestBefore: metadata['dist-tags'].latest });
       assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
+    } else if (mode === 'publish-dry-run') {
+      report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
+      report.dryRun = true;
+      runIsolatedNpmPublish(file, report.candidate.tag, { dryRun: true });
+    } else if (mode === 'publish') {
+      assert.equal(process.env.GITHUB_REF_TYPE, 'tag', 'publication requires a release tag');
+      report.candidate = verifyCandidateReceipt(directory, file, identity, 'verify');
+      assert.equal(report.candidate.tag, 'preview');
+      assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GitHub OIDC is unavailable');
+      assert.ok(!process.env.NODE_AUTH_TOKEN && !process.env.NPM_TOKEN, 'long-lived npm credentials are forbidden');
+      report.dryRun = false;
+      runIsolatedNpmPublish(file, report.candidate.tag, { dryRun: false });
     } else {
       assert.equal(process.env.GITHUB_REF_TYPE, 'tag', 'publication requires a release tag');
-      const prepared = json(path.join(directory, 'prepare.json'));
-      assert.equal(prepared.schemaVersion, 1);
-      assert.equal(prepared.mode, 'prepare');
-      assert.equal(prepared.passed, true, 'candidate preparation did not pass');
-      assert.equal(prepared.preflight?.eligible, true, 'candidate has no passing preflight');
-      const hashes = inspectTarball(file);
-      assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
-      for (const [key, value] of Object.entries({ ...identity, ...hashes })) {
-        assert.equal(prepared.candidate[key], value, 'candidate binding mismatch: ' + key);
-      }
-      report.candidate = prepared.candidate;
+      report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
       const metadata = await registryMetadata();
       checkRegistry(metadata, report.candidate, mode === 'published');
       if (mode === 'verify') {

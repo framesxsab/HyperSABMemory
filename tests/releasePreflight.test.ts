@@ -230,7 +230,10 @@ describe('fail-closed release preflight guard', () => {
     expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag'");
     expect(releaseWorkflow).toContain('id-token: write');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = preview');
-    expect(releaseWorkflow).toContain('npm publish "$RELEASE_TARBALL" --tag "$RELEASE_TAG"');
+    expect(releaseWorkflow).toContain('npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"');
+    expect(releaseWorkflow).toContain('node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"');
+    expect(releaseWorkflow).not.toContain('--userconfig /dev/null');
+    expect(releaseWorkflow).not.toContain('--globalconfig /dev/null');
     expect(releaseWorkflow).toContain('needs: publish');
     expect(releaseWorkflow).not.toContain('secrets.');
     expect(releaseWorkflow).not.toContain('continue-on-error: true');

@@ -1,6 +1,16 @@
-
 import { describe, expect, it } from 'vitest';
-import { checkRegistry, releaseChannel, validateScopedDeltaGitDiff } from '../scripts/release-candidate.mjs';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  buildNpmPublishArgs,
+  checkRegistry,
+  invokeNpm,
+  isolatedNpmEnv,
+  releaseChannel,
+  runIsolatedNpmPublish,
+  validateScopedDeltaGitDiff
+} from '../scripts/release-candidate.mjs';
 
 const preview = { version: '1.5.0-preview.1', tag: 'preview', latestBefore: '1.4.1', integrity: 'sha512-candidate' };
 const metadata = () => ({
@@ -58,4 +68,78 @@ describe('release candidate policy', () => {
       validateScopedDeltaGitDiff(base, cand, cand, allowed, (...args: string[]) => (args[0] === 'diff' ? 'src/cli/index.ts\n' : ''))
     ).not.toThrow();
   });
+
+  it('constructs equivalent isolated npm publish arguments and rejects shared config paths', () => {
+    expect(() => buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/same.npmrc', '/tmp/same.npmrc', true)).toThrow('distinct paths');
+    expect(() => buildNpmPublishArgs('/tmp/pkg.tgz', 'latest', '/tmp/user.npmrc', '/tmp/global.npmrc', false)).toThrow('preview');
+    const dryArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/user.npmrc', '/tmp/global.npmrc', true);
+    const liveArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/user.npmrc', '/tmp/global.npmrc', false);
+    expect(dryArgs).toEqual([
+      'publish',
+      '/tmp/pkg.tgz',
+      '--dry-run',
+      '--tag',
+      'preview',
+      '--registry',
+      'https://registry.npmjs.org',
+      '--ignore-scripts',
+      '--userconfig',
+      '/tmp/user.npmrc',
+      '--globalconfig',
+      '/tmp/global.npmrc'
+    ]);
+    expect(liveArgs).toEqual(dryArgs.filter((arg) => arg !== '--dry-run'));
+  });
+
+  it('exercises npm publish --dry-run with distinct empty temp configs and detects shared-config double-loading', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-npm-dryrun-test-'));
+    try {
+      const pkgDir = path.join(tmpDir, 'pkg');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'hm-dryrun-probe', version: '0.0.1-preview.1' }), 'utf8');
+      const packed = invokeNpm(['pack', '--ignore-scripts', '--pack-destination', tmpDir], {
+        cwd: pkgDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 30_000
+      });
+      expect(packed.status).toBe(0);
+      const tgz = path.join(tmpDir, 'hm-dryrun-probe-0.0.1-preview.1.tgz');
+      const sharedCfg = path.join(tmpDir, 'shared.npmrc');
+      fs.writeFileSync(sharedCfg, '', 'utf8');
+
+      const sharedRes = invokeNpm([
+        'publish',
+        tgz,
+        '--dry-run',
+        '--tag',
+        'preview',
+        '--registry',
+        'https://registry.npmjs.org',
+        '--ignore-scripts',
+        '--userconfig',
+        sharedCfg,
+        '--globalconfig',
+        sharedCfg
+      ], {
+        cwd: tmpDir,
+        env: isolatedNpmEnv(),
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 30_000
+      });
+      expect(sharedRes.status).not.toBe(0);
+      expect(sharedRes.stderr + sharedRes.stdout).toContain('double-loading config');
+
+      const distinctRes = runIsolatedNpmPublish(tgz, 'preview', {
+        dryRun: true,
+        cwd: tmpDir,
+        captureOutput: true
+      });
+      expect(distinctRes.status).toBe(0);
+      expect(distinctRes.stderr + distinctRes.stdout).toContain('Publishing to https://registry.npmjs.org/ with tag preview');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

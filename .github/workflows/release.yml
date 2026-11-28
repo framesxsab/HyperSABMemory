@@ -41,11 +41,12 @@ jobs:
       - run: npm run eval:baseline
       - run: npm run package:smoke
       - run: npm run release:preflight
-      - name: Prepare and smoke the publication tarball
+      - name: Prepare, smoke, and dry-run publish the publication tarball
         if: runner.os == 'Linux'
         run: |
           npm run release:candidate -- prepare "$RUNNER_TEMP/npm-candidate"
           npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
+          npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && runner.os == 'Linux' }}
         with:
@@ -92,8 +93,7 @@ jobs:
           RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
         run: |
           test "$RELEASE_TAG" = preview
-          cd "$RUNNER_TEMP"
-          npm publish "$RELEASE_TARBALL" --tag "$RELEASE_TAG" --registry https://registry.npmjs.org --ignore-scripts --userconfig /dev/null --globalconfig /dev/null
+          node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"
 
   smoke-published:
     needs: publish

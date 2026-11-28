@@ -6,9 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.0-preview.3] - 2026-11-28
+
+> **Developer Preview (`--tag preview`)**: Infrastructure-only release recovery over the unpublished `v1.5.0-preview.2` Git tag (`bc4893e`). Runtime `src/` code, dependencies, build configuration, and acceptance thresholds are byte-identical to `v1.5.0-preview.2` (`5e6093d`); `latest` remains `1.4.1` and stable `X.Y.Z` remains fail-closed `NO-GO`.
+
+### Fixed
+
+- Fixed npm OIDC Trusted Publishing workflow failure (`double-loading config "/dev/null" as "global", previously loaded as "user"`) by adding a shared isolated publish helper (`scripts/release-candidate.mjs` `runIsolatedNpmPublish`) that passes two distinct, empty temporary configuration files to `--userconfig` and `--globalconfig`.
+
+### Added
+
+- Executed the exact isolated `npm publish --dry-run` configuration path inside `release.yml` (`publish-dry-run`) and added cross-platform regression coverage in `tests/releaseCandidate.test.ts` and `tests/releasePreflight.test.ts`.
+
 ## [1.5.0-preview.2] - 2026-11-28
 
-> **Developer Preview (`--tag preview`)**: Scoped delta preview over the Gate 5.5 `v1.5.0-preview.1` baseline (`fc0d3c6`) hardening MCP setup atomicity/rollback, upgrade verification, reliability stress harnesses, and OIDC Trusted Publishing (`latest` remains `1.4.1`; stable `X.Y.Z` remains fail-closed `NO-GO`).
+> **Developer Preview (Git tag `v1.5.0-preview.2` at `bc4893e` — unpublished on npm, superseded by `1.5.0-preview.3`)**: Scoped delta preview over the Gate 5.5 `v1.5.0-preview.1` baseline (`fc0d3c6`) hardening MCP setup atomicity/rollback, upgrade verification, reliability stress harnesses, and OIDC Trusted Publishing workflow scaffolding. The npm publish job exited prior to authentication due to passing `/dev/null` to both `--userconfig` and `--globalconfig`.
 
 ### Added
 
