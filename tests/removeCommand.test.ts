@@ -144,4 +144,83 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(vscodeAfter).not.toContain('hypersabmemory');
     expect(vscodeAfter).toContain('"other"');
   });
+
+  it('never deletes pre-existing empty untracked user files and keeps setup/remove idempotent', async () => {
+    const dir = tmpDir();
+    const { OneShotSetupEngine } = await import('../src/cli/oneShotSetup.js');
+
+    // Pre-existing 0-byte untracked user files + VS Code JSONC with inputs
+    const emptyAgents = path.join(dir, 'AGENTS.md');
+    const emptyClaude = path.join(dir, 'CLAUDE.md');
+    fs.writeFileSync(emptyAgents, '', 'utf8');
+    fs.writeFileSync(emptyClaude, '', 'utf8');
+    fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+    const initialVscode = [
+      '{',
+      '  // Team config',
+      '  "inputs": [{ "id": "token", "type": "promptString" }],',
+      '  "servers": {',
+      '    "peer": { "type": "stdio", "command": "node", "args": ["peer.js"], },',
+      '  },',
+      '}',
+      ''
+    ].join('\n');
+    fs.writeFileSync(path.join(dir, '.vscode', 'mcp.json'), initialVscode, 'utf8');
+
+    // Repeated setup -> setup -> remove -> remove -> setup -> remove
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+
+    const firstRemove = removeInjection(dir);
+    expect(fs.existsSync(emptyAgents)).toBe(true);
+    expect(fs.existsSync(emptyClaude)).toBe(true);
+    expect(fs.readFileSync(emptyAgents, 'utf8')).toBe('');
+    expect(fs.readFileSync(emptyClaude, 'utf8')).toBe('');
+    // Generated files that did not exist before setup ARE removed
+    expect(fs.existsSync(path.join(dir, '.windsurfrules'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.agents', 'skills', 'hypersabmemory', 'SKILL.md'))).toBe(false);
+    expect(firstRemove.removedFiles.some((f) => f.endsWith('.windsurfrules'))).toBe(true);
+
+    const vscodeMid = fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8');
+    expect(vscodeMid).toContain('// Team config');
+    expect(vscodeMid).toContain('"token"');
+    expect(vscodeMid).not.toContain('hypersabmemory');
+
+    // Second remove is an idempotent no-op
+    const secondRemove = removeInjection(dir);
+    expect(secondRemove.cleanedFiles).toEqual([]);
+    expect(secondRemove.removedFiles).toEqual([]);
+    expect(secondRemove.storeRemoved).toBe(false);
+
+    // Second full cycle continues to preserve pre-existing empty files
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    removeInjection(dir);
+    expect(fs.existsSync(emptyAgents)).toBe(true);
+    expect(fs.existsSync(emptyClaude)).toBe(true);
+    expect(fs.readFileSync(emptyAgents, 'utf8')).toBe('');
+    expect(fs.readFileSync(emptyClaude, 'utf8')).toBe('');
+  });
+
+  it('skips symlinked MCP config targets without following links', () => {
+    const dir = tmpDir();
+    const externalTarget = path.join(dir, 'outside-mcp.json');
+    const originalTargetBody = JSON.stringify({
+      mcpServers: { hypersabmemory: { command: 'node', args: ['mcp'] } }
+    });
+    fs.writeFileSync(externalTarget, originalTargetBody, 'utf8');
+
+    const linkPath = path.join(dir, '.mcp.json');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(externalTarget, linkPath, 'file');
+      symlinkCreated = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+    }
+    if (!symlinkCreated) return;
+
+    removeInjection(dir);
+    expect(fs.readFileSync(externalTarget, 'utf8')).toBe(originalTargetBody);
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
 });

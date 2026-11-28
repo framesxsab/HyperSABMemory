@@ -41,6 +41,7 @@ export interface AdapterSyncResult {
   agents: boolean;
   ingested: NativeRuleFile[];
   createdFiles: string[];
+  newlyCreatedFiles: string[];
   skippedTrackedFiles: string[];
 }
 
@@ -176,6 +177,7 @@ export class UniversalAdaptersEngine {
   public syncAllAdapters(options: AdapterSyncOptions = {}): AdapterSyncResult {
     const ingested = this.ingestNativeRules();
     const createdFiles: string[] = [];
+    const newlyCreatedFiles: string[] = [];
     const skippedTrackedFiles: string[] = [];
     const inner = this.buildInjectBody(options.contextBlock);
 
@@ -194,7 +196,11 @@ export class UniversalAdaptersEngine {
         skippedTrackedFiles.push(relPath.replace(/\\/g, '/'));
         return false;
       }
+      const existedBefore = fs.existsSync(path.join(this.workspaceDir, relPath));
       createdFiles.push(writer());
+      if (!existedBefore) {
+        newlyCreatedFiles.push(relPath.replace(/\\/g, '/'));
+      }
       return true;
     };
 
@@ -211,6 +217,8 @@ export class UniversalAdaptersEngine {
       applyOrSkip('.clinerules', () => this.mergeMarkdown('.clinerules', inner));
     }
 
+    this.recordManagedCreatedFiles(newlyCreatedFiles);
+
     return {
       cursor,
       claude: claudeMd || claudeJson,
@@ -220,8 +228,54 @@ export class UniversalAdaptersEngine {
       agents,
       ingested,
       createdFiles,
+      newlyCreatedFiles,
       skippedTrackedFiles
     };
+  }
+
+  private recordManagedCreatedFiles(newlyCreated: string[]): void {
+    if (newlyCreated.length === 0) return;
+    const storeDir = path.join(this.workspaceDir, '.hypersabmemory');
+    const storeStat = fs.lstatSync(storeDir, { throwIfNoEntry: false });
+    if (!storeStat || storeStat.isSymbolicLink() || !storeStat.isDirectory()) {
+      return;
+    }
+
+    const manifestPath = path.join(storeDir, 'managed_files.json');
+    const existing = new Set<string>();
+    const manifestStat = fs.lstatSync(manifestPath, { throwIfNoEntry: false });
+    if (manifestStat && !manifestStat.isSymbolicLink() && manifestStat.isFile()) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as { createdFiles?: unknown };
+        if (Array.isArray(parsed?.createdFiles)) {
+          for (const item of parsed.createdFiles) {
+            if (typeof item === 'string' && item.trim()) {
+              existing.add(item.replace(/\\/g, '/'));
+            }
+          }
+        }
+      } catch {
+        // Recompute cleanly if previous manifest was corrupt
+      }
+    }
+
+    for (const rel of newlyCreated) {
+      existing.add(rel.replace(/\\/g, '/'));
+    }
+
+    const payload = `${JSON.stringify({ version: 1, createdFiles: Array.from(existing).sort() }, null, 2)}\n`;
+    const tmp = path.join(storeDir, `managed_files.json.tmp-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(tmp, payload, 'utf-8');
+      fs.renameSync(tmp, manifestPath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
   }
 
   private buildInjectBody(contextBlock?: string): string {

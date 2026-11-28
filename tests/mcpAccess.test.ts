@@ -259,3 +259,44 @@ it('merges into JSONC MCP configurations while preserving comments, trailing com
   expect(afterRepeat).toContain('// Team VS Code MCP servers');
   expect(afterRepeat.match(/"hypersabmemory"/g)?.length).toBe(1);
 });
+
+it('preserves VS Code inputs alongside servers and rolls back atomically on duplicate-key config error', () => {
+  const consumer = makeTempDir('hm-vscode-inputs-');
+  const cursorPath = path.join(consumer, '.cursor', 'mcp.json');
+  const claudePath = path.join(consumer, '.mcp.json');
+  const vscodePath = path.join(consumer, '.vscode', 'mcp.json');
+  fs.mkdirSync(path.dirname(cursorPath), { recursive: true });
+  fs.mkdirSync(path.dirname(vscodePath), { recursive: true });
+
+  const cursorInitial = '{ "mcpServers": { "other": { "command": "node", "args": ["other.js"] } } }\n';
+  fs.writeFileSync(cursorPath, cursorInitial, 'utf8');
+  fs.writeFileSync(
+    vscodePath,
+    '{\n  // broken duplicate key\n  "servers": {\n    "hypersabmemory": { "command": "a" },\n    "hypersabmemory": { "command": "b" }\n  }\n}\n',
+    'utf8'
+  );
+
+  expect(() => new McpAccessEngine(consumer).connect()).toThrow(/Duplicate key "hypersabmemory"/);
+  expect(fs.readFileSync(cursorPath, 'utf8')).toBe(cursorInitial);
+  expect(fs.existsSync(claudePath)).toBe(false);
+  expect(fs.readdirSync(consumer).filter((name) => name.startsWith('.hypersabmemory-mcp-'))).toEqual([]);
+
+  const validVscode = [
+    '{',
+    '  // keep team inputs',
+    '  "inputs": [{ "id": "apiKey", "type": "promptString", "password": true }],',
+    '  "servers": {',
+    '    "github": { "type": "stdio", "command": "npx", "args": ["-y", "gh"] },',
+    '  },',
+    '}',
+    ''
+  ].join('\n');
+  fs.writeFileSync(vscodePath, validVscode, 'utf8');
+  new McpAccessEngine(consumer).connect();
+
+  const vscodeText = fs.readFileSync(vscodePath, 'utf8');
+  expect(vscodeText).toContain('// keep team inputs');
+  expect(vscodeText).toContain('"apiKey"');
+  const claudeConfig = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as { mcpServers: Record<string, Record<string, unknown>> };
+  expect(claudeConfig.mcpServers.hypersabmemory.type).toBeUndefined();
+});

@@ -7,6 +7,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
+import { inspectTaskSources } from '../harness/taskSources.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
@@ -91,17 +92,52 @@ function topActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
     .slice(0, TASK_LIMIT);
 }
 
-function formatTaskLine(task: TaskRecord): string {
+interface TaskFreshness {
+  leaseExpired: boolean;
+  staleSources: string[];
+}
+
+interface ActiveTaskWithFreshness {
+  task: TaskRecord;
+  freshness: TaskFreshness;
+}
+
+function inspectTaskFreshness(workspaceDir: string, task: TaskRecord): TaskFreshness {
+  const leaseExpired =
+    typeof task.leaseExpiresAt === 'string' &&
+    Number.isFinite(Date.parse(task.leaseExpiresAt)) &&
+    Date.parse(task.leaseExpiresAt) <= Date.now();
+
+  const refs = [...(task.sourceRefs ?? []), ...(task.evidenceRefs ?? [])];
+  if (refs.length === 0) {
+    return { leaseExpired, staleSources: [] };
+  }
+
+  const stale = new Set<string>();
+  for (const item of inspectTaskSources(workspaceDir, refs)) {
+    if (item.status !== 'current') {
+      stale.add(item.path);
+    }
+  }
+  return { leaseExpired, staleSources: Array.from(stale) };
+}
+
+function formatTaskLine({ task, freshness }: ActiveTaskWithFreshness): string {
   const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
-  const owner = task.owner ? ` (${task.owner})` : '';
-  const summary = task.summary?.trim() ? ` — ${task.summary.trim()}` : '';
+  const owner = task.owner ? (freshness.leaseExpired ? ' (lease expired)' : ` (${task.owner})`) : '';
+  const summary = freshness.staleSources.length > 0
+    ? ` — [stale sources: ${freshness.staleSources.slice(0, 3).join(', ')} — re-read before relying]`
+    : (task.summary?.trim() ? ` — ${task.summary.trim()}` : '');
   return `- [${task.state}${owner}] ${shortId}: ${task.goal}${summary}`;
 }
 
-function openNextSteps(records: MemoryRecord[], tasks: TaskRecord[]): string[] {
+function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFreshness[]): string[] {
   const steps = new Set<string>();
-  for (const task of tasks) {
-    const step = task.nextAction?.trim();
+  for (const { task, freshness } of taskEntries) {
+    const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+    const step = freshness.staleSources.length > 0
+      ? `Re-verify stale sources for task ${shortId} (${freshness.staleSources.slice(0, 2).join(', ')})`
+      : task.nextAction?.trim();
     if (step) steps.add(step);
     if (steps.size >= NEXT_STEP_LIMIT) return Array.from(steps);
   }
@@ -115,7 +151,10 @@ function openNextSteps(records: MemoryRecord[], tasks: TaskRecord[]): string[] {
 
 async function buildForwardBrief(workspaceDir: string): Promise<string> {
   const records = readStoreRecords(workspaceDir);
-  const activeTasks = topActiveTasks(readActiveTasks(workspaceDir));
+  const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map((task) => ({
+    task,
+    freshness: inspectTaskFreshness(workspaceDir, task)
+  }));
   const [focus, checkpoints] = await Promise.all([
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)

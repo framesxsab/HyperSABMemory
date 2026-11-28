@@ -79,5 +79,71 @@ describe('HyperSABMemory — comment-preserving JSONC utility', () => {
     expect(parseJsonc<{ mcpServers: Record<string, unknown> }>(merged).mcpServers.hypersabmemory).toBeDefined();
     expect(() => upsertJsoncServerEntry('{ "servers": [1, 2] }', 'servers', 'hypersabmemory', { command: 'node', args: [] })).toThrow(/JSON object/);
     expect(() => upsertJsoncServerEntry('{ broken', 'servers', 'hypersabmemory', { command: 'node', args: [] })).toThrow();
+    expect(() => parseJsonc('{,}')).toThrow();
+    expect(() => parseJsonc('[,]')).toThrow();
+    expect(() => parseJsonc('{"a": 1, , }')).toThrow();
+    expect(() => parseJsonc('{"a": [1, , ]}')).toThrow();
+  });
+
+  it('fails closed on duplicate keys in plain JSON or JSONC and preserves VS Code inputs + escaped strings', () => {
+    expect(() => parseJsonc('{"servers": {}, "servers": {}}')).toThrow(/Duplicate key "servers"/);
+    expect(() =>
+      upsertJsoncServerEntry(
+        '{\n  "servers": {\n    "hypersabmemory": { "command": "a" },\n    "hypersabmemory": { "command": "b" }\n  }\n}\n',
+        'servers',
+        'hypersabmemory',
+        { command: 'node', args: ['mcp'] }
+      )
+    ).toThrow(/Duplicate key "hypersabmemory"/);
+    expect(() =>
+      removeJsoncServerEntry(
+        '{"servers": {"hypersabmemory": {"command": "a"}, "hypersabmemory": {"command": "b"}}}',
+        'servers',
+        'hypersabmemory'
+      )
+    ).toThrow(/Duplicate key "hypersabmemory"/);
+
+    const vscodeJsonc = [
+      '\uFEFF{',
+      '  // Preserve escaped Windows path at end of string and VS Code inputs',
+      '  "inputs": [',
+      '    { "id": "workspaceHint", "type": "promptString", "description": "Path \\"C:\\\\repo\\\\\\"" },',
+      '  ],',
+      '  "servers": {',
+      '    "existing": { "type": "stdio", "command": "node", "args": ["tool.js",], },',
+      '  },',
+      '}',
+      ''
+    ].join('\r\n');
+
+    const added = upsertJsoncServerEntry(vscodeJsonc, 'servers', 'hypersabmemory', {
+      command: 'node',
+      args: ['dist/cli/index.js', 'mcp'],
+      type: 'stdio'
+    });
+    expect(added.startsWith('\uFEFF')).toBe(true);
+    expect(added).toContain('// Preserve escaped Windows path at end of string and VS Code inputs');
+    const parsedAdded = parseJsonc<{ inputs: Array<{ id: string }>; servers: Record<string, unknown> }>(added);
+    expect(parsedAdded.inputs[0].id).toBe('workspaceHint');
+    expect(parsedAdded.servers.existing).toBeDefined();
+    expect(parsedAdded.servers.hypersabmemory).toBeDefined();
+
+    const updated = upsertJsoncServerEntry(added, 'servers', 'hypersabmemory', {
+      command: 'node',
+      args: ['v2', 'mcp'],
+      type: 'stdio'
+    });
+    const removed = removeJsoncServerEntry(updated, 'servers', 'hypersabmemory');
+    expect(removed.changed).toBe(true);
+    const parsedRemoved = parseJsonc<{ inputs: Array<{ id: string }>; servers: Record<string, unknown> }>(removed.text);
+    expect(parsedRemoved.inputs[0].id).toBe('workspaceHint');
+    expect(parsedRemoved.servers.existing).toBeDefined();
+    expect(parsedRemoved.servers.hypersabmemory).toBeUndefined();
+
+    // Inserting into a single-line empty bucket keeps valid clean multi-line formatting
+    const inlineEmpty = '{ /* c */ "servers": {} }\n';
+    const insertedEmpty = upsertJsoncServerEntry(inlineEmpty, 'servers', 'hypersabmemory', { command: 'node', args: ['mcp'] });
+    expect(insertedEmpty).toContain('/* c */');
+    expect(parseJsonc<{ servers: Record<string, unknown> }>(insertedEmpty).servers.hypersabmemory).toBeDefined();
   });
 });

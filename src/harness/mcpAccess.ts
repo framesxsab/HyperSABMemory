@@ -177,7 +177,9 @@ export function inspectMcpConfigFile(
       valid: false,
       hasHypersabmemory: false,
       isJsonc: false,
-      error: error instanceof SyntaxError ? 'invalid JSON/JSONC' : ((error as NodeJS.ErrnoException).code ?? (error as Error).message)
+      error: error instanceof SyntaxError
+        ? (/duplicate key/i.test(error.message) ? error.message : 'invalid JSON/JSONC')
+        : ((error as NodeJS.ErrnoException).code ?? (error as Error).message)
     };
   }
 }
@@ -304,7 +306,9 @@ ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
       const content = upsertJsoncServerEntry(baseText, key, 'hypersabmemory', entryValue);
       return { abs, content, original, mode };
     } catch (error) {
-      const detail = error instanceof SyntaxError ? 'invalid JSON/JSONC' : (error as NodeJS.ErrnoException).code ?? (error as Error).message;
+      const detail = error instanceof SyntaxError
+        ? (/duplicate key/i.test(error.message) ? error.message : 'invalid JSON/JSONC')
+        : (error as NodeJS.ErrnoException).code ?? (error as Error).message;
       throw new Error('Cannot merge MCP configuration ' + relativePath + ': ' + detail);
     }
   }

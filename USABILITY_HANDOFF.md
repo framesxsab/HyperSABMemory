@@ -58,3 +58,65 @@ Reproduced directly against npm `hypersabmemory@1.5.0-preview.3` in fresh temp w
 | **Cross-Session CLI Handoff** | `src/cli/handoffCommand.ts`, `src/cli/cliUtils.ts` | Forward `handoff` reads active tasks read-only (via `readActiveTasks`), surfaces `## Active tasks`, and prioritizes open task `nextAction` items inside `## Open next steps` while staying strictly `<= 600` estimated tokens. |
 | **Quick-Start Docs** | `README.md`, `docs/KNOWN_LIMITATIONS.md` | Removed unsupported superlative claim, documented `@preview` vs `@latest` install + `--mcp-only`, added 2-Minute Quick-Start covering all 17 tools, updated Mermaid diagram, fixed GitHub doc links, and updated item 7 for JSONC support. |
 | **Regression Tests** | `tests/jsonc.test.ts`, `mcpAccess.test.ts`, `doctorVerify.test.ts`, `handoffCommand.test.ts`, `removeCommand.test.ts`, `nonDestructiveSetup.test.ts` | Added targeted unit & CLI integration coverage for JSONC preservation/rollback, `--mcp-only`, `status`, `doctor`, task-aware `handoff`, and clean untracked `remove`. |
+
+---
+
+## 6. Adversarial Review Fixes Applied (Post-`3adc619`)
+
+1. **JSONC Strictness & Duplicate-Key Fail-Closed Validation (`src/harness/jsonc.ts`, `src/harness/mcpAccess.ts`)**:
+   - Guarded trailing-comma stripping (`stripJsoncComments`) so leading/stray/double commas (`{,}`, `[,]`, `{"a": 1, , }`, `{"a": ,}`) are never repaired and fail closed with `SyntaxError`.
+   - Added recursive `validateNoDuplicateKeys` inside `parseJsonc` so duplicate keys in plain JSON or JSONC (root, `servers`/`mcpServers`, or nested entries) fail closed across `inspectMcpConfigFile`, `upsertJsoncServerEntry`, and `removeJsoncServerEntry`, surfacing the specific duplicate-key error in `status`/`doctor`/`setup`.
+   - Fixed single-line empty bucket insertion formatting (`{ /* c */ "servers": {} }`) and preserved UTF-8 BOM, CRLF line endings, escaped trailing backslashes (`"C:\\repo\\"`), and VS Code top-level `"inputs"` alongside `"servers"`.
+   - **Parser Trade-Off Rationale**: Evaluated `jsonc-parser` (MIT) vs extending `src/harness/jsonc.ts`; retained the zero-dependency custom implementation because its mutation surface is strictly bounded to flat client MCP configuration objects (`mcpServers` / `servers`), avoids adding a new runtime package to clean installs, and now covers comments, trailing/leading/double commas, duplicate keys, escaped strings, BOM/CRLF, and sibling `"inputs"` with direct unit + CLI tests.
+
+2. **Uninstall Pre-Existing Empty File Protection, Symlink Guards, and Atomic Writes (`src/harness/universalAdapters.ts`, `src/cli/removeCommand.ts`)**:
+   - `UniversalAdaptersEngine.syncAllAdapters` now records files created from non-existence (`!fs.existsSync(...)`) into `.hypersabmemory/managed_files.json` (idempotently merged across repeated runs when `.hypersabmemory/` exists).
+   - `removeInjection` reads `managed_files.json` before deleting `.hypersabmemory/` and ONLY deletes an emptied untracked rule file if it appears in `managed_files.json`. Pre-existing 0-byte untracked `AGENTS.md` / `CLAUDE.md` files only have HyperSABMemory marker sections stripped and are **never deleted**.
+   - Added `lstatSync` regular-file (`!isSymbolicLink() && isFile()`) guards and sibling temp + `renameSync` atomic writes in `removeCommand.ts`.
+
+3. **Strict `--mcp-only` Workspace Isolation (`src/memory/temporalMemory.ts`, `src/cli/oneShotSetup.ts`)**:
+   - Added `{ syncMemoryFile?: boolean }` to `TemporalMemoryEngine.remember`; `setup --mcp-only` sets `syncMemoryFile: false` and skips `StructuralGraphEngine.updateGraph()`, leaving pre-existing tracked or untracked `Memory.md` and root files untouched.
+
+4. **Freshness & Stale-Source Guards in CLI Handoff (`src/cli/handoffCommand.ts`)**:
+   - `buildHandoffBrief` checks `task.leaseExpiresAt` (showing `(lease expired)` instead of a stale owner name) and inspects `[...task.sourceRefs, ...task.evidenceRefs]` read-only via `inspectTaskSources`; modified or missing sources suppress stale `summary` / `nextAction` text and emit explicit `[stale sources: ... — re-read before relying]` warnings while remaining strictly read-only and `<= 600` tokens.
+
+---
+
+## 7. Measured Verification & Before/After Reproduction
+
+### Local Verification Suite (Post-Final Edit)
+- `npx tsc --noEmit`: passed (0 errors)
+- `npm test`: `53/53` test files passed, `407/407` tests passed (`147.41s`)
+- `npm run eval`: `8/8` MemoryBench tests passed (`4.28s`, recall >= 0.8 and 0 forgotten leaks across all three retrieval paths)
+- `npm run eval:baseline`: `passed: true` (`recallAt5: 1`, `staleLeaks: 0`, `latencyMs p50: 1.54 ms`, `p95: 2.90 ms`, `estimatedTokens: 243 <= 1500`)
+- `npm run package:smoke`: `Packed install smoke passed: hypersabmemory@1.5.0-preview.3` (`176` files, `213.2 kB` packed; Sprint 3.1 installed MCP handoff passed)
+- Canonical `main` fast-forward reconciliation: `main` updated to `de342ae71f4f667510f326fe695ac57b02be17c0`, hosted `ci.yml` run `46186061905` passed `9/9`.
+
+### Side-by-Side Before (`hypersabmemory@1.5.0-preview.3` on npm) vs After (`feature/usability-onboarding`)
+
+| Scenario Checked (`compare-before-after-ux.mjs`) | Before (`1.5.0-preview.3`) | After (`feature/usability-onboarding`) |
+|---|---|---|
+| JSONC `.vscode/mcp.json` (`// comment`, trailing commas, `"inputs"`) `setup` | **Exit 1** (failed on JSONC) | **Exit 0** (preserves comments & `"inputs"`) |
+| JSONC `.vscode/mcp.json` `doctor` & `remove` | **Exit 1** (`unparseable`) | **Exit 0**; `remove` preserves comments & `"inputs"` |
+| `status` on `.vscode/mcp.json` missing `hypersabmemory` entry | **False positive** (`✔ .vscode\mcp.json`) | Accurate (`○ .vscode/mcp.json (exists, hypersabmemory not configured)`) |
+| `setup --mcp-only` on repo with tracked `Memory.md` & `AGENTS.md` | Unsupported CLI flag | **Exit 0**, `git diff` empty, zero `Memory.md`/rule changes |
+| `remove` with pre-existing 0-byte `AGENTS.md` + generated files | Left empty `CLAUDE.md`/`.windsurfrules`/`SKILL.md` | Preserves `AGENTS.md` (0 bytes); removes generated `CLAUDE.md`, `.windsurfrules`, `SKILL.md` |
+| `setup` watcher messaging | Claimed auto-checkpoints configured | Explicitly notes periodic auto-checkpoints are off by default |
+| Active MCP task (`Verify cross-session handoff continuity`) in `cli handoff` | Omitted (`handoffFreshHasTask: false`) | Included with summary (`<= 600` tokens) |
+| Task whose `sourceRefs` (`src-spec.md`) changed after checkpoint | Ignored (`handoffStaleWarnsStaleSource: false`) | Flags `stale sources: src-spec.md` & suppresses stale summary/nextAction |
+
+---
+
+## 8. Phase 3 — Product Readiness Gaps & Proposed Stable Acceptance Plan
+
+### Remaining Onboarding & Workflow Gaps
+1. **First-Time Memory Capture**: Capturing architectural facts/decisions via `hypersabmemory remember` or MCP `hypersabmemory_remember` is still mostly manual outside watcher heuristics; `Memory.md` synchronization occurs only when `Memory.md` already exists on disk (which can surprise users looking for a human-readable log after `setup`), and there is no CLI `task` subcommand yet to inspect/create tasks quickly from the terminal.
+2. **Task Checkpointing Ergonomics**: Multi-session task persistence (`hypersabmemory_task_create` → `hypersabmemory_task_claim` → `hypersabmemory_task_checkpoint`) is currently MCP-only and requires three sequential calls plus explicit revision and lease-generation tracking, creating friction for simple single-agent checkpoints.
+3. **Cross-Session Recovery Discoverability**: Automatic resumption via `hypersabmemory_task_context` still depends on IDE agents loading optional instructions (`docs/AGENT_HANDOFF.md` or adapter sections); MCP clients without resource subscriptions must supply an explicit `taskId` whenever more than one task is active.
+
+### Proposed Stable (`1.5.0`) Acceptance Plan *(PROPOSED ONLY — NOT ACTIVATED)*
+- *(Note: No new acceptance thresholds are activated by this document; this proposal defines candidate graduation checks once usability work is reviewed for `main` integration.)*
+1. **Clean Install & Multi-Client Setup**: Verify packed install from `@latest` candidate into clean and messy consumer repos across VS Code JSONC (comments + `"inputs"`), Cursor, and Claude Code using both `setup` and `setup --mcp-only`, confirming `status` and `doctor` live MCP handshake pass with zero manual file edits.
+2. **Non-Destructive Setup & Uninstall Idempotency**: Verify Git-tracked instruction files are skipped by default, pre-existing empty untracked user files are never deleted on `remove`, repeated `setup`/`remove` cycles stay idempotent, and malformed/duplicate-key MCP configs trigger full atomic rollback without side effects.
+3. **Real End-to-End Multi-Session Recovery**: Exercise memory capture -> fresh process recall -> MCP task create/claim/checkpoint -> `task_context` & CLI `handoff` recovery (`<= 600` tokens), plus automatic stale-source / expired-lease invalidation and zero forgotten/superseded leaks.
+4. **Release Matrix & Safety Preservation**: Pass `9/9` hosted cross-platform CI (`ubuntu`/`macos`/`windows` × Node `20`/`22`/`24`), upgrade checks from `1.4.0` / `1.4.1` / `1.5.0-preview.3`, `npm run package:smoke`, and all existing zero-leak / zero-unsupported-assertion guards (repeating full Gate 5.5 only if core retrieval/memory engine behavior is changed).

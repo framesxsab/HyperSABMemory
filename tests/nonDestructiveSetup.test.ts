@@ -204,4 +204,24 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     const statusOut = execFileSync(process.execPath, [cli, 'status'], { cwd: dir, encoding: 'utf8' });
     expect(statusOut).toContain('.vscode/mcp.json (wired, JSONC)');
   }, 30_000);
+
+  it('--mcp-only never mutates pre-existing tracked Memory.md or introduces unrelated root files', async () => {
+    const dir = makeTempDir('hm-mcp-only-memorymd-');
+    initRepo(dir);
+    const originalMemoryMd = '# Project Memory\n\nManual baseline decisions live here.\n';
+    const originalAgentsMd = '# Team Rules\n';
+    fs.writeFileSync(path.join(dir, 'Memory.md'), originalMemoryMd, 'utf8');
+    fs.writeFileSync(path.join(dir, 'AGENTS.md'), originalAgentsMd, 'utf8');
+    git(dir, ['add', 'Memory.md', 'AGENTS.md']);
+    git(dir, ['commit', '-m', 'seed Memory.md and AGENTS.md']);
+
+    const outcome = await new OneShotSetupEngine(dir).executeSetup({ mcpOnly: true });
+    expect(outcome.success).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'Memory.md'), 'utf8')).toBe(originalMemoryMd);
+    expect(fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8')).toBe(originalAgentsMd);
+    expect(git(dir, ['diff'])).toBe('');
+    expect(fs.existsSync(path.join(dir, 'graph.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.claude.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.agents'))).toBe(false);
+  }, 30_000);
 });

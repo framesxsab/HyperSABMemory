@@ -28,7 +28,8 @@ export class TemporalMemoryEngine {
     category: MemoryRecord['category'],
     content: string,
     tags: string[] = [],
-    structured?: StructuredMemory
+    structured?: StructuredMemory,
+    options?: { syncMemoryFile?: boolean }
   ): MemoryRecord {
     if (!content || !content.trim()) {
       throw new Error('content must be a non-empty string');
@@ -50,7 +51,9 @@ export class TemporalMemoryEngine {
       this.isDuplicateOrContradiction(existing.content, incoming.content)
     );
 
-    this.syncToMemoryFile();
+    if (options?.syncMemoryFile !== false) {
+      this.syncToMemoryFile();
+    }
     return record;
   }
 

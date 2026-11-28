@@ -114,11 +114,20 @@ export class OneShotSetupEngine {
       // 0. Cold-start bootstrap: seed first-boot facts before the engine loads the store.
       const seedResult = await seedWorkspace(this.targetDir);
 
+      const mcpOnly = options.mcpOnly === true;
+
       // 1. Sync Universal IDE Adapters (preserving Git-tracked instruction files unless explicitly opted in)
       const memory = new TemporalMemoryEngine(this.targetDir);
-      memory.remember('architecture', 'Initialized HyperSABMemory one-shot setup with universal IDE adapters.');
+      memory.remember(
+        'architecture',
+        mcpOnly
+          ? 'Initialized HyperSABMemory MCP-only setup.'
+          : 'Initialized HyperSABMemory one-shot setup with universal IDE adapters.',
+        [],
+        undefined,
+        { syncMemoryFile: !mcpOnly }
+      );
 
-      const mcpOnly = options.mcpOnly === true;
       const adapterResult = mcpOnly
         ? { createdFiles: [] as string[], skippedTrackedFiles: [] as string[] }
         : new UniversalAdaptersEngine(this.targetDir).syncAllAdapters({
@@ -129,8 +138,10 @@ export class OneShotSetupEngine {
 
       const contained = await containStoreInGit(this.targetDir);
 
-      const graph = new StructuralGraphEngine(this.targetDir);
-      await graph.updateGraph();
+      if (!mcpOnly) {
+        const graph = new StructuralGraphEngine(this.targetDir);
+        await graph.updateGraph();
+      }
 
       let genesisHash: string | undefined;
       if (options.checkpoint) {

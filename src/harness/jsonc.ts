@@ -109,17 +109,23 @@ export function stripJsoncComments(input: string): string {
     throw new SyntaxError('Unterminated block comment in JSONC');
   }
 
-  // Strip trailing commas outside strings before } or ].
+  // Strip trailing commas outside strings before } or ], rejecting leading or double commas.
   let out = '';
   inString = false;
   escaped = false;
+  let lastSig = '';
   for (let i = 0; i < noComments.length; i++) {
     const ch = noComments[i];
     if (inString) {
       out += ch;
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        lastSig = '"';
+      }
       continue;
     }
     if (ch === '"') {
@@ -132,18 +138,93 @@ export function stripJsoncComments(input: string): string {
       while (look < noComments.length && /\s/.test(noComments[look])) {
         look += 1;
       }
-      if (noComments[look] === '}' || noComments[look] === ']') {
+      const canDropTrailingComma = lastSig !== '' && lastSig !== '{' && lastSig !== '[' && lastSig !== ',' && lastSig !== ':';
+      if (canDropTrailingComma && (noComments[look] === '}' || noComments[look] === ']')) {
         continue;
       }
     }
     out += ch;
+    if (!/\s/.test(ch)) {
+      lastSig = ch;
+    }
   }
 
   return out;
 }
 
+function validateValueNoDuplicateKeys(text: string, start: number): number {
+  const pos = skipWsAndComments(text, start);
+  if (pos >= text.length) {
+    throw new SyntaxError('Unexpected end of JSONC input');
+  }
+  const ch = text[pos];
+  if (ch === '{') {
+    return validateObjectNoDuplicateKeys(text, pos);
+  }
+  if (ch === '[') {
+    let i = skipWsAndComments(text, pos + 1);
+    while (i < text.length) {
+      if (text[i] === ']') return i + 1;
+      i = validateValueNoDuplicateKeys(text, i);
+      i = skipWsAndComments(text, i);
+      if (text[i] === ',') {
+        i = skipWsAndComments(text, i + 1);
+        if (text[i] === ']') return i + 1;
+      } else if (text[i] === ']') {
+        return i + 1;
+      } else {
+        throw new SyntaxError('Expected comma or closing bracket in JSONC array');
+      }
+    }
+    throw new SyntaxError('Unterminated JSONC array');
+  }
+  return scanValueSpan(text, pos).valueEnd;
+}
+
+function validateObjectNoDuplicateKeys(text: string, openBrace: number): number {
+  const seen = new Set<string>();
+  let i = skipWsAndComments(text, openBrace + 1);
+  while (i < text.length) {
+    if (text[i] === '}') return i + 1;
+    if (text[i] !== '"') {
+      throw new SyntaxError('Expected object property key in JSONC');
+    }
+    const keyStart = i;
+    const keyEnd = scanStringEnd(text, keyStart);
+    const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
+    if (seen.has(key)) {
+      throw new SyntaxError(`Duplicate key "${key}" in JSONC`);
+    }
+    seen.add(key);
+    const colon = skipWsAndComments(text, keyEnd);
+    if (text[colon] !== ':') {
+      throw new SyntaxError('Expected colon after key in JSONC');
+    }
+    const valueEnd = validateValueNoDuplicateKeys(text, colon + 1);
+    const afterVal = skipWsAndComments(text, valueEnd);
+    if (text[afterVal] === ',') {
+      i = skipWsAndComments(text, afterVal + 1);
+      if (text[i] === '}') return i + 1;
+    } else if (text[afterVal] === '}') {
+      return afterVal + 1;
+    } else {
+      throw new SyntaxError('Expected comma or closing brace in JSONC object');
+    }
+  }
+  throw new SyntaxError('Unterminated JSONC object');
+}
+
+export function validateNoDuplicateKeys(input: string): void {
+  const { body } = stripBom(input);
+  const start = skipWsAndComments(body, 0);
+  if (start >= body.length) return;
+  validateValueNoDuplicateKeys(body, start);
+}
+
 export function parseJsonc<T = unknown>(input: string): T {
-  return JSON.parse(stripJsoncComments(input)) as T;
+  const parsed = JSON.parse(stripJsoncComments(input)) as T;
+  validateNoDuplicateKeys(input);
+  return parsed;
 }
 
 export function hasJsoncSyntax(input: string): boolean {
@@ -316,8 +397,7 @@ function insertPropertyIntoObject(
   if (precedesNewline) {
     return updated.slice(0, insertPos) + propIndent + formatted + eol + updated.slice(insertPos);
   }
-  const leadingBreak = updated.slice(0, closePos).trimEnd().endsWith('{') && obj.entries.length === 0 ? '' : eol;
-  return updated.slice(0, closePos) + leadingBreak + propIndent + formatted + eol + baseIndent + updated.slice(closePos);
+  return updated.slice(0, closePos) + eol + propIndent + formatted + eol + baseIndent + updated.slice(closePos);
 }
 
 export function upsertJsoncServerEntry(

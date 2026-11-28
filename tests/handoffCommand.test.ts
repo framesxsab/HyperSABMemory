@@ -135,4 +135,70 @@ describe('HyperSABMemory — handoff command (F2)', () => {
     expect(brief).toContain('Run doctor to verify live handshake');
     expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
   });
+
+  it('excludes forgotten/superseded facts and flags expired leases and stale task sources', async () => {
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    const engine = new TemporalMemoryEngine(dir);
+    const obsolete = engine.remember(
+      'decision',
+      'Obsolete rule that must never reappear after forget',
+      [],
+      { nextSteps: 'Obsolete forgotten next step' }
+    );
+    engine.forget(obsolete.id);
+    engine.remember('decision', 'Current active decision for auth tokens');
+
+    const trackedSrc = path.join(dir, 'spec.md');
+    fs.writeFileSync(trackedSrc, '# Initial Spec\n', 'utf8');
+
+    const pastLedger = new TaskLedger(dir, { now: () => new Date('2020-01-01T00:00:00.000Z') });
+    const staleTask = pastLedger.create({
+      goal: 'Validate auth spec',
+      acceptanceCriteria: ['Matches spec.md'],
+      sourceRefs: ['spec.md'],
+      nextAction: 'Ship stale nextAction that must be suppressed'
+    });
+    const claimed = pastLedger.claim({ taskId: staleTask.id, agentId: 'old-agent', leaseMinutes: 5 });
+    pastLedger.checkpoint({
+      taskId: staleTask.id,
+      agentId: 'old-agent',
+      expectedRevision: claimed.revision,
+      leaseGeneration: claimed.leaseGeneration,
+      summary: 'Old stale summary before spec edit',
+      nextAction: 'Ship stale nextAction that must be suppressed'
+    });
+
+    const ledger = new TaskLedger(dir);
+    const completedTask = ledger.create({
+      goal: 'Already finished task',
+      acceptanceCriteria: ['Done']
+    });
+    const claimedDone = ledger.claim({ taskId: completedTask.id, agentId: 'finisher' });
+    ledger.checkpoint({
+      taskId: completedTask.id,
+      agentId: 'finisher',
+      expectedRevision: claimedDone.revision,
+      leaseGeneration: claimedDone.leaseGeneration,
+      state: 'reported_complete',
+      evidencePaths: ['spec.md'],
+      checks: ['spec check passed'],
+      summary: 'Finished summary'
+    });
+
+    // Mutate spec.md after checkpointing so sourceRefs become stale
+    fs.writeFileSync(trackedSrc, '# Changed Spec\n\nBreaking change.\n', 'utf8');
+
+    const brief = await buildHandoffBrief(dir);
+    expect(brief).not.toContain('Obsolete rule that must never reappear');
+    expect(brief).not.toContain('Obsolete forgotten next step');
+    expect(brief).not.toContain('Already finished task');
+    expect(brief).not.toContain('old-agent');
+    expect(brief).toContain('lease expired');
+    expect(brief).not.toContain('Old stale summary before spec edit');
+    expect(brief).not.toContain('Ship stale nextAction that must be suppressed');
+    expect(brief).toContain('stale sources: spec.md');
+    expect(brief).toContain('Re-verify stale sources for task');
+    expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
+  });
 });
