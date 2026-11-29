@@ -177,6 +177,19 @@ flowchart LR
     SNAP --> ROLLBACK["Diff preview + guarded rollback"]
 ```
 
+## Daily engineering task workflows
+
+Coordinate multi-step work across sessions, Codex CLI, and Gemini/Antigravity without reading raw ledger files:
+
+```bash
+hypersabmemory task start "Fix cursor pagination" --source src/routes.ts
+hypersabmemory task checkpoint --done "Fixed slice boundary" --check "vitest 12/12 passed"
+hypersabmemory task release --summary "Ready for review" --next "Verify diff and close"
+hypersabmemory task resume <id> --capsule
+```
+
+See [docs/WORKFLOWS.md](docs/WORKFLOWS.md) and the runnable script [examples/workflows/cross-agent-handoff.mjs](examples/workflows/cross-agent-handoff.mjs).
+
 ## Develop this repo
 
 ```bash

@@ -1,0 +1,105 @@
+# HyperSABMemory Daily Engineering Workflows
+
+HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
+
+Periodic Git auto-commits are **off by default**. No cloud service, telemetry, or mandatory IDE hooks are required.
+
+---
+
+## 1. Six Daily Task Commands
+
+Every `task` command operates directly on `.hypersabmemory/tasks.json` via `TaskLedger` and `restoreTaskContext` — never creating a second ledger and never bypassing lease ownership or revision checks.
+
+| Command | Purpose | Repetitive bookkeeping avoided |
+|---|---|---|
+| `hypersabmemory task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step | Combines `create` + `claim`, supplies safe default acceptance criteria if omitted |
+| `hypersabmemory task list [--all]` | List active tasks, owners, lease state, and stale file alerts | Replaces raw `.hypersabmemory/tasks.json` inspection |
+| `hypersabmemory task show [id]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, and capsule | Auto-resolves when 1 active task exists or by short prefix (`task_xxxxxxxx`) |
+| `hypersabmemory task checkpoint [id] [--done "..."] [--decision "..."]` | Append progress, decisions, checks, and source/evidence hashes | Appends deduplicated items cleanly (no rewriting prior history unless `--replace`), auto-supplies current revision unless `--revision <n>` is passed |
+| `hypersabmemory task resume [id] [--agent <name>]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts with the exact release command |
+| `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release |
+
+> **Ambiguity safety**: When two or more active tasks exist, omitting `[id]` always fails closed (`AMBIGUOUS_ACTIVE_TASK`) and lists every active short ID so tasks are never silently mixed up.
+
+---
+
+## 2. Five End-to-End Engineering Workflows
+
+### Workflow A — Codex Implementation Followed by Gemini Review
+1. **Codex session** starts and claims the implementation task cleanly:
+   ```bash
+   hypersabmemory task start "Fix cursor pagination boundary in routes.ts" \
+     --source src/routes.ts --next "Implement fix and run tests" --agent codex-impl
+   ```
+2. After coding and running tests, **Codex** checkpoints evidence and releases the lease with a clear handoff:
+   ```bash
+   hypersabmemory task checkpoint --done "Fixed off-by-one cursor slice" \
+     --decision "Keep cursor opaque base64 with limit <= 100" \
+     --check "vitest 12/12 passed" --evidence src/routes.ts --remember-decisions --agent codex-impl
+   hypersabmemory task release --summary "Cursor fix tested and ready for review" \
+     --next "Review diff, edge cases, and test coverage" --agent codex-impl
+   ```
+3. **Gemini/Antigravity session** discovers the task, claims it as reviewer, inspects the SHA-256 freshness of every pinned file, and marks completion only after verification:
+   ```bash
+   hypersabmemory task list
+   hypersabmemory task resume <shortId> --agent gemini-review --capsule
+   hypersabmemory task checkpoint <shortId> --clear-issues --check "review + tests verified" \
+     --evidence tests/routes.test.ts --complete --agent gemini-review
+   ```
+
+### Workflow B — Gemini Investigation Followed by Codex Implementation
+1. **Gemini** investigates root cause, pins relevant source modules and engineering decisions (`--remember-decisions`), leaves the concrete next step, and releases:
+   ```bash
+   hypersabmemory task start "Add idempotency key support to POST /orders" \
+     --source src/api/orders.ts --source src/store/db.ts --agent gemini-investigate
+   hypersabmemory task checkpoint --decision "Store idempotency key + response hash in SQLite" \
+     --done "Verified request schema and retry headers" \
+     --next "Implement idempotency middleware and conflict 409 test" \
+     --remember-decisions --agent gemini-investigate
+   hypersabmemory task release --agent gemini-investigate
+   ```
+2. **Codex** runs `hypersabmemory task resume <shortId> --agent codex-impl`, receives the compact `< 600`-token capsule without re-discovering `db.ts` and `orders.ts` conventions, implements, and completes with `--evidence` + `--check`.
+
+### Workflow C — Resuming Work in a Fresh Terminal / Session
+Run one command at the start of any fresh session:
+```bash
+hypersabmemory handoff
+# or to acquire/inspect a specific task:
+hypersabmemory task resume --agent cli-dev --capsule
+```
+Both commands print active branch/git dirty count, sole/selected task goal, next action, recent decisions, and warnings if any pinned file changed on disk since the last checkpoint.
+
+### Workflow D — Recovering From an Interrupted Schema or Config Migration
+If a migration stops mid-flight and its 10-minute lease expires (and another script or developer edited the migration file in between):
+```bash
+hypersabmemory task show <shortId>
+hypersabmemory task resume <shortId> --agent migration-recovery
+```
+`task show` and `task resume` surface **`<file>: modified; re-read before relying on its recorded conclusions`** and mark `decisionsStatus: "historical_unverified"` until the incoming agent re-reads the modified file and checkpoints updated `--source` / `--evidence` hashes.
+
+### Workflow E — Continuing After an Unsuccessful Test or Approach
+Record failed attempts explicitly via `--issue`, `--blocker`, or `--state blocked` rather than leaving undocumented dead ends:
+```bash
+hypersabmemory task checkpoint --state blocked \
+  --issue "Attempted in-memory Set cache; fails across multi-worker processes" \
+  --next "Switch to SQLite UNIQUE index on idempotency_key"
+```
+When the next session resumes and fixes the root cause, clear the resolved issue while recording verification evidence:
+```bash
+hypersabmemory task checkpoint --state claimed --clear-issues --clear-blockers \
+  --decision "Use SQLite UNIQUE constraint instead of in-memory cache" \
+  --check "pytest 14/14 passed" --evidence app/main.py --complete
+```
+
+---
+
+## 3. Coding Client Compatibility Matrix (Verified vs Optional)
+
+| Client | Verified Support Today | How to Connect Without Mandatory Hooks |
+|---|---|---|
+| **OpenAI Codex CLI (`codex`)** | Verified (`AGENTS.md`, shell CLI `hypersabmemory task ...`, optional `codex mcp add`) | `hypersabmemory setup --mcp-only` + `AGENTS.md` (or `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp`) |
+| **Antigravity / Gemini** | Verified (`.agents/skills/hypersabmemory/SKILL.md`, CLI `hypersabmemory task ...`, MCP tools) | `hypersabmemory setup` wires `.agents/skills/` and workspace rules safely without overwriting tracked files |
+| **Claude Code** | Verified MCP config (`.mcp.json`) + `CLAUDE.md` | `hypersabmemory connect` (comment-preserving JSONC). Optional read-only `SessionStart` snippet (`hypersabmemory task list --all` or `hypersabmemory handoff`) can be added manually to `.claude/settings.json` — never installed automatically. |
+| **Cursor** | Verified MCP config (`.cursor/mcp.json`) + `.cursor/rules/hypersabmemory.mdc` | `hypersabmemory setup` preserves user `.mdc` edits across setup/uninstall |
+| **VS Code** | Verified MCP config (`.vscode/mcp.json` using `"servers"` + `"type": "stdio"`) | `hypersabmemory connect` preserves existing `"inputs"` and sibling servers |
+| **Local Dashboard** | Read-only `Engineering Workflows` card (`/api/tasks`) at `http://127.0.0.1:4321` | `hypersabmemory dashboard` (or `watch -d`) |
