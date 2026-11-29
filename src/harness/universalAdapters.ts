@@ -70,6 +70,7 @@ const PROTOCOL = `# HyperSABMemory AI Agent Harness Protocol
 - **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`hypersabmemory watch\` to enable them or \`hypersabmemory checkpoint\` for manual checkpoints.
+- **Task Workflows**: Use \`hypersabmemory task list|start|show|resume|checkpoint|release\` (or \`hypersabmemory_task_context\`) for multi-step handoffs cleanly.
 `;
 
 const DEFAULT_CURSOR_MDC_HEADER = `---

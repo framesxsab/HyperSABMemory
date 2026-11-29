@@ -12,6 +12,8 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HybridSearchEngine } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
+import { TaskLedger } from '../memory/taskLedger.js';
+import { restoreTaskContext } from '../harness/taskContext.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
@@ -59,6 +61,63 @@ export class DashboardServer {
       contextBlock: this.memory.getContextBlock(),
       structuralGraphSummary: this.graph.getGraphSummary()
     });
+  }
+
+  private getTaskWorkflowSnapshot(): {
+    activeCount: number;
+    totalCount: number;
+    tasks: Array<{
+      id: string;
+      shortId: string;
+      state: string;
+      goal: string;
+      owner: string | null;
+      leaseStatus: string;
+      leaseExpiresAt: string | null;
+      revision: number;
+      leaseGeneration: number;
+      nextAction: string;
+      summary: string;
+      estimatedTokens: number;
+      staleSources: string[];
+      warningsCount: number;
+      updatedAt: string;
+    }>;
+  } {
+    try {
+      const ledger = new TaskLedger(this.workspaceDir);
+      const all = ledger.list().sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id));
+      const tasks = all.slice(0, 12).map((task) => {
+        const ctx = restoreTaskContext(this.workspaceDir, task);
+        const staleSources = [...new Set(
+          [...ctx.sources, ...ctx.evidence].filter((s) => s.status !== 'current').map((s) => s.path)
+        )];
+        return {
+          id: task.id,
+          shortId: task.id.length > 13 ? task.id.slice(0, 13) : task.id,
+          state: task.state,
+          goal: task.goal,
+          owner: task.owner ?? null,
+          leaseStatus: ctx.lease.status,
+          leaseExpiresAt: ctx.lease.expiresAt ?? null,
+          revision: task.revision,
+          leaseGeneration: task.leaseGeneration,
+          nextAction: task.nextAction,
+          summary: task.summary,
+          estimatedTokens: ctx.estimatedTokens,
+          staleSources,
+          warningsCount: ctx.warnings.length,
+          updatedAt: task.updatedAt
+        };
+      });
+      return {
+        activeCount: all.filter((t) => t.state !== 'reported_complete').length,
+        totalCount: all.length,
+        tasks
+      };
+    } catch {
+      return { activeCount: 0, totalCount: 0, tasks: [] };
+    }
   }
 
   private readBody(req: http.IncomingMessage): Promise<string> {
@@ -170,6 +229,13 @@ export class DashboardServer {
           );
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ nodes: data.nodes, edges }));
+          return;
+        }
+
+        // Endpoint: /api/tasks (read-only engineering task workflow snapshot)
+        if (url.pathname === '/api/tasks') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(this.getTaskWorkflowSnapshot()));
           return;
         }
 
@@ -459,6 +525,13 @@ export class DashboardServer {
       </div>
       <ul class="history-list" id="history-log"><li class="empty">fetching checkpoints…</li></ul>
     </section>
+    <section class="card" id="tasks-card">
+      <div class="pane-head">
+        <span class="pane-label">Engineering Workflows</span>
+        <span class="pane-meta" id="tasks-status">syncing…</span>
+      </div>
+      <ul class="ledger" id="tasks-log"><li class="empty">checking tasks…</li></ul>
+    </section>
     <section class="card" id="swarm-card">
       <div class="pane-head">
         <span class="pane-label">Swarm Mesh</span>
@@ -596,7 +669,25 @@ export class DashboardServer {
     loadContext();
     loadGraph();
     loadHistory();
+    async function loadTasks() {
+      const res = await fetch('/api/tasks');
+      const data = await res.json();
+      const tasks = data.tasks || [];
+      document.getElementById('tasks-status').textContent = (data.activeCount || 0) + ' active · ' + (data.totalCount || 0) + ' total';
+      const list = document.getElementById('tasks-log');
+      if (tasks.length === 0) {
+        list.innerHTML = '<li class="empty">no tasks yet · run hypersabmemory task start</li>';
+        return;
+      }
+      list.innerHTML = tasks.slice(0, 8).map(function (t) {
+        const lease = t.owner ? (t.owner + ' (' + t.leaseStatus + ')') : t.leaseStatus;
+        const stale = t.staleSources && t.staleSources.length ? ' · stale: ' + t.staleSources.join(', ') : '';
+        return '<li><span class="cat">[' + esc(t.state) + ']</span><span class="fact">' + esc(t.shortId) + ' r' + t.revision + ' · ' + esc(t.goal) + (t.nextAction ? ' → ' + esc(t.nextAction) : '') + '</span><span class="date">' + esc(lease + stale) + '</span></li>';
+      }).join('');
+    }
     loadSwarm();
+    loadTasks();
+    setInterval(loadTasks, 5000);
     setInterval(loadContext, 5000);
     setInterval(loadSwarm, 5000);
   </script>

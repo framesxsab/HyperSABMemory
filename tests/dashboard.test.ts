@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
+import { startTask, checkpointTask } from '../src/cli/taskWorkflow.js';
 
 describe('HyperSABMemory — Dashboard Server API', () => {
   let server: DashboardServer;
@@ -239,5 +240,51 @@ describe('HyperSABMemory — Dashboard Swarm Visibility (F5)', () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('id="swarm-card"');
+  });
+});
+
+describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () => {
+  it('exposes read-only task workflow snapshots and handles empty workspaces cleanly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-tasks-'));
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      const emptyRes = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(emptyRes.status).toBe(200);
+      const emptyData = await emptyRes.json() as { activeCount: number; totalCount: number; tasks: unknown[] };
+      expect(emptyData).toEqual({ activeCount: 0, totalCount: 0, tasks: [] });
+
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+      const started = startTask(dir, {
+        goal: 'Dashboard read-only workflow check',
+        sourcePaths: ['src/index.ts'],
+        agent: 'codex-ui',
+        nextAction: 'Verify stale warning'
+      });
+      // Mutate source after pinning -> /api/tasks should surface staleSources cleanly
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const x = 2;\n', 'utf8');
+      checkpointTask(dir, started.shortId, { agent: 'codex-ui', summary: 'Updated handler' });
+
+      const populatedRes = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(populatedRes.status).toBe(200);
+      const pop = await populatedRes.json() as {
+        activeCount: number;
+        totalCount: number;
+        tasks: Array<{ shortId: string; owner: string; staleSources: string[]; revision: number }>;
+      };
+      expect(pop.activeCount).toBe(1);
+      expect(pop.totalCount).toBe(1);
+      expect(pop.tasks[0].shortId).toBe(started.shortId);
+      expect(pop.tasks[0].owner).toBe('codex-ui');
+      expect(pop.tasks[0].revision).toBe(3);
+      expect(pop.tasks[0].staleSources).toContain('src/index.ts');
+
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+      expect(await htmlRes.text()).toContain('id="tasks-card"');
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
