@@ -86,6 +86,7 @@ export function checkContainedWorkspacePath(
 
   const relFromRoot = path.relative(root, lexicalTarget);
   const segments = relFromRoot.split(path.sep).filter(Boolean);
+  const displayTarget = path.join(workspaceDir, ...segments);
   let current = root;
 
   for (let i = 0; i < segments.length; i += 1) {
@@ -93,7 +94,7 @@ export function checkContainedWorkspacePath(
     const relLabel = segments.slice(0, i + 1).join('/');
     const stat = fs.lstatSync(current, { throwIfNoEntry: false });
     if (!stat) {
-      return { ok: true, absPath: path.join(root, relFromRoot), exists: false };
+      return { ok: true, absPath: displayTarget, exists: false };
     }
     if (stat.isSymbolicLink()) {
       return { ok: false, exists: true, reason: `symbolic link or junction is not allowed: ${relLabel}` };
@@ -111,7 +112,7 @@ export function checkContainedWorkspacePath(
     }
   }
 
-  return { ok: true, absPath: current, exists: true };
+  return { ok: true, absPath: displayTarget, exists: true };
 }
 
 function readSingleLineControlFile(filePath: string): string | null {

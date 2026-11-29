@@ -300,3 +300,20 @@ it('preserves VS Code inputs alongside servers and rolls back atomically on dupl
   const claudeConfig = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as { mcpServers: Record<string, Record<string, unknown>> };
   expect(claudeConfig.mcpServers.hypersabmemory.type).toBeUndefined();
 });
+
+it('preserves caller workspace root aliases (symlinks/junctions/short names) in written MCP paths', () => {
+  const base = makeTempDir('hm-ws-alias-');
+  const realDir = path.join(base, 'real-consumer');
+  const aliasDir = path.join(base, 'alias-consumer');
+  fs.mkdirSync(realDir, { recursive: true });
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  try {
+    fs.symlinkSync(realDir, aliasDir, linkType);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EPERM') return;
+    throw err;
+  }
+
+  const res = new McpAccessEngine(aliasDir).connect();
+  expect(res.written).toContain(path.join(aliasDir, '.vscode', 'mcp.json'));
+});
