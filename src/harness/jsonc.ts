@@ -152,73 +152,12 @@ export function stripJsoncComments(input: string): string {
   return out;
 }
 
-function validateValueNoDuplicateKeys(text: string, start: number): number {
-  const pos = skipWsAndComments(text, start);
-  if (pos >= text.length) {
-    throw new SyntaxError('Unexpected end of JSONC input');
-  }
-  const ch = text[pos];
-  if (ch === '{') {
-    return validateObjectNoDuplicateKeys(text, pos);
-  }
-  if (ch === '[') {
-    let i = skipWsAndComments(text, pos + 1);
-    while (i < text.length) {
-      if (text[i] === ']') return i + 1;
-      i = validateValueNoDuplicateKeys(text, i);
-      i = skipWsAndComments(text, i);
-      if (text[i] === ',') {
-        i = skipWsAndComments(text, i + 1);
-        if (text[i] === ']') return i + 1;
-      } else if (text[i] === ']') {
-        return i + 1;
-      } else {
-        throw new SyntaxError('Expected comma or closing bracket in JSONC array');
-      }
-    }
-    throw new SyntaxError('Unterminated JSONC array');
-  }
-  return scanValueSpan(text, pos).valueEnd;
-}
-
-function validateObjectNoDuplicateKeys(text: string, openBrace: number): number {
-  const seen = new Set<string>();
-  let i = skipWsAndComments(text, openBrace + 1);
-  while (i < text.length) {
-    if (text[i] === '}') return i + 1;
-    if (text[i] !== '"') {
-      throw new SyntaxError('Expected object property key in JSONC');
-    }
-    const keyStart = i;
-    const keyEnd = scanStringEnd(text, keyStart);
-    const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
-    if (seen.has(key)) {
-      throw new SyntaxError(`Duplicate key "${key}" in JSONC`);
-    }
-    seen.add(key);
-    const colon = skipWsAndComments(text, keyEnd);
-    if (text[colon] !== ':') {
-      throw new SyntaxError('Expected colon after key in JSONC');
-    }
-    const valueEnd = validateValueNoDuplicateKeys(text, colon + 1);
-    const afterVal = skipWsAndComments(text, valueEnd);
-    if (text[afterVal] === ',') {
-      i = skipWsAndComments(text, afterVal + 1);
-      if (text[i] === '}') return i + 1;
-    } else if (text[afterVal] === '}') {
-      return afterVal + 1;
-    } else {
-      throw new SyntaxError('Expected comma or closing brace in JSONC object');
-    }
-  }
-  throw new SyntaxError('Unterminated JSONC object');
-}
-
 export function validateNoDuplicateKeys(input: string): void {
   const { body } = stripBom(input);
   const start = skipWsAndComments(body, 0);
-  if (start >= body.length) return;
-  validateValueNoDuplicateKeys(body, start);
+  if (start < body.length) {
+    scanValue(body, start, true);
+  }
 }
 
 export function parseJsonc<T = unknown>(input: string): T {
@@ -299,11 +238,37 @@ function scanCompositeEnd(text: string, openIdx: number): number {
   throw new SyntaxError('Unterminated JSONC object or array');
 }
 
-function scanValueSpan(text: string, start: number): { valueStart: number; valueEnd: number } {
+function scanValue(text: string, start: number, recurse: boolean): { valueStart: number; valueEnd: number } {
   const valueStart = skipWsAndComments(text, start);
+  if (valueStart >= text.length) {
+    throw new SyntaxError('Unexpected end of JSONC input');
+  }
   const ch = text[valueStart];
   if (ch === '"') return { valueStart, valueEnd: scanStringEnd(text, valueStart) };
-  if (ch === '{' || ch === '[') return { valueStart, valueEnd: scanCompositeEnd(text, valueStart) };
+  if (ch === '{') {
+    return {
+      valueStart,
+      valueEnd: recurse ? scanObject(text, valueStart, true).closeBrace + 1 : scanCompositeEnd(text, valueStart)
+    };
+  }
+  if (ch === '[') {
+    if (!recurse) return { valueStart, valueEnd: scanCompositeEnd(text, valueStart) };
+    let i = skipWsAndComments(text, valueStart + 1);
+    while (i < text.length) {
+      if (text[i] === ']') return { valueStart, valueEnd: i + 1 };
+      i = scanValue(text, i, true).valueEnd;
+      i = skipWsAndComments(text, i);
+      if (text[i] === ',') {
+        i = skipWsAndComments(text, i + 1);
+        if (text[i] === ']') return { valueStart, valueEnd: i + 1 };
+      } else if (text[i] === ']') {
+        return { valueStart, valueEnd: i + 1 };
+      } else {
+        throw new SyntaxError('Expected comma or closing bracket in JSONC array');
+      }
+    }
+    throw new SyntaxError('Unterminated JSONC array');
+  }
   let i = valueStart;
   while (i < text.length) {
     const c = text[i];
@@ -315,8 +280,9 @@ function scanValueSpan(text: string, start: number): { valueStart: number; value
   return { valueStart, valueEnd: i };
 }
 
-function scanObject(text: string, openBrace: number): ScannedObject {
+function scanObject(text: string, openBrace: number, recurse = false): ScannedObject {
   const entries: JsoncEntrySpan[] = [];
+  const seen = new Set<string>();
   let i = skipWsAndComments(text, openBrace + 1);
   let hasTrailingComma = false;
 
@@ -330,20 +296,26 @@ function scanObject(text: string, openBrace: number): ScannedObject {
     const keyStart = i;
     const keyEnd = scanStringEnd(text, keyStart);
     const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
+    if (seen.has(key)) {
+      throw new SyntaxError(`Duplicate key "${key}" in JSONC`);
+    }
+    seen.add(key);
     const colon = skipWsAndComments(text, keyEnd);
     if (text[colon] !== ':') {
       throw new SyntaxError('Expected colon after key in JSONC');
     }
-    const { valueStart, valueEnd } = scanValueSpan(text, colon + 1);
+    const { valueStart, valueEnd } = scanValue(text, colon + 1, recurse);
     const afterVal = skipWsAndComments(text, valueEnd);
     let commaAfter: number | undefined;
     if (text[afterVal] === ',') {
       commaAfter = afterVal;
       i = skipWsAndComments(text, afterVal + 1);
       hasTrailingComma = text[i] === '}';
-    } else {
+    } else if (text[afterVal] === '}') {
       hasTrailingComma = false;
       i = afterVal;
+    } else {
+      throw new SyntaxError('Expected comma or closing brace in JSONC object');
     }
     entries.push({ key, keyStart, valueStart, valueEnd, commaAfter });
   }

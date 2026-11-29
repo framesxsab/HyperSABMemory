@@ -51,6 +51,69 @@ export function isPathContained(rootPath: string, targetPath: string): boolean {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+export type ContainedWorkspacePathResult =
+  | { ok: true; absPath: string; exists: boolean }
+  | { ok: false; exists: boolean; reason: string };
+
+/**
+ * Verifies that `relativePath` resolves strictly inside `workspaceDir` with zero
+ * symlinks or Windows NTFS junctions along any existing path segment.
+ */
+export function checkContainedWorkspacePath(
+  workspaceDir: string,
+  relativePath: string,
+  expectedLeaf: 'file' | 'dir'
+): ContainedWorkspacePathResult {
+  if (!relativePath || relativePath.includes('\0') || path.isAbsolute(relativePath)) {
+    return { ok: false, exists: false, reason: `unsafe workspace-relative path: ${relativePath}` };
+  }
+
+  let root: string;
+  try {
+    const rootStat = fs.statSync(workspaceDir);
+    if (!rootStat.isDirectory()) {
+      return { ok: false, exists: false, reason: 'workspace root must be a directory' };
+    }
+    root = canonicalPath(workspaceDir);
+  } catch (err) {
+    return { ok: false, exists: false, reason: (err as Error).message };
+  }
+
+  const lexicalTarget = path.resolve(root, relativePath);
+  if (!isPathContained(root, lexicalTarget) || lexicalTarget === root) {
+    return { ok: false, exists: false, reason: `path escapes workspace root: ${relativePath}` };
+  }
+
+  const relFromRoot = path.relative(root, lexicalTarget);
+  const segments = relFromRoot.split(path.sep).filter(Boolean);
+  let current = root;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]);
+    const relLabel = segments.slice(0, i + 1).join('/');
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) {
+      return { ok: true, absPath: path.join(root, relFromRoot), exists: false };
+    }
+    if (stat.isSymbolicLink()) {
+      return { ok: false, exists: true, reason: `symbolic link or junction is not allowed: ${relLabel}` };
+    }
+    if (!isPathContained(root, canonicalPath(current))) {
+      return { ok: false, exists: true, reason: `path escapes workspace root: ${relLabel}` };
+    }
+    const isLeaf = i === segments.length - 1;
+    if (!isLeaf) {
+      if (!stat.isDirectory()) {
+        return { ok: false, exists: true, reason: `expected regular directory: ${relLabel}` };
+      }
+    } else if (expectedLeaf === 'file' ? !stat.isFile() : !stat.isDirectory()) {
+      return { ok: false, exists: true, reason: `expected regular ${expectedLeaf}: ${relLabel}` };
+    }
+  }
+
+  return { ok: true, absPath: current, exists: true };
+}
+
 function readSingleLineControlFile(filePath: string): string | null {
   let stat: fs.Stats;
   try {
@@ -204,11 +267,14 @@ export function verifyGitWorktree(
 /** Discover and cryptographically/structurally verify Git worktree metadata without trusting forged .git files. */
 export async function resolveVerifiedGitWorktree(workspaceDir: string): Promise<GitWorktreeResolution> {
   try {
-    const [{ stdout: gitDirRaw }, { stdout: toplevelRaw }] = await Promise.all([
+    const [gitDirRes, toplevelRes] = await Promise.allSettled([
       execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: workspaceDir }),
       execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: workspaceDir })
     ]);
-    return verifyGitWorktree(workspaceDir, gitDirRaw, toplevelRaw);
+    if (gitDirRes.status !== 'fulfilled' || toplevelRes.status !== 'fulfilled') {
+      return { status: 'invalid', reason: 'not a git repository' };
+    }
+    return verifyGitWorktree(workspaceDir, gitDirRes.value.stdout, toplevelRes.value.stdout);
   } catch {
     return { status: 'invalid', reason: 'not a git repository' };
   }

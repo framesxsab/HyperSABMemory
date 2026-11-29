@@ -224,4 +224,37 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     expect(fs.existsSync(path.join(dir, '.claude.json'))).toBe(false);
     expect(fs.existsSync(path.join(dir, '.agents'))).toBe(false);
   }, 30_000);
+
+  it('injects accurate off-by-default checkpoint rules and skips symlinked or junctioned .cursor/rules on ingest', async () => {
+    const base = makeTempDir('hm-ingest-contain-');
+    const dir = path.join(base, 'repo');
+    const outside = path.join(base, 'outside');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.mdc'), 'EXTERNAL_SECRET_RULE', 'utf8');
+    fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    let linked = false;
+    try {
+      fs.symlinkSync(outside, path.join(dir, '.cursor', 'rules'), linkType);
+      linked = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+    }
+
+    if (linked) {
+      const adapters = new UniversalAdaptersEngine(dir);
+      expect(adapters.ingestNativeRules().some((r) => r.body.includes('EXTERNAL_SECRET_RULE'))).toBe(false);
+      expect(() => adapters.syncAllAdapters()).toThrow(/symbolic link or junction/i);
+    }
+
+    const cleanRepo = makeTempDir('hm-protocol-copy-');
+    expect((await new OneShotSetupEngine(cleanRepo).executeSetup()).success).toBe(true);
+    for (const rel of ['AGENTS.md', path.join('.cursor', 'rules', 'hypersabmemory.mdc')]) {
+      const content = fs.readFileSync(path.join(cleanRepo, rel), 'utf8');
+      expect(content).toContain('Periodic auto-checkpoints are off by default');
+      expect(content).not.toContain('auto-checkpointed every 3-5m');
+    }
+  }, 30_000);
 });

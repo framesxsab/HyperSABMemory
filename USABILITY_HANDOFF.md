@@ -120,3 +120,13 @@ Reproduced directly against npm `hypersabmemory@1.5.0-preview.3` in fresh temp w
 2. **Non-Destructive Setup & Uninstall Idempotency**: Verify Git-tracked instruction files are skipped by default, pre-existing empty untracked user files are never deleted on `remove`, repeated `setup`/`remove` cycles stay idempotent, and malformed/duplicate-key MCP configs trigger full atomic rollback without side effects.
 3. **Real End-to-End Multi-Session Recovery**: Exercise memory capture -> fresh process recall -> MCP task create/claim/checkpoint -> `task_context` & CLI `handoff` recovery (`<= 600` tokens), plus automatic stale-source / expired-lease invalidation and zero forgotten/superseded leaks.
 4. **Release Matrix & Safety Preservation**: Pass `9/9` hosted cross-platform CI (`ubuntu`/`macos`/`windows` × Node `20`/`22`/`24`), upgrade checks from `1.4.0` / `1.4.1` / `1.5.0-preview.3`, `npm run package:smoke`, and all existing zero-leak / zero-unsupported-assertion guards (repeating full Gate 5.5 only if core retrieval/memory engine behavior is changed).
+
+---
+
+## 9. Final Source-Review Hardening (Post-`5af7622`)
+
+1. **Canonical Workspace Containment (`src/harness/gitWorktree.ts`, `universalAdapters.ts`, `mcpAccess.ts`, `removeCommand.ts`)**: Added `checkContainedWorkspacePath` reusing `canonicalPath` (`fs.realpathSync.native` on Windows) and `isPathContained` to walk every path segment via `lstatSync` and reject symlinks and Windows NTFS junctions across adapter ingest/write, `.hypersabmemory/managed_files.json`, MCP inspection/merge, and `remove` cleanup/parent pruning.
+2. **Cursor Rule User Content Preservation (`src/harness/universalAdapters.ts`, `src/cli/removeCommand.ts`)**: Switched `.cursor/rules/hypersabmemory.mdc` to marker-based merging (`injectHypersabmemorySection`) and `DEFAULT_CURSOR_MDC_FRONTMATTER` checking so pre-existing rules and post-generation user edits survive both `setup` and `remove`.
+3. **Accurate Uninstall Failure Reporting (`src/cli/removeCommand.ts`, `src/cli/index.ts`)**: `removeInjection` returns structured `errors: RemoveError[]` whenever a path is rejected or an MCP/`.claude.json`/rule/store operation fails, and `hypersabmemory remove` exits `1` with explicit error lines instead of claiming full cleanup.
+4. **JSONC Maintenance Simplification (`src/harness/jsonc.ts`)**: Consolidated the separate duplicate-key validator walker into `scanValue` / `scanObject` (`527 → 456` lines) while keeping zero runtime dependencies and full duplicate-key / stray-comma rejection.
+5. **Accurate Injected Checkpoint Copy (`src/harness/universalAdapters.ts`)**: Updated `PROTOCOL` (`Checkpoint Safety`) to state that periodic auto-checkpoints are off by default unless `hypersabmemory watch` is run.

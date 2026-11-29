@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'fs';
 import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
@@ -219,8 +220,111 @@ describe('HyperSABMemory — remove command (H1)', () => {
     }
     if (!symlinkCreated) return;
 
-    removeInjection(dir);
+    const removeRes = removeInjection(dir);
+    expect(removeRes.errors.some((e) => e.file === '.mcp.json')).toBe(true);
     expect(fs.readFileSync(externalTarget, 'utf8')).toBe(originalTargetBody);
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
+
+  it('preserves user edits made to .cursor/rules/hypersabmemory.mdc across repeated setup and uninstall', async () => {
+    const dir = tmpDir();
+    const { OneShotSetupEngine } = await import('../src/cli/oneShotSetup.js');
+
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    const cursorRule = path.join(dir, '.cursor', 'rules', 'hypersabmemory.mdc');
+    expect(fs.existsSync(cursorRule)).toBe(true);
+    const initialBody = fs.readFileSync(cursorRule, 'utf8');
+    expect(initialBody).toContain('Periodic auto-checkpoints are off by default');
+    expect(initialBody).not.toContain('auto-checkpointed every 3-5m');
+
+    // Append user-authored rules after generation
+    fs.appendFileSync(cursorRule, '\n# User Custom Cursor Rule\nAlways run strict typechecks.\n', 'utf8');
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    const afterReSetup = fs.readFileSync(cursorRule, 'utf8');
+    expect(afterReSetup).toContain('# User Custom Cursor Rule');
+    expect(afterReSetup).toContain('Always run strict typechecks.');
+
+    const res = removeInjection(dir);
+    expect(res.errors).toEqual([]);
+    expect(fs.existsSync(cursorRule)).toBe(true);
+    const afterRemove = fs.readFileSync(cursorRule, 'utf8');
+    expect(afterRemove).toContain('# User Custom Cursor Rule');
+    expect(afterRemove).toContain('Always run strict typechecks.');
+    expect(afterRemove).not.toContain('HYPERSABMEMORY:START');
+  });
+
+  it('preserves pre-existing markerless user .cursor/rules/hypersabmemory.mdc across setup and remove', async () => {
+    const dir = tmpDir();
+    const { OneShotSetupEngine } = await import('../src/cli/oneShotSetup.js');
+    const cursorRule = path.join(dir, '.cursor', 'rules', 'hypersabmemory.mdc');
+    fs.mkdirSync(path.dirname(cursorRule), { recursive: true });
+    fs.writeFileSync(cursorRule, '---\ndescription: My team Cursor rules\n---\nKeep formatting consistent.\n', 'utf8');
+
+    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect(fs.readFileSync(cursorRule, 'utf8')).toContain('Keep formatting consistent.');
+
+    const res = removeInjection(dir);
+    expect(res.errors).toEqual([]);
+    expect(fs.existsSync(cursorRule)).toBe(true);
+    const afterRemove = fs.readFileSync(cursorRule, 'utf8');
+    expect(afterRemove).toContain('Keep formatting consistent.');
+    expect(afterRemove).not.toContain('HYPERSABMEMORY:START');
+  });
+
+  it('rejects symlinked or junctioned parent directories during setup and remove without mutating external files', async () => {
+    const parentRoot = tmpDir();
+    const workspace = path.join(parentRoot, 'workspace');
+    const outside = path.join(parentRoot, 'outside');
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(path.join(outside, 'rules'), { recursive: true });
+
+    const externalMcp = path.join(outside, 'mcp.json');
+    const externalMcpBody = JSON.stringify({ mcpServers: { hypersabmemory: { command: 'node', args: ['mcp'] } } });
+    fs.writeFileSync(externalMcp, externalMcpBody, 'utf8');
+
+    const externalRule = path.join(outside, 'rules', 'hypersabmemory.mdc');
+    const externalRuleBody = '<!-- HYPERSABMEMORY:START -->\nExternal rule\n<!-- HYPERSABMEMORY:END -->\n';
+    fs.writeFileSync(externalRule, externalRuleBody, 'utf8');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    try {
+      fs.symlinkSync(outside, path.join(workspace, '.cursor'), linkType);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw err;
+    }
+
+    expect(() => new UniversalAdaptersEngine(workspace).syncAllAdapters()).toThrow(/symbolic link or junction/i);
+    expect(() => new McpAccessEngine(workspace).connect()).toThrow(/symbolic link or junction/i);
+
+    const removed = removeInjection(workspace);
+    expect(removed.errors.some((e) => e.file === '.cursor/mcp.json')).toBe(true);
+    expect(removed.errors.some((e) => e.file === '.cursor/rules/hypersabmemory.mdc')).toBe(true);
+    expect(fs.readFileSync(externalMcp, 'utf8')).toBe(externalMcpBody);
+    expect(fs.readFileSync(externalRule, 'utf8')).toBe(externalRuleBody);
+  });
+
+  it('reports cleanup failures accurately and sets non-zero CLI exit code when configs cannot be parsed', () => {
+    const dir = tmpDir();
+    fs.mkdirSync(path.join(dir, '.vscode'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.vscode', 'mcp.json'), '{ "servers": corrupt ', 'utf8');
+    fs.writeFileSync(path.join(dir, '.claude.json'), '{ invalid json', 'utf8');
+
+    const res = removeInjection(dir);
+    expect(res.errors.map((e) => e.file).sort()).toEqual(['.claude.json', '.vscode/mcp.json']);
+
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    let exitStatus = 0;
+    let output = '';
+    try {
+      execFileSync(process.execPath, [cli, 'remove'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+    } catch (err) {
+      const failed = err as { status?: number; stdout?: string; stderr?: string };
+      exitStatus = failed.status ?? 1;
+      output = `${failed.stdout ?? ''}\n${failed.stderr ?? ''}`;
+    }
+    expect(exitStatus).toBe(1);
+    expect(output).toContain('.vscode/mcp.json');
+    expect(output).toContain('.claude.json');
   });
 });

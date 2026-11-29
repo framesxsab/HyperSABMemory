@@ -8,6 +8,7 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import { removeJsoncServerEntry } from '../harness/jsonc.js';
 
 // Marker literals mirror src/harness/universalAdapters.ts; redefined here because
@@ -18,16 +19,16 @@ const END = '<!-- HYPERSABMEMORY:END -->';
 const DEFAULT_SKILL_FRONTMATTER =
   /^---\r?\nname:\s*hypersabmemory\r?\ndescription:\s*Universal IDE Context Harness & Memory Engine\r?\n---\s*$/;
 
+const DEFAULT_CURSOR_MDC_FRONTMATTER =
+  /^---\r?\ndescription:\s*HyperSABMemory agent rules\r?\nglobs:\s*"\*"\r?\nalwaysApply:\s*true\r?\n---\s*$/;
+
 const MARKER_RULE_FILES = [
   'AGENTS.md',
   'CLAUDE.md',
   '.windsurfrules',
   path.join('.github', 'copilot-instructions.md'),
   '.clinerules',
-  path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md')
-];
-
-const GENERATED_FILES = [
+  path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md'),
   path.join('.cursor', 'rules', 'hypersabmemory.mdc')
 ];
 
@@ -37,10 +38,16 @@ const MCP_TARGETS: Array<{ file: string; key: 'mcpServers' | 'servers' }> = [
   { file: path.join('.vscode', 'mcp.json'), key: 'servers' }
 ];
 
+export interface RemoveError {
+  file: string;
+  reason: string;
+}
+
 export interface RemoveResult {
   cleanedFiles: string[];
   removedFiles: string[];
   storeRemoved: boolean;
+  errors: RemoveError[];
 }
 
 function stripInjectedSections(content: string): string {
@@ -60,15 +67,21 @@ function isGitTracked(workspaceDir: string, relativePath: string): boolean {
   }
 }
 
-function pruneEmptyParents(workspaceDir: string, filePath: string, stopAtRelDirs: string[]): void {
-  const stopSet = new Set(stopAtRelDirs.map((rel) => path.resolve(workspaceDir, rel)));
-  let current = path.dirname(filePath);
-  while (current !== path.resolve(workspaceDir) && current.startsWith(path.resolve(workspaceDir) + path.sep)) {
-    if (!stopSet.has(current)) break;
+function normalizeManagedKey(relativePath: string): string {
+  const posix = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+function pruneEmptyParents(workspaceDir: string, relativeFilePath: string, stopAtRelDirs: string[]): void {
+  const stopSet = new Set(stopAtRelDirs.map(normalizeManagedKey));
+  let currentRel = path.dirname(relativeFilePath);
+  while (currentRel && currentRel !== '.' && stopSet.has(normalizeManagedKey(currentRel))) {
+    const check = checkContainedWorkspacePath(workspaceDir, currentRel, 'dir');
+    if (!check.ok || !check.exists) break;
     try {
-      if (fs.readdirSync(current).length === 0) {
-        fs.rmdirSync(current);
-        current = path.dirname(current);
+      if (fs.readdirSync(check.absPath).length === 0) {
+        fs.rmdirSync(check.absPath);
+        currentRel = path.dirname(currentRel);
       } else {
         break;
       }
@@ -78,22 +91,12 @@ function pruneEmptyParents(workspaceDir: string, filePath: string, stopAtRelDirs
   }
 }
 
-function isRegularFile(absPath: string): boolean {
-  const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
-  return Boolean(stat && !stat.isSymbolicLink() && stat.isFile());
-}
-
-function normalizeManagedKey(relativePath: string): string {
-  const posix = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  return process.platform === 'win32' ? posix.toLowerCase() : posix;
-}
-
 function readManagedCreatedFiles(workspaceDir: string): Set<string> {
-  const manifestPath = path.join(workspaceDir, '.hypersabmemory', 'managed_files.json');
+  const check = checkContainedWorkspacePath(workspaceDir, path.join('.hypersabmemory', 'managed_files.json'), 'file');
   const out = new Set<string>();
-  if (!isRegularFile(manifestPath)) return out;
+  if (!check.ok || !check.exists) return out;
   try {
-    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as { createdFiles?: unknown };
+    const parsed = JSON.parse(fs.readFileSync(check.absPath, 'utf-8')) as { createdFiles?: unknown };
     if (Array.isArray(parsed?.createdFiles)) {
       for (const item of parsed.createdFiles) {
         if (typeof item === 'string' && item.trim()) {
@@ -124,63 +127,119 @@ function atomicWriteFile(absPath: string, content: string): void {
   }
 }
 
+function canRemoveEmptiedRuleFile(relativePath: string, stripped: string): boolean {
+  if (stripped.trim() === '') return true;
+  if (relativePath === path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md')) {
+    return DEFAULT_SKILL_FRONTMATTER.test(stripped);
+  }
+  if (relativePath === path.join('.cursor', 'rules', 'hypersabmemory.mdc')) {
+    return DEFAULT_CURSOR_MDC_FRONTMATTER.test(stripped);
+  }
+  return false;
+}
+
+function pruneDirsForRule(relativePath: string): string[] {
+  if (relativePath === path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md')) {
+    return [
+      path.join('.agents', 'skills', 'hypersabmemory'),
+      path.join('.agents', 'skills'),
+      '.agents'
+    ];
+  }
+  if (relativePath === path.join('.cursor', 'rules', 'hypersabmemory.mdc')) {
+    return [path.join('.cursor', 'rules'), '.cursor'];
+  }
+  return [];
+}
+
 function stripRuleFile(
   workspaceDir: string,
   relativePath: string,
   managedCreated: ReadonlySet<string>,
   cleaned: string[],
-  removed: string[]
+  removed: string[],
+  errors: RemoveError[]
 ): void {
-  const abs = path.join(workspaceDir, relativePath);
-  if (!isRegularFile(abs)) return;
-  const original = fs.readFileSync(abs, 'utf-8');
-  if (!original.includes(START)) return;
-  const stripped = stripInjectedSections(original);
-  const isGeneratedSkillOnly =
-    relativePath === path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md') &&
-    DEFAULT_SKILL_FRONTMATTER.test(stripped);
-
-  if (
-    (stripped.trim() === '' || isGeneratedSkillOnly) &&
-    !isGitTracked(workspaceDir, relativePath) &&
-    managedCreated.has(normalizeManagedKey(relativePath))
-  ) {
-    fs.rmSync(abs, { force: true });
-    removed.push(abs);
-    pruneEmptyParents(workspaceDir, abs, [
-      path.join('.agents', 'skills', 'hypersabmemory'),
-      path.join('.agents', 'skills'),
-      '.agents'
-    ]);
+  const relPosix = relativePath.replace(/\\/g, '/');
+  const check = checkContainedWorkspacePath(workspaceDir, relativePath, 'file');
+  if (!check.ok) {
+    errors.push({ file: relPosix, reason: check.reason });
     return;
   }
-  atomicWriteFile(abs, stripped);
-  cleaned.push(abs);
+  if (!check.exists) return;
+
+  try {
+    const abs = check.absPath;
+    const original = fs.readFileSync(abs, 'utf-8');
+    if (!original.includes(START)) return;
+    const stripped = stripInjectedSections(original);
+
+    if (
+      canRemoveEmptiedRuleFile(relativePath, stripped) &&
+      !isGitTracked(workspaceDir, relativePath) &&
+      managedCreated.has(normalizeManagedKey(relativePath))
+    ) {
+      fs.rmSync(abs, { force: true });
+      removed.push(abs);
+      const pruneTargets = pruneDirsForRule(relativePath);
+      if (pruneTargets.length > 0) {
+        pruneEmptyParents(workspaceDir, relativePath, pruneTargets);
+      }
+      return;
+    }
+    atomicWriteFile(abs, stripped);
+    cleaned.push(abs);
+  } catch (err) {
+    errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
+  }
 }
 
-function removeMcpEntry(workspaceDir: string, target: { file: string; key: 'mcpServers' | 'servers' }, cleaned: string[]): void {
-  const abs = path.join(workspaceDir, target.file);
-  if (!isRegularFile(abs)) return;
+function removeMcpEntry(
+  workspaceDir: string,
+  target: { file: string; key: 'mcpServers' | 'servers' },
+  cleaned: string[],
+  errors: RemoveError[]
+): void {
+  const relPosix = target.file.replace(/\\/g, '/');
+  const check = checkContainedWorkspacePath(workspaceDir, target.file, 'file');
+  if (!check.ok) {
+    errors.push({ file: relPosix, reason: check.reason });
+    return;
+  }
+  if (!check.exists) return;
+
   try {
-    const raw = fs.readFileSync(abs, 'utf-8');
+    const raw = fs.readFileSync(check.absPath, 'utf-8');
     const updated = removeJsoncServerEntry(raw, target.key, 'hypersabmemory');
     if (!updated.changed) return;
-    atomicWriteFile(abs, updated.text);
-    cleaned.push(abs);
-  } catch {
-    return;
+    atomicWriteFile(check.absPath, updated.text);
+    cleaned.push(check.absPath);
+  } catch (err) {
+    errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
   }
 }
 
-function cleanClaudeJson(workspaceDir: string, cleaned: string[]): void {
-  const abs = path.join(workspaceDir, '.claude.json');
-  if (!isRegularFile(abs)) return;
-  let payload: Record<string, unknown>;
-  try {
-    payload = JSON.parse(fs.readFileSync(abs, 'utf-8')) as Record<string, unknown>;
-  } catch {
+function cleanClaudeJson(workspaceDir: string, cleaned: string[], errors: RemoveError[]): void {
+  const check = checkContainedWorkspacePath(workspaceDir, '.claude.json', 'file');
+  if (!check.ok) {
+    errors.push({ file: '.claude.json', reason: check.reason });
     return;
   }
+  if (!check.exists) return;
+
+  let payload: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(check.absPath, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      errors.push({ file: '.claude.json', reason: 'expected a JSON object' });
+      return;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch (err) {
+    errors.push({ file: '.claude.json', reason: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+
   const instructions = payload.instructions;
   if (typeof instructions !== 'string' || !instructions.includes(START)) return;
   const stripped = stripInjectedSections(instructions).trim();
@@ -189,47 +248,45 @@ function cleanClaudeJson(workspaceDir: string, cleaned: string[]): void {
   } else {
     delete payload.instructions;
   }
-  atomicWriteFile(abs, `${JSON.stringify(payload, null, 2)}\n`);
-  cleaned.push(abs);
+  try {
+    atomicWriteFile(check.absPath, `${JSON.stringify(payload, null, 2)}\n`);
+    cleaned.push(check.absPath);
+  } catch (err) {
+    errors.push({ file: '.claude.json', reason: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /**
- * Removes everything HyperSABMemory injected into the workspace. Idempotent
- * and safe on workspaces where setup never ran.
+ * Removes everything HyperSABMemory injected into the workspace. Idempotent,
+ * contained inside the workspace root, and reports cleanup failures honestly.
  */
 export function removeInjection(workspaceDir: string): RemoveResult {
   const cleanedFiles: string[] = [];
   const removedFiles: string[] = [];
+  const errors: RemoveError[] = [];
   const managedCreated = readManagedCreatedFiles(workspaceDir);
 
   for (const relativePath of MARKER_RULE_FILES) {
-    stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles);
+    stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles, errors);
   }
-  cleanClaudeJson(workspaceDir, cleanedFiles);
+  cleanClaudeJson(workspaceDir, cleanedFiles, errors);
 
   for (const target of MCP_TARGETS) {
-    removeMcpEntry(workspaceDir, target, cleanedFiles);
+    removeMcpEntry(workspaceDir, target, cleanedFiles, errors);
   }
 
-  for (const relativePath of GENERATED_FILES) {
-    const abs = path.join(workspaceDir, relativePath);
-    if (!isRegularFile(abs)) continue;
-    if (isGitTracked(workspaceDir, relativePath)) continue;
-    const body = fs.readFileSync(abs, 'utf-8');
-    if (!managedCreated.has(normalizeManagedKey(relativePath)) && !body.includes('description: HyperSABMemory agent rules')) {
-      continue;
+  let storeRemoved = false;
+  const storeCheck = checkContainedWorkspacePath(workspaceDir, '.hypersabmemory', 'dir');
+  if (!storeCheck.ok) {
+    errors.push({ file: '.hypersabmemory', reason: storeCheck.reason });
+  } else if (storeCheck.exists) {
+    try {
+      fs.rmSync(storeCheck.absPath, { recursive: true, force: true });
+      storeRemoved = true;
+    } catch (err) {
+      errors.push({ file: '.hypersabmemory', reason: err instanceof Error ? err.message : String(err) });
     }
-    fs.rmSync(abs, { force: true });
-    removedFiles.push(abs);
-    pruneEmptyParents(workspaceDir, abs, [path.join('.cursor', 'rules'), '.cursor']);
   }
 
-  const storeDir = path.join(workspaceDir, '.hypersabmemory');
-  const storeStat = fs.lstatSync(storeDir, { throwIfNoEntry: false });
-  const storeRemoved = Boolean(storeStat && !storeStat.isSymbolicLink() && storeStat.isDirectory());
-  if (storeRemoved) {
-    fs.rmSync(storeDir, { recursive: true, force: true });
-  }
-
-  return { cleanedFiles, removedFiles, storeRemoved };
+  return { cleanedFiles, removedFiles, storeRemoved, errors };
 }

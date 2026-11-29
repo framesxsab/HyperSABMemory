@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { checkContainedWorkspacePath } from './gitWorktree.js';
 import { hasJsoncSyntax, parseJsonc, upsertJsoncServerEntry } from './jsonc.js';
 
 export type McpHost = 'cursor' | 'claude' | 'vscode';
@@ -122,22 +123,22 @@ export function inspectMcpConfigFile(
   relativePath: string,
   key: 'mcpServers' | 'servers'
 ): McpConfigInspection {
-  const abs = path.join(workspaceDir, relativePath);
-  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
-  if (!stat) {
-    return { file: relativePath, key, exists: false, valid: true, hasHypersabmemory: false, isJsonc: false };
-  }
-  if (!stat.isFile()) {
+  const check = checkContainedWorkspacePath(workspaceDir, relativePath, 'file');
+  if (!check.ok) {
     return {
       file: relativePath,
       key,
-      exists: true,
+      exists: check.exists,
       valid: false,
       hasHypersabmemory: false,
       isJsonc: false,
-      error: 'expected a regular configuration file'
+      error: check.reason
     };
   }
+  if (!check.exists) {
+    return { file: relativePath, key, exists: false, valid: true, hasHypersabmemory: false, isJsonc: false };
+  }
+  const abs = check.absPath;
   try {
     const raw = fs.readFileSync(abs, 'utf-8');
     const isJsonc = hasJsoncSyntax(raw);
@@ -285,20 +286,18 @@ ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
     launch: McpLaunch,
     extra: Record<string, string> = {}
   ): { abs: string; content: string; original?: Buffer; mode?: number } {
-    const abs = path.join(this.workspaceDir, relativePath);
     const entryValue = { command: launch.command, args: launch.args, ...extra };
     let original: Buffer | undefined;
     let mode: number | undefined;
     let baseText = '{}';
     try {
-      const parent = path.dirname(abs);
-      if (parent !== path.resolve(this.workspaceDir) && parent !== this.workspaceDir) {
-        const directory = fs.lstatSync(parent, { throwIfNoEntry: false });
-        if (directory && !directory.isDirectory()) throw new Error('expected a regular configuration directory');
+      const check = checkContainedWorkspacePath(this.workspaceDir, relativePath, 'file');
+      if (!check.ok) {
+        throw new Error(check.reason);
       }
-      const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
-      if (stat) {
-        if (!stat.isFile()) throw new Error('expected a regular configuration file');
+      const abs = check.absPath;
+      if (check.exists) {
+        const stat = fs.lstatSync(abs);
         mode = stat.mode & 0o777;
         original = fs.readFileSync(abs);
         baseText = original.toString('utf-8');

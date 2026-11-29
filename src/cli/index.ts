@@ -462,6 +462,14 @@ program
     if (result.storeRemoved) {
       console.log(picocolors.green('✔ Removed .hypersabmemory/ store directory.'));
     }
+    if (result.errors.length > 0) {
+      for (const err of result.errors) {
+        console.log(picocolors.red(`✖ Failed to clean ${err.file}: ${err.reason}`));
+      }
+      console.log(picocolors.red(`✖ Uninstall completed with ${result.errors.length} error(s); some workspace files could not be cleaned.`));
+      process.exitCode = 1;
+      return;
+    }
     if (result.cleanedFiles.length === 0 && result.removedFiles.length === 0 && !result.storeRemoved) {
       console.log(picocolors.yellow('ℹ Nothing to remove — no HyperSABMemory artifacts found.'));
     }
