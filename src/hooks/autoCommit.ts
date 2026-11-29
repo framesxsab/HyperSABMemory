@@ -98,19 +98,27 @@ export class AutoCommitEngine {
     return operation;
   }
 
+  private async execAllSettled(argLists: string[][]): Promise<string[] | null> {
+    const settled = await Promise.allSettled(
+      argLists.map((args) => execFileAsync('git', args, { cwd: this.workspaceDir }))
+    );
+    if (settled.some((entry) => entry.status !== 'fulfilled')) {
+      return null;
+    }
+    return settled.map((entry) => (entry as PromiseFulfilledResult<{ stdout: string }>).value.stdout);
+  }
+
   private async runCheckpoint(customReason?: string): Promise<CheckpointResult> {
     let heldLock: string | undefined;
     try {
-      let gitDirRaw: string;
-      let toplevelRaw: string;
-      try {
-        [{ stdout: gitDirRaw }, { stdout: toplevelRaw }] = await Promise.all([
-          execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: this.workspaceDir }),
-          execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: this.workspaceDir })
-        ]);
-      } catch {
+      const revParse = await this.execAllSettled([
+        ['rev-parse', '--git-dir'],
+        ['rev-parse', '--show-toplevel']
+      ]);
+      if (!revParse) {
         return { committed: false, status: 'not-a-repo' };
       }
+      const [gitDirRaw, toplevelRaw] = revParse;
       const verified = verifyGitWorktree(this.workspaceDir, gitDirRaw, toplevelRaw, {
         allowMockedMissingDotGit: true
       });
@@ -216,17 +224,15 @@ export class AutoCommitEngine {
   public async getSnapshot(): Promise<WorkspaceSnapshot> {
     const snapshot: WorkspaceSnapshot = { modifiedFiles: [] };
 
-    try {
-      const [{ stdout: branchRaw }, { stdout: hashRaw }, { stdout: timeRaw }] = await Promise.all([
-        execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: this.workspaceDir }),
-        execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: this.workspaceDir }),
-        execFileAsync('git', ['log', '-1', '--format=%cd', '--date=short'], { cwd: this.workspaceDir })
-      ]);
-      snapshot.gitBranch = branchRaw.trim();
-      snapshot.lastCommitHash = hashRaw.trim();
-      snapshot.lastCommitTime = timeRaw.trim();
-    } catch {
-      // Not a git repo or git unavailable — degrade to placeholders
+    const headMeta = await this.execAllSettled([
+      ['rev-parse', '--abbrev-ref', 'HEAD'],
+      ['rev-parse', '--short', 'HEAD'],
+      ['log', '-1', '--format=%cd', '--date=short']
+    ]);
+    if (headMeta) {
+      snapshot.gitBranch = headMeta[0].trim();
+      snapshot.lastCommitHash = headMeta[1].trim();
+      snapshot.lastCommitTime = headMeta[2].trim();
     }
 
     try {
@@ -250,18 +256,15 @@ export class AutoCommitEngine {
   }
 
   public async getDiffBetween(hashA: string, hashB: string = 'HEAD'): Promise<{ nameStatus: string; stat: string } | null> {
-    try {
-      const [{ stdout: nameStatus }, { stdout: statRaw }] = await Promise.all([
-        execFileAsync('git', ['diff', '--name-status', hashA, hashB], { cwd: this.workspaceDir }),
-        execFileAsync('git', ['diff', '--stat', hashA, hashB], { cwd: this.workspaceDir })
-      ]);
-      return {
-        nameStatus: nameStatus.trim(),
-        stat: statRaw.trim().split('\n').slice(0, 50).join('\n')
-      };
-    } catch {
-      return null;
-    }
+    const diffOut = await this.execAllSettled([
+      ['diff', '--name-status', hashA, hashB],
+      ['diff', '--stat', hashA, hashB]
+    ]);
+    if (!diffOut) return null;
+    return {
+      nameStatus: diffOut[0].trim(),
+      stat: diffOut[1].trim().split('\n').slice(0, 50).join('\n')
+    };
   }
 
   public async rollback(hash: string): Promise<boolean> {

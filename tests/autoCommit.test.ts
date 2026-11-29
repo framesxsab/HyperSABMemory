@@ -277,4 +277,18 @@ describe('HyperSABMemory — Checkpoint hygiene (v1.4.0 repair floor)', () => {
     expect(changed).toContain('a.txt');
     expect(changed).not.toContain('.hypersabmemory');
   });
+
+  it('settles all concurrent git subprocesses on non-repo dirs before returning so cleanup succeeds immediately', async () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-ac-settle-'));
+    try {
+      const engine = new AutoCommitEngine({ workspaceDir: bare });
+      expect((await engine.createCheckpoint()).status).toBe('not-a-repo');
+      expect((await engine.getSnapshot()).gitBranch).toBeUndefined();
+      expect(await engine.getDiffBetween('deadbeef')).toBeNull();
+      fs.rmSync(bare, { recursive: true, force: true, maxRetries: 0 });
+      expect(fs.existsSync(bare)).toBe(false);
+    } finally {
+      if (fs.existsSync(bare)) dirs.push(bare);
+    }
+  });
 });
