@@ -5,10 +5,12 @@ import * as path from 'node:path';
 import {
   buildNpmPublishArgs,
   checkRegistry,
+  expectedReleaseEnvironment,
   invokeNpm,
   isolatedNpmEnv,
   releaseChannel,
   runIsolatedNpmPublish,
+  validateReleaseEnvironment,
   validateScopedDeltaGitDiff
 } from '../scripts/release-candidate.mjs';
 
@@ -46,7 +48,7 @@ describe('release candidate policy', () => {
     expect(() => checkRegistry(data, { version: '1.4.0', tag: 'latest' })).toThrow('backwards');
   });
 
-  it('requires registry bytes and the intended tag while preserving latest', () => {
+  it('requires registry bytes and the intended tag while preserving latest and preview', () => {
     const data = metadata();
     data.versions[preview.version] = { dist: { integrity: preview.integrity } };
     expect(() => checkRegistry(data, preview, true)).toThrow('tag mismatch');
@@ -56,6 +58,49 @@ describe('release candidate policy', () => {
     data.versions['1.4.2'] = {};
     data['dist-tags'].latest = '1.4.2';
     expect(() => checkRegistry(data, preview, true)).toThrow('changed latest');
+
+    // Stable publication advances latest to 1.5.0 while preserving preview at 1.5.0-preview.3
+    const preStable = metadata();
+    preStable.versions['1.5.0-preview.3'] = { dist: { integrity: 'sha512-p3' } };
+    preStable['dist-tags'].preview = '1.5.0-preview.3';
+    const stable = {
+      version: '1.5.0',
+      tag: 'latest',
+      latestBefore: '1.4.1',
+      previewBefore: '1.5.0-preview.3',
+      integrity: 'sha512-stable'
+    };
+    expect(() => checkRegistry(preStable, stable, false)).not.toThrow();
+    expect(() => checkRegistry(preStable, { ...stable, version: '1.4.1' }, false)).toThrow('already published');
+    expect(() => checkRegistry(preStable, { ...stable, version: '1.4.0' }, false)).toThrow('backwards');
+
+    const postStable = metadata();
+    postStable.versions['1.5.0-preview.3'] = { dist: { integrity: 'sha512-p3' } };
+    postStable.versions['1.5.0'] = { dist: { integrity: 'sha512-stable' } };
+    postStable['dist-tags'].latest = '1.5.0';
+    postStable['dist-tags'].preview = '1.5.0-preview.3';
+    expect(() => checkRegistry(postStable, stable, true)).not.toThrow();
+
+    postStable['dist-tags'].preview = '1.5.0';
+    expect(() => checkRegistry(postStable, stable, true)).toThrow('modified preview');
+  });
+
+  it('enforces OIDC environment parity and rejects legacy tokens', () => {
+    expect(expectedReleaseEnvironment('preview')).toBe('npm-preview');
+    expect(expectedReleaseEnvironment('latest')).toBe('npm-stable');
+    expect(() => expectedReleaseEnvironment('next')).toThrow('unsupported release dist-tag');
+
+    expect(validateReleaseEnvironment('preview', { RELEASE_ENVIRONMENT: 'npm-preview' })).toBe('npm-preview');
+    expect(validateReleaseEnvironment('latest', { RELEASE_ENVIRONMENT: 'npm-stable' })).toBe('npm-stable');
+    expect(() => validateReleaseEnvironment('latest', { RELEASE_ENVIRONMENT: 'npm-preview' })).toThrow('environment mismatch');
+    expect(() => validateReleaseEnvironment('preview', { RELEASE_ENVIRONMENT: 'npm-stable' })).toThrow('environment mismatch');
+    expect(() => validateReleaseEnvironment('latest', {})).toThrow('environment mismatch');
+    expect(() =>
+      validateReleaseEnvironment('latest', { RELEASE_ENVIRONMENT: 'npm-stable', NODE_AUTH_TOKEN: 'legacy-token' })
+    ).toThrow('forbidden');
+    expect(() =>
+      validateReleaseEnvironment('preview', { RELEASE_ENVIRONMENT: 'npm-preview', NPM_TOKEN: 'legacy-token' })
+    ).toThrow('forbidden');
   });
 
   it('rejects unapproved src changes in scoped_delta candidate validation', () => {
@@ -69,9 +114,14 @@ describe('release candidate policy', () => {
     ).not.toThrow();
   });
 
-  it('constructs equivalent isolated npm publish arguments and rejects shared config paths', () => {
+  it('constructs equivalent isolated npm publish arguments for preview and latest while rejecting invalid tags or shared config paths', () => {
     expect(() => buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/same.npmrc', '/tmp/same.npmrc', true)).toThrow('distinct paths');
-    expect(() => buildNpmPublishArgs('/tmp/pkg.tgz', 'latest', '/tmp/user.npmrc', '/tmp/global.npmrc', false)).toThrow('preview');
+    expect(() => buildNpmPublishArgs('/tmp/pkg.tgz', 'next', '/tmp/user.npmrc', '/tmp/global.npmrc', false)).toThrow('preview or latest');
+    const stableDryArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'latest', '/tmp/user.npmrc', '/tmp/global.npmrc', true);
+    const stableLiveArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'latest', '/tmp/user.npmrc', '/tmp/global.npmrc', false);
+    expect(stableDryArgs).toContain('--tag');
+    expect(stableDryArgs).toContain('latest');
+    expect(stableLiveArgs).toEqual(stableDryArgs.filter((arg) => arg !== '--dry-run'));
     const dryArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/user.npmrc', '/tmp/global.npmrc', true);
     const liveArgs = buildNpmPublishArgs('/tmp/pkg.tgz', 'preview', '/tmp/user.npmrc', '/tmp/global.npmrc', false);
     expect(dryArgs).toEqual([
@@ -138,6 +188,23 @@ describe('release candidate policy', () => {
       });
       expect(distinctRes.status).toBe(0);
       expect(distinctRes.stderr + distinctRes.stdout).toContain('Publishing to https://registry.npmjs.org/ with tag preview');
+
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'hm-dryrun-probe', version: '1.5.0' }), 'utf8');
+      const stablePacked = invokeNpm(['pack', '--ignore-scripts', '--pack-destination', tmpDir], {
+        cwd: pkgDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 30_000
+      });
+      expect(stablePacked.status).toBe(0);
+      const stableTgz = path.join(tmpDir, 'hm-dryrun-probe-1.5.0.tgz');
+      const stableDryRes = runIsolatedNpmPublish(stableTgz, 'latest', {
+        dryRun: true,
+        cwd: tmpDir,
+        captureOutput: true
+      });
+      expect(stableDryRes.status).toBe(0);
+      expect(stableDryRes.stderr + stableDryRes.stdout).toContain('Publishing to https://registry.npmjs.org/ with tag latest');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, 'feature/**']
+    branches: [main, master, 'feature/**', 'release/**']
   pull_request:
 
 # Cancel superseded runs on the same branch push / PR to keep queue times low.

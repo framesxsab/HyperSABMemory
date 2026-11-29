@@ -7,9 +7,21 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultEvaluatorScript = path.join(repoRoot, 'scripts', 'repository-task-eval.mjs');
 const defaultBuildArtifact = path.join(repoRoot, 'dist', 'eval', 'repositoryTaskEvaluation.js');
-const PREVIEW_VERSION_RE = /-preview\.\d+$/;
+const STABLE_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const PREVIEW_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-preview\.(0|[1-9]\d*)$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/=]+$/;
 const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
+
+export function classifyReleaseVersion(version) {
+  if (typeof version !== 'string') return null;
+  if (STABLE_VERSION_RE.test(version)) return 'stable';
+  if (PREVIEW_VERSION_RE.test(version)) return 'preview';
+  return null;
+}
+
+export const STABLE_PROTECTED_CORE_PREFIXES = ['src/mcp/', 'src/server/', 'src/eval/'];
+export const STABLE_PROTECTED_CORE_MEMORY_EXCEPTIONS = new Set(['src/memory/temporalMemory.ts']);
 
 export const PROTECTED_RUNTIME_PREFIXES = [
   'src/memory/',
@@ -222,6 +234,13 @@ export function computeProtectedSubtreeHash(rootDir = repoRoot, excludedPaths = 
 
 export function isProtectedRuntimePath(relPath) {
   return PROTECTED_RUNTIME_FILES.has(relPath) || PROTECTED_RUNTIME_PREFIXES.some((prefix) => relPath.startsWith(prefix));
+}
+
+export function isStableProtectedCorePath(relPath) {
+  if (PROTECTED_RUNTIME_FILES.has(relPath)) return true;
+  if (STABLE_PROTECTED_CORE_PREFIXES.some((prefix) => relPath.startsWith(prefix))) return true;
+  if (relPath.startsWith('src/memory/') && !STABLE_PROTECTED_CORE_MEMORY_EXCEPTIONS.has(relPath)) return true;
+  return false;
 }
 
 function stableEqual(a, b) {
@@ -825,6 +844,502 @@ function validateScopedDeltaLedger({ cwd, ledger, liveSrc, failureReasons }) {
   }
 }
 
+export const STABLE_SEVEN_AREA_KEYS = [
+  'freshInstallsAndUpgrades',
+  'nonDestructiveSetupAndUninstall',
+  'mcpClientCompatibility',
+  'workspaceContainmentAndRollback',
+  'memoryFreshnessAndForgetting',
+  'taskContinuationAndCompactHandoff',
+  'retrievalGroundingAndReliability'
+];
+
+export const STABLE_GATE_SPEC = [
+  {
+    id: 'stable.runtimeDependenciesUnchanged',
+    label: 'Runtime dependencies unchanged relative to preview.3 baseline',
+    requirement: '=== false',
+    read: (v) => v?.runtimeDependenciesChangedFromBaseline,
+    test: (val) => val === false
+  },
+  {
+    id: 'stable.typecheckPassed',
+    label: 'TypeScript check passed cleanly',
+    requirement: '=== true',
+    read: (v) => v?.typecheckPassed,
+    test: (val) => val === true
+  },
+  {
+    id: 'stable.fullSuite.files',
+    label: 'Full test suite file count passed',
+    requirement: '>= 53 and all passed',
+    read: (v) => v?.fullSuite,
+    test: (fsInfo) =>
+      isPlainObject(fsInfo) &&
+      Number.isInteger(fsInfo.filesPassed) &&
+      Number.isInteger(fsInfo.filesTotal) &&
+      fsInfo.filesPassed === fsInfo.filesTotal &&
+      fsInfo.filesPassed >= 53
+  },
+  {
+    id: 'stable.fullSuite.tests',
+    label: 'Full test suite case count passed',
+    requirement: '>= 415 and all passed',
+    read: (v) => v?.fullSuite,
+    test: (fsInfo) =>
+      isPlainObject(fsInfo) &&
+      Number.isInteger(fsInfo.testsPassed) &&
+      Number.isInteger(fsInfo.testsTotal) &&
+      fsInfo.testsPassed === fsInfo.testsTotal &&
+      fsInfo.testsPassed >= 415
+  },
+  {
+    id: 'stable.memoryBench.passed',
+    label: 'MemoryBench recall eval passed (8/8)',
+    requirement: 'passed === true and 8/8',
+    read: (v) => v?.memoryBench,
+    test: (mb) => isPlainObject(mb) && mb.passed === true && mb.testsPassed === 8 && mb.testsTotal === 8
+  },
+  {
+    id: 'stable.memoryBench.zeroLeaks',
+    label: 'MemoryBench zero forgotten/superseded leaks',
+    requirement: 'forgottenLeaks === 0 && supersededLeaks === 0',
+    read: (v) => v?.memoryBench,
+    test: (mb) => isPlainObject(mb) && mb.forgottenLeaks === 0 && mb.supersededLeaks === 0
+  },
+  {
+    id: 'stable.retrievalBaseline.passed',
+    label: 'Retrieval baseline passed with zero stale leaks',
+    requirement: 'passed === true && staleLeaks === 0',
+    read: (v) => v?.retrievalBaseline,
+    test: (rb) => isPlainObject(rb) && rb.passed === true && rb.staleLeaks === 0
+  },
+  {
+    id: 'stable.retrievalBaseline.latencyP95Ms',
+    label: 'Retrieval baseline p95 latency (ms)',
+    requirement: '<= 50',
+    read: (v) => v?.retrievalBaseline?.latencyP95Ms,
+    test: (val) => typeof val === 'number' && Number.isFinite(val) && val <= 50
+  },
+  {
+    id: 'stable.retrievalBaseline.estimatedTokens',
+    label: 'Retrieval baseline context token budget',
+    requirement: '<= 1500',
+    read: (v) => v?.retrievalBaseline?.estimatedTokens,
+    test: (val) => typeof val === 'number' && Number.isFinite(val) && val <= 1500
+  },
+  {
+    id: 'stable.packageSmoke.passed',
+    label: 'Packed install smoke & MCP handoff passed',
+    requirement: 'passed === true && installedMcpHandoffPassed === true',
+    read: (v) => v?.packageSmoke,
+    test: (ps) => isPlainObject(ps) && ps.passed === true && ps.installedMcpHandoffPassed === true
+  },
+  {
+    id: 'stable.upgradeMatrix.allPassed',
+    label: 'Multi-version upgrade regression (1.4.0, 1.4.1, 1.5.0-preview.1, 1.5.0-preview.3)',
+    requirement: 'all 4 versions passed',
+    read: (v) => v?.upgradeMatrix,
+    test: (um) =>
+      isPlainObject(um) &&
+      um.allPassed === true &&
+      Array.isArray(um.versions) &&
+      ['1.4.0', '1.4.1', '1.5.0-preview.1', '1.5.0-preview.3'].every((ver) => um.versions.includes(ver))
+  },
+  {
+    id: 'stable.reliabilityStress.allPassed',
+    label: 'Reliability stress harness passed (>= 4 total iterations of >= 79 tests)',
+    requirement: 'allPassed === true && totalIterations >= 4 && testsPerIteration >= 79',
+    read: (v) => v?.reliabilityStress,
+    test: (rs) =>
+      isPlainObject(rs) &&
+      rs.allPassed === true &&
+      Number.isInteger(rs.totalIterations) &&
+      rs.totalIterations >= 4 &&
+      Number.isInteger(rs.testsPerIteration) &&
+      rs.testsPerIteration >= 79
+  },
+  ...STABLE_SEVEN_AREA_KEYS.map((key) => ({
+    id: 'stable.sevenArea.' + key,
+    label: 'Seven-area stable verification: ' + key,
+    requirement: 'passed === true with non-empty evidence',
+    read: (v) => v?.sevenAreaChecks?.[key],
+    test: (entry) =>
+      isPlainObject(entry) &&
+      entry.passed === true &&
+      typeof entry.evidence === 'string' &&
+      entry.evidence.trim().length > 0
+  }))
+];
+
+function validateHistoricalBaselineSection({ cwd, ledger, liveSrc, failureReasons }) {
+  const forbiddenTopLevel = ['repositories', 'retrieval', 'safety', 'performance', 'continuation'].filter(
+    (key) => ledger[key] !== undefined
+  );
+  if (forbiddenTopLevel.length > 0) {
+    failureReasons.push({
+      code: 'STABLE_HISTORICAL_MISREPRESENTATION',
+      detail: 'Historical Gate 5.5 sections cannot sit at top level of a stable ledger: ' + forbiddenTopLevel.join(', ')
+    });
+  }
+
+  const hist = ledger?.historicalGate55Baseline;
+  if (!isPlainObject(hist)) {
+    failureReasons.push({
+      code: 'STABLE_HISTORICAL_MISREPRESENTATION',
+      detail: 'Stable ledger must explicitly isolate Gate 5.5 history inside historicalGate55Baseline'
+    });
+    return;
+  }
+
+  if (hist.reExecutedForStable !== false) {
+    failureReasons.push({
+      code: 'STABLE_HISTORICAL_MISREPRESENTATION',
+      detail: 'historicalGate55Baseline.reExecutedForStable must be explicitly false'
+    });
+  }
+
+  if (hist.historicalWaiverInherited !== false) {
+    failureReasons.push({
+      code: 'STABLE_WAIVER_EXTENDED',
+      detail: 'historicalGate55Baseline.historicalWaiverInherited must be explicitly false for stable releases'
+    });
+  }
+
+  const disc = hist.historicalDeviationDisclosure;
+  const disclosureValid =
+    isPlainObject(disc) &&
+    ['scope', 'incident', 'resolutionForPreview1', 'applicabilityToStable'].every(
+      (field) => typeof disc[field] === 'string' && disc[field].trim().length > 0
+    );
+  if (!disclosureValid) {
+    failureReasons.push({
+      code: 'STABLE_DISCLOSURE_MISSING',
+      detail: 'historicalGate55Baseline.historicalDeviationDisclosure must preserve complete preview.1 waiver disclosure'
+    });
+  }
+
+  if (
+    typeof hist.ledgerPath !== 'string' ||
+    !hist.ledgerPath ||
+    path.isAbsolute(hist.ledgerPath) ||
+    !SHA256_RE.test(String(hist.ledgerSha256 ?? '')) ||
+    !COMMIT_SHA_RE.test(String(hist.evaluatedCommit ?? '')) ||
+    !SHA256_RE.test(String(hist.srcTreeSha256 ?? '')) ||
+    !Number.isInteger(hist.srcFileCount)
+  ) {
+    failureReasons.push({
+      code: 'STABLE_BASELINE_INVALID',
+      detail: 'historicalGate55Baseline must declare relative ledgerPath, ledgerSha256, evaluatedCommit, srcTreeSha256, and srcFileCount'
+    });
+  } else {
+    const resolvedRoot = path.resolve(cwd);
+    const baselineAbs = path.resolve(resolvedRoot, hist.ledgerPath);
+    if (!baselineAbs.startsWith(resolvedRoot + path.sep) || !existsSync(baselineAbs)) {
+      failureReasons.push({
+        code: 'STABLE_BASELINE_INVALID',
+        detail: 'Referenced baseline ledger not found at ' + hist.ledgerPath
+      });
+    } else {
+      const rawBaseline = readFileSync(baselineAbs, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      const actualDigest = createHash('sha256').update(Buffer.from(rawBaseline, 'utf8')).digest('hex');
+      if (actualDigest !== hist.ledgerSha256) {
+        failureReasons.push({
+          code: 'STABLE_BASELINE_INVALID',
+          detail: `Baseline ledger SHA-256 mismatch (${actualDigest} !== ${hist.ledgerSha256})`
+        });
+      }
+      try {
+        const parsedBaseline = JSON.parse(rawBaseline);
+        const baselineSpec = evaluateSpec(parsedBaseline, PREVIEW_GATE_SPEC);
+        const metrics = hist.baselineMetrics;
+        const baselineMatch =
+          parsedBaseline?.profile === 'Option B Profile 1 (Developer Preview)' &&
+          parsedBaseline?.candidateCommit === hist.evaluatedCommit &&
+          parsedBaseline?.srcTreeSha256 === hist.srcTreeSha256 &&
+          parsedBaseline?.srcFileCount === hist.srcFileCount &&
+          baselineSpec.failingCriteria.length === 0 &&
+          isPlainObject(metrics) &&
+          stableEqual(metrics.repositories, parsedBaseline?.repositories) &&
+          stableEqual(metrics.retrieval, parsedBaseline?.retrieval) &&
+          stableEqual(metrics.safety, parsedBaseline?.safety) &&
+          stableEqual(metrics.performance, parsedBaseline?.performance) &&
+          stableEqual(metrics.continuation, parsedBaseline?.continuation);
+        if (!baselineMatch) {
+          failureReasons.push({
+            code: 'STABLE_BASELINE_INVALID',
+            detail: 'historicalGate55Baseline metadata or baselineMetrics do not match referenced Gate 5.5 ledger'
+          });
+        }
+      } catch {
+        failureReasons.push({
+          code: 'STABLE_BASELINE_INVALID',
+          detail: 'Referenced Gate 5.5 baseline ledger is not valid JSON'
+        });
+      }
+    }
+  }
+
+  const allowed = hist.changedSrcPathsFromBaseline;
+  if (
+    !Array.isArray(allowed) ||
+    allowed.length === 0 ||
+    allowed.some((item) => typeof item !== 'string' || !item.startsWith('src/') || item.includes('\\') || item.includes('..')) ||
+    new Set(allowed).size !== allowed.length
+  ) {
+    failureReasons.push({
+      code: 'STABLE_BASELINE_INVALID',
+      detail: 'historicalGate55Baseline.changedSrcPathsFromBaseline must be a non-empty unique array of relative src/ paths'
+    });
+    return;
+  }
+
+  const forbidden = allowed.filter((rel) => isStableProtectedCorePath(rel));
+  if (forbidden.length > 0) {
+    failureReasons.push({
+      code: 'STABLE_CORE_PATH_FORBIDDEN',
+      detail: 'Protected stable core paths cannot appear in changedSrcPathsFromBaseline: ' + forbidden.join(', ')
+    });
+  }
+
+  const coreSubtree = computeProtectedSubtreeHash(cwd, allowed);
+  if (
+    !SHA256_RE.test(String(hist.preservedCoreSubtreeSha256 ?? '')) ||
+    hist.preservedCoreSubtreeSha256 !== coreSubtree.sha256 ||
+    hist.preservedCoreSubtreeFileCount !== coreSubtree.fileCount
+  ) {
+    failureReasons.push({
+      code: 'STABLE_CORE_SUBTREE_MISMATCH',
+      detail: `Preserved core subtree mismatch (live ${coreSubtree.sha256}, ${coreSubtree.fileCount} files vs ledger ${String(hist.preservedCoreSubtreeSha256)}, ${String(hist.preservedCoreSubtreeFileCount)} files)`
+    });
+  }
+
+  if (!isPlainObject(hist.changedSrcFiles)) {
+    failureReasons.push({
+      code: 'STABLE_CHANGED_FILE_HASH_MISMATCH',
+      detail: 'historicalGate55Baseline.changedSrcFiles must map changed src/ paths to SHA-256 digests'
+    });
+  } else {
+    const expectedKeys = [...allowed].sort();
+    const actualKeys = Object.keys(hist.changedSrcFiles).sort();
+    if (!stableEqual(expectedKeys, actualKeys)) {
+      failureReasons.push({
+        code: 'STABLE_CHANGED_FILE_HASH_MISMATCH',
+        detail: 'historicalGate55Baseline.changedSrcFiles keys must match changedSrcPathsFromBaseline'
+      });
+    } else {
+      for (const rel of expectedKeys) {
+        if (!liveSrc.files[rel] || hist.changedSrcFiles[rel] !== liveSrc.files[rel]) {
+          failureReasons.push({
+            code: 'STABLE_CHANGED_FILE_HASH_MISMATCH',
+            detail: 'Changed src file hash mismatch for ' + rel
+          });
+        }
+      }
+    }
+  }
+
+  if (COMMIT_SHA_RE.test(String(hist.evaluatedCommit ?? ''))) {
+    const revCheck = spawnSync('git', ['rev-parse', '--verify', `${hist.evaluatedCommit}^{commit}`], {
+      cwd,
+      encoding: 'utf8'
+    });
+    if (revCheck.status === 0) {
+      const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', hist.evaluatedCommit, 'HEAD'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      if (ancestor.status !== 0) {
+        failureReasons.push({
+          code: 'STABLE_BASELINE_NOT_ANCESTOR',
+          detail: `Baseline commit ${hist.evaluatedCommit} is not an ancestor of HEAD`
+        });
+      } else {
+        const baselineSrc = computeGitCommitSrcHashes(cwd, hist.evaluatedCommit);
+        if (!baselineSrc) {
+          failureReasons.push({
+            code: 'STABLE_BASELINE_INVALID',
+            detail: `Unable to inspect baseline src/ tree at ${hist.evaluatedCommit}`
+          });
+        } else {
+          const allRelPaths = new Set([...Object.keys(baselineSrc.files), ...Object.keys(liveSrc.files)]);
+          const allowedSet = new Set(allowed);
+          const unapproved = [];
+          for (const rel of allRelPaths) {
+            if (baselineSrc.files[rel] !== liveSrc.files[rel] && !allowedSet.has(rel)) {
+              unapproved.push(rel);
+            }
+          }
+          if (unapproved.length > 0) {
+            failureReasons.push({
+              code: 'STABLE_UNAPPROVED_SRC_CHANGE',
+              detail: `Unapproved src/ delta relative to ${hist.evaluatedCommit}: ${unapproved.sort().join(', ')}`
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (COMMIT_SHA_RE.test(String(ledger.candidateCommit ?? ''))) {
+    const candRev = spawnSync('git', ['rev-parse', '--verify', `${ledger.candidateCommit}^{commit}`], {
+      cwd,
+      encoding: 'utf8'
+    });
+    if (candRev.status === 0) {
+      const anc = spawnSync('git', ['merge-base', '--is-ancestor', ledger.candidateCommit, 'HEAD'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      const srcDiff = spawnSync('git', ['diff', '--exit-code', ledger.candidateCommit, 'HEAD', '--', 'src'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      if (anc.status !== 0 || srcDiff.status !== 0) {
+        failureReasons.push({
+          code: 'STABLE_CANDIDATE_COMMIT_MISMATCH',
+          detail: `HEAD src/ state diverges from candidateCommit ${ledger.candidateCommit}`
+        });
+      }
+    }
+  }
+}
+
+export function runStableAcceptancePreflight(options = {}) {
+  const {
+    cwd = repoRoot,
+    version,
+    acceptanceLedgerPath = path.join(cwd, 'docs', 'acceptance', `v${version}-acceptance.json`),
+    buildArtifactPath = defaultBuildArtifact,
+    checkBuildArtifact = cwd === repoRoot
+  } = options;
+
+  const failureReasons = [];
+
+  if (checkBuildArtifact && !existsSync(buildArtifactPath)) {
+    failureReasons.push({
+      code: 'MISSING_BUILD_ARTIFACT',
+      detail: `Compiled evaluator artifact not found at ${buildArtifactPath}; run "npm run build" first without modifying repository gates`
+    });
+  }
+
+  if (!existsSync(acceptanceLedgerPath)) {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_LEDGER_MISSING',
+      detail: `Stable acceptance ledger not found at ${acceptanceLedgerPath}`
+    });
+    return {
+      eligible: false,
+      verdict: 'RELEASE BLOCKED — NO-GO',
+      exitCode: 1,
+      signal: null,
+      failureReasons,
+      failingCriteria: [],
+      passingCriteria: [],
+      criteriaTotal: STABLE_GATE_SPEC.length,
+      reportSummary: null,
+      stderrPreview: ''
+    };
+  }
+
+  let ledger;
+  try {
+    ledger = JSON.parse(readFileSync(acceptanceLedgerPath, 'utf8'));
+  } catch (error) {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_LEDGER_MALFORMED',
+      detail: `Invalid JSON in stable acceptance ledger: ${error instanceof Error ? error.message : String(error)}`
+    });
+    return {
+      eligible: false,
+      verdict: 'RELEASE BLOCKED — NO-GO',
+      exitCode: 1,
+      signal: null,
+      failureReasons,
+      failingCriteria: [],
+      passingCriteria: [],
+      criteriaTotal: STABLE_GATE_SPEC.length,
+      reportSummary: null,
+      stderrPreview: ''
+    };
+  }
+
+  if (!isPlainObject(ledger) || ledger.profile !== 'HyperSABMemory Stable Release' || ledger.releaseChannel !== 'latest') {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_INVALID_PROFILE',
+      detail: 'Stable acceptance ledger must declare profile="HyperSABMemory Stable Release" and releaseChannel="latest"'
+    });
+  }
+
+  if (ledger?.targetVersion !== version) {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_VERSION_MISMATCH',
+      detail: `Ledger targetVersion=${String(ledger?.targetVersion)} does not match package version=${String(version)}`
+    });
+  }
+
+  if (
+    !COMMIT_SHA_RE.test(String(ledger?.candidateCommit ?? '')) ||
+    ledger?.ciJobsPassed !== 9 ||
+    ledger?.ciJobsTotal !== 9 ||
+    typeof ledger?.ciRunUrl !== 'string' ||
+    !ledger.ciRunUrl.startsWith('https://')
+  ) {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_CI_INCOMPLETE',
+      detail: 'Stable acceptance ledger must record a 40-char candidateCommit, https:// ciRunUrl, and 9/9 CI jobs passed'
+    });
+  }
+
+  if (!SHA256_RE.test(String(ledger?.tarballSha256 ?? '')) || !SHA512_INTEGRITY_RE.test(String(ledger?.tarballIntegrity ?? ''))) {
+    failureReasons.push({
+      code: 'STABLE_ACCEPTANCE_ARTIFACT_UNBOUND',
+      detail: 'Stable acceptance ledger must bind exact 64-char tarballSha256 and sha512 tarballIntegrity'
+    });
+  }
+
+  const liveSrc = computeSrcFileHashes(cwd);
+  if (!liveSrc.sha256 || ledger?.srcTreeSha256 !== liveSrc.sha256 || ledger?.srcFileCount !== liveSrc.fileCount) {
+    failureReasons.push({
+      code: 'SRC_TREE_HASH_MISMATCH',
+      detail: `Live src/ hash (${liveSrc.sha256}, ${liveSrc.fileCount} files) does not match evaluated ledger (${String(ledger?.srcTreeSha256)}, ${String(ledger?.srcFileCount)} files)`
+    });
+  }
+
+  validateHistoricalBaselineSection({ cwd, ledger, liveSrc, failureReasons });
+
+  const verificationSubject = isPlainObject(ledger?.stableCandidateVerification) ? ledger.stableCandidateVerification : {};
+  const { failingCriteria, passingCriteria } = evaluateSpec(verificationSubject, STABLE_GATE_SPEC);
+  if (failingCriteria.length > 0) {
+    failureReasons.push({
+      code: 'STABLE_GATES_FAILED',
+      detail: `${failingCriteria.length} stable release acceptance criterion/criteria unmet`
+    });
+  }
+
+  const eligible = failureReasons.length === 0 && failingCriteria.length === 0;
+  return {
+    eligible,
+    verdict: eligible ? 'RELEASE ELIGIBLE — PREFLIGHT PASSED (STABLE)' : 'RELEASE BLOCKED — NO-GO',
+    exitCode: eligible ? 0 : 1,
+    signal: null,
+    failureReasons,
+    failingCriteria,
+    passingCriteria,
+    criteriaTotal: STABLE_GATE_SPEC.length,
+    reportSummary: {
+      profile: ledger?.profile ?? null,
+      releaseChannel: ledger?.releaseChannel ?? null,
+      targetVersion: ledger?.targetVersion ?? null,
+      candidateCommit: ledger?.candidateCommit ?? null,
+      srcTreeSha256: liveSrc.sha256,
+      tarballSha256: ledger?.tarballSha256 ?? null,
+      stableCandidateVerification: ledger?.stableCandidateVerification ?? null
+    },
+    stderrPreview: ''
+  };
+}
+
 export function extractGateEvaluations(report) {
   return evaluateSpec(report, FROZEN_GATE_SPEC);
 }
@@ -983,15 +1498,42 @@ export function runReleasePreflight(options = {}) {
     }
   }
 
-  // Option B Profile 1 preview path applies strictly to -preview.N versions when no synthetic evaluator script is injected.
-  if (PREVIEW_VERSION_RE.test(pkgVersion) && evaluatorScript === undefined) {
-    return runPreviewAcceptancePreflight({
-      cwd,
-      version: pkgVersion,
-      acceptanceLedgerPath: acceptanceLedgerPath ?? path.join(cwd, 'docs', 'acceptance', `v${pkgVersion}-acceptance.json`),
-      buildArtifactPath,
-      checkBuildArtifact
-    });
+  if (evaluatorScript === undefined) {
+    const channel = classifyReleaseVersion(pkgVersion);
+    if (channel === 'preview') {
+      return runPreviewAcceptancePreflight({
+        cwd,
+        version: pkgVersion,
+        acceptanceLedgerPath: acceptanceLedgerPath ?? path.join(cwd, 'docs', 'acceptance', `v${pkgVersion}-acceptance.json`),
+        buildArtifactPath,
+        checkBuildArtifact
+      });
+    }
+    if (channel === 'stable') {
+      return runStableAcceptancePreflight({
+        cwd,
+        version: pkgVersion,
+        acceptanceLedgerPath: acceptanceLedgerPath ?? path.join(cwd, 'docs', 'acceptance', `v${pkgVersion}-acceptance.json`),
+        buildArtifactPath,
+        checkBuildArtifact
+      });
+    }
+    return {
+      eligible: false,
+      verdict: 'RELEASE BLOCKED — NO-GO',
+      exitCode: 1,
+      signal: null,
+      failureReasons: [
+        {
+          code: 'UNSUPPORTED_RELEASE_VERSION',
+          detail: `Unsupported release version ${JSON.stringify(pkgVersion)}; only canonical X.Y.Z or X.Y.Z-preview.N versions are release-eligible`
+        }
+      ],
+      failingCriteria: [],
+      passingCriteria: [],
+      reportSummary: null,
+      stderrPreview: ''
+    };
   }
 
   const effectiveEvaluatorScript = evaluatorScript ?? path.join(cwd, 'scripts', 'repository-task-eval.mjs');

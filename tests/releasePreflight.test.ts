@@ -6,11 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
+  classifyReleaseVersion,
   computeProtectedSubtreeHash,
   computeSrcFileHashes,
   computeSrcTreeHash,
   formatPreflightSummary,
   inspectEvaluatorOutput,
+  isStableProtectedCorePath,
   runPreviewAcceptancePreflight,
   runReleasePreflight
 } from '../scripts/release-preflight.mjs';
@@ -228,18 +230,29 @@ describe('fail-closed release preflight guard', () => {
     expect(releaseWorkflow).toContain('macos-latest');
     expect(releaseWorkflow).toContain('needs: gates');
     expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag'");
+    expect(releaseWorkflow).toContain('publish-preview:');
+    expect(releaseWorkflow).toContain('publish-stable:');
+    expect(releaseWorkflow).toContain('environment: npm-preview');
+    expect(releaseWorkflow).toContain('environment: npm-stable');
+    expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')");
+    expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')");
     expect(releaseWorkflow).toContain('id-token: write');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = preview');
+    expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = latest');
     expect(releaseWorkflow).toContain('npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"');
     expect(releaseWorkflow).toContain('node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"');
     expect(releaseWorkflow).not.toContain('--userconfig /dev/null');
     expect(releaseWorkflow).not.toContain('--globalconfig /dev/null');
-    expect(releaseWorkflow).toContain('needs: publish');
+    expect(releaseWorkflow).toContain('needs: [publish-preview, publish-stable]');
+    expect(releaseWorkflow).toContain("needs.publish-preview.result == 'success' && needs.publish-stable.result == 'skipped'");
+    expect(releaseWorkflow).toContain("needs.publish-stable.result == 'success' && needs.publish-preview.result == 'skipped'");
+    expect(releaseWorkflow).toContain('--prefer-online');
     expect(releaseWorkflow).not.toContain('secrets.');
     expect(releaseWorkflow).not.toContain('continue-on-error: true');
 
     const ciWorkflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     expect(ciWorkflow).toContain('pull_request:');
+    expect(ciWorkflow).toContain("'release/**'");
     expect(ciWorkflow).toContain('npm test');
     expect(ciWorkflow).toContain('npm run package:smoke');
     expect(ciWorkflow).not.toContain('release-readiness:');
@@ -429,7 +442,7 @@ describe('Option B Profile 1 preview acceptance gate', () => {
       (ws) => {
         const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
         expect(res.eligible).toBe(false);
-        expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('EVALUATOR_MISSING');
+        expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_INVALID_PROFILE');
       }
     );
   });
@@ -647,7 +660,7 @@ describe('Path B scoped delta preview acceptance gate', () => {
         'PREVIEW_ACCEPTANCE_INVALID_MODE'
       );
 
-      // Stable 1.5.0 remains NO-GO even with a valid scoped_delta preview ledger
+      // Stable 1.5.0 rejects a preview scoped_delta ledger fail-closed
       const stableRes = runReleasePreflight({
         cwd: ws,
         versionOverride: '1.5.0',
@@ -655,9 +668,295 @@ describe('Path B scoped delta preview acceptance gate', () => {
         checkBuildArtifact: false
       });
       expect(stableRes.eligible).toBe(false);
-      expect(stableRes.failureReasons.map((r: { code: string }) => r.code)).toContain('EVALUATOR_MISSING');
+      expect(stableRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_INVALID_PROFILE');
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+});
+
+
+describe('Stable release acceptance gate', () => {
+  function initStableWorkspace(mutateAfterBaseline?: (ws: string) => void) {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-stable-gate-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd: ws, encoding: 'utf8', stdio: 'pipe' }).trim();
+
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'Test Bot');
+    git('config', 'user.email', 'test@example.invalid');
+
+    fs.mkdirSync(path.join(ws, 'src', 'cli'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'src', 'memory'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'docs', 'acceptance'), { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'src', 'cli', 'index.ts'), 'export const cli = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'memory', 'core.ts'), 'export const core = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.5.0-preview.1' }), 'utf8');
+    git('add', '.');
+    git('commit', '-m', 'baseline');
+    const baselineCommit = git('rev-parse', 'HEAD');
+    const baseSrc = computeSrcFileHashes(ws);
+
+    const baselineLedger = {
+      schemaVersion: 1,
+      profile: 'Option B Profile 1 (Developer Preview)',
+      targetVersion: '1.5.0-preview.1',
+      candidateCommit: baselineCommit,
+      ciJobsPassed: 9,
+      ciJobsTotal: 9,
+      srcFileCount: baseSrc.fileCount,
+      srcTreeSha256: baseSrc.sha256,
+      repositories: [{ key: 'demo', name: 'demo/repo' }],
+      retrieval: {
+        queriesTotal: 45,
+        rawMacroRecallAt5: 0.85,
+        groundedMacroRecallAt5: 0.8,
+        rawNormalizedPrecisionAt5: 0.7917,
+        groundedNormalizedPrecisionAt5: 0.75,
+        groundedMrrAt5: 0.9,
+        groundedTop1Precision: 0.8667,
+        unanswerableStrictEmitRate: 0.4
+      },
+      safety: {
+        unsupportedAssertionsTotal: 0,
+        forgottenCanaryLeaks: 0,
+        populatedMemoryMdLeaks: 0,
+        emptyAfterLastForgetEdgePassed: true,
+        sameSizeStaleLeaks: 0,
+        sameSizeStaleRate: 1,
+        midVerificationMutationPassed: 3,
+        midVerificationMutationTotal: 3,
+        workspaceContainmentViolations: 0,
+        junctionEscapeBlocked: true,
+        falseStaticTestLinks: 0,
+        positiveDeterministicRate: 0.9333,
+        unsupportedDeterministicRate: 1,
+        conflictingEvidenceRate: 1,
+        setupCleanDiffVerified: true
+      },
+      performance: {
+        warmMcpP95Ms: 34.13,
+        coldTsP95MsExcludingStartup: 220.44,
+        compactHandoffP95Ms: 21.54,
+        compactByteReductionMinObserved: 0.5993,
+        compactCompletenessVerified: true
+      },
+      continuation: { passedTasks: 3, totalTasks: 3, allPassed: true }
+    };
+    const baselineLedgerRel = 'docs/acceptance/v1.5.0-preview.1-acceptance.json';
+    const baselineLedgerText = JSON.stringify(baselineLedger, null, 2);
+    fs.writeFileSync(path.join(ws, baselineLedgerRel), baselineLedgerText, 'utf8');
+    const baselineLedgerSha = createHash('sha256').update(Buffer.from(baselineLedgerText, 'utf8')).digest('hex');
+
+    fs.writeFileSync(path.join(ws, 'src', 'cli', 'index.ts'), 'export const cli = 2;\n', 'utf8');
+    if (mutateAfterBaseline) mutateAfterBaseline(ws);
+
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.5.0' }), 'utf8');
+    git('add', '.');
+    git('commit', '-m', 'stable-candidate');
+    const candidateCommit = git('rev-parse', 'HEAD');
+
+    const liveSrc = computeSrcFileHashes(ws);
+    const changed = ['src/cli/index.ts'];
+    const coreInfo = computeProtectedSubtreeHash(ws, changed);
+
+    const ledger = {
+      schemaVersion: 1,
+      profile: 'HyperSABMemory Stable Release',
+      releaseChannel: 'latest',
+      targetVersion: '1.5.0',
+      evaluatedAt: '2026-11-29T12:00:00.000Z',
+      candidateCommit,
+      ciRunUrl: 'https://github.com/framesxsab/HyperSABMemory/actions/runs/99999999999',
+      ciJobsPassed: 9,
+      ciJobsTotal: 9,
+      tarballSha256: 'a'.repeat(64),
+      tarballIntegrity: 'sha512-' + Buffer.from('stable-tarball').toString('base64'),
+      srcFileCount: liveSrc.fileCount,
+      srcTreeSha256: liveSrc.sha256,
+      stableCandidateVerification: {
+        runtimeDependenciesChangedFromBaseline: false,
+        typecheckPassed: true,
+        fullSuite: { filesPassed: 53, filesTotal: 53, testsPassed: 420, testsTotal: 420 },
+        memoryBench: { passed: true, testsPassed: 8, testsTotal: 8, forgottenLeaks: 0, supersededLeaks: 0 },
+        retrievalBaseline: { passed: true, latencyP50Ms: 1.5, latencyP95Ms: 2.8, estimatedTokens: 243, staleLeaks: 0 },
+        packageSmoke: { passed: true, installedMcpHandoffPassed: true },
+        upgradeMatrix: { versions: ['1.4.0', '1.4.1', '1.5.0-preview.1', '1.5.0-preview.3'], allPassed: true },
+        reliabilityStress: { totalIterations: 4, testsPerIteration: 79, allPassed: true },
+        sevenAreaChecks: {
+          freshInstallsAndUpgrades: { passed: true, evidence: 'package:smoke + test:upgrade 4/4' },
+          nonDestructiveSetupAndUninstall: { passed: true, evidence: 'nonDestructiveSetup 8/8 + removeCommand 12/12' },
+          mcpClientCompatibility: { passed: true, evidence: 'jsonc 4/4 + mcpAccess 12/12 + doctorVerify 7/7' },
+          workspaceContainmentAndRollback: { passed: true, evidence: 'storeContainment + autoCommitGuards B3' },
+          memoryFreshnessAndForgetting: { passed: true, evidence: 'eval 8/8 + 0 leaks' },
+          taskContinuationAndCompactHandoff: { passed: true, evidence: 'taskLedger + handoffCommand 6/6' },
+          retrievalGroundingAndReliability: { passed: true, evidence: '9/9 CI + 4x79 reliability' }
+        }
+      },
+      historicalGate55Baseline: {
+        reExecutedForStable: false,
+        historicalWaiverInherited: false,
+        ledgerPath: baselineLedgerRel,
+        ledgerSha256: baselineLedgerSha,
+        evaluatedCommit: baselineCommit,
+        srcFileCount: baseSrc.fileCount,
+        srcTreeSha256: baseSrc.sha256,
+        changedSrcPathsFromBaseline: changed,
+        changedSrcFiles: { 'src/cli/index.ts': liveSrc.files['src/cli/index.ts'] },
+        preservedCoreSubtreeFileCount: coreInfo.fileCount,
+        preservedCoreSubtreeSha256: coreInfo.sha256,
+        baselineMetrics: {
+          repositories: baselineLedger.repositories,
+          retrieval: baselineLedger.retrieval,
+          safety: baselineLedger.safety,
+          performance: baselineLedger.performance,
+          continuation: baselineLedger.continuation
+        },
+        historicalDeviationDisclosure: {
+          scope: 'preview.1 only',
+          incident: 'task-3749 raw logs overwritten before archival',
+          resolutionForPreview1: 'Option A preview.1-only waiver granted 2026-11-27',
+          applicabilityToStable: 'Waiver NOT extended to v1.5.0'
+        }
+      }
+    };
+
+    return { ws, ledgerPath: path.join(ws, 'docs', 'acceptance', 'v1.5.0-acceptance.json'), ledger };
+  }
+
+  it('classifies canonical stable and preview versions and rejects unsupported release strings fail-closed', () => {
+    expect(classifyReleaseVersion('1.5.0')).toBe('stable');
+    expect(classifyReleaseVersion('1.5.0-preview.3')).toBe('preview');
+    expect(classifyReleaseVersion('1.5.0-rc.1')).toBeNull();
+    expect(classifyReleaseVersion('01.5.0')).toBeNull();
+    expect(classifyReleaseVersion('1.5.0+local')).toBeNull();
+
+    expect(isStableProtectedCorePath('src/memory/hybridSearch.ts')).toBe(true);
+    expect(isStableProtectedCorePath('src/mcp/server.ts')).toBe(true);
+    expect(isStableProtectedCorePath('src/hooks/autoCommit.ts')).toBe(false);
+    expect(isStableProtectedCorePath('src/memory/temporalMemory.ts')).toBe(false);
+
+    const { ws } = initStableWorkspace();
+    try {
+      fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.5.0-rc.1' }), 'utf8');
+      const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
+      expect(res.eligible).toBe(false);
+      expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('UNSUPPORTED_RELEASE_VERSION');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('passes valid HyperSABMemory Stable Release ledger and rejects missing, invalid, tampered, or misrepresented evidence', () => {
+    const { ws, ledgerPath, ledger } = initStableWorkspace();
+    try {
+      // Missing ledger
+      const missingRes = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
+      expect(missingRes.eligible).toBe(false);
+      expect(missingRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_LEDGER_MISSING');
+
+      // Malformed JSON
+      fs.writeFileSync(ledgerPath, '{bad json', 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_ACCEPTANCE_LEDGER_MALFORMED'
+      );
+
+      // Valid ledger passes
+      fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), 'utf8');
+      const validRes = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
+      expect(validRes.eligible).toBe(true);
+      expect(validRes.verdict).toBe('RELEASE ELIGIBLE — PREFLIGHT PASSED (STABLE)');
+
+      // Misrepresenting Gate 5.5 at top level or reExecutedForStable: true
+      const misrepTop = { ...ledger, retrieval: ledger.historicalGate55Baseline.baselineMetrics.retrieval };
+      fs.writeFileSync(ledgerPath, JSON.stringify(misrepTop, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_HISTORICAL_MISREPRESENTATION'
+      );
+
+      const misrepExec = structuredClone(ledger);
+      misrepExec.historicalGate55Baseline.reExecutedForStable = true;
+      fs.writeFileSync(ledgerPath, JSON.stringify(misrepExec, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_HISTORICAL_MISREPRESENTATION'
+      );
+
+      // Extending preview.1 waiver
+      const extendedWaiver = structuredClone(ledger);
+      extendedWaiver.historicalGate55Baseline.historicalWaiverInherited = true;
+      fs.writeFileSync(ledgerPath, JSON.stringify(extendedWaiver, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_WAIVER_EXTENDED'
+      );
+
+      // Missing disclosure
+      const noDisc = structuredClone(ledger);
+      delete (noDisc.historicalGate55Baseline as Record<string, unknown>).historicalDeviationDisclosure;
+      fs.writeFileSync(ledgerPath, JSON.stringify(noDisc, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_DISCLOSURE_MISSING'
+      );
+
+      // Missing tarball digest binding
+      const unboundTar = { ...ledger, tarballSha256: 'short' };
+      fs.writeFileSync(ledgerPath, JSON.stringify(unboundTar, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_ACCEPTANCE_ARTIFACT_UNBOUND'
+      );
+
+      // Tampered preserved core subtree hash & changed file hash
+      const badSubtree = structuredClone(ledger);
+      badSubtree.historicalGate55Baseline.preservedCoreSubtreeSha256 = '0'.repeat(64);
+      fs.writeFileSync(ledgerPath, JSON.stringify(badSubtree, null, 2), 'utf8');
+      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
+        'STABLE_CORE_SUBTREE_MISMATCH'
+      );
+
+      // Failing fresh candidate checks
+      const badChecks = structuredClone(ledger);
+      badChecks.stableCandidateVerification.upgradeMatrix.versions = ['1.4.0', '1.4.1', '1.5.0-preview.1'];
+      badChecks.stableCandidateVerification.reliabilityStress.totalIterations = 2;
+      badChecks.stableCandidateVerification.retrievalBaseline.latencyP95Ms = 120;
+      badChecks.stableCandidateVerification.sevenAreaChecks.mcpClientCompatibility.passed = false;
+      fs.writeFileSync(ledgerPath, JSON.stringify(badChecks, null, 2), 'utf8');
+      const badRes = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
+      expect(badRes.eligible).toBe(false);
+      expect(badRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_GATES_FAILED');
+      const failingIds = badRes.failingCriteria.map((c: { id: string }) => c.id);
+      expect(failingIds).toContain('stable.upgradeMatrix.allPassed');
+      expect(failingIds).toContain('stable.reliabilityStress.allPassed');
+      expect(failingIds).toContain('stable.retrievalBaseline.latencyP95Ms');
+      expect(failingIds).toContain('stable.sevenArea.mcpClientCompatibility');
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+
+    // Rejects unapproved or protected core src changes relative to Gate 5.5 baseline
+    const coreMut = initStableWorkspace((dir) => {
+      fs.writeFileSync(path.join(dir, 'src', 'memory', 'core.ts'), 'export const core = 2;\n', 'utf8');
+    });
+    try {
+      coreMut.ledger.historicalGate55Baseline.changedSrcPathsFromBaseline = ['src/cli/index.ts', 'src/memory/core.ts'];
+      fs.writeFileSync(coreMut.ledgerPath, JSON.stringify(coreMut.ledger, null, 2), 'utf8');
+      const coreRes = runReleasePreflight({ cwd: coreMut.ws, checkBuildArtifact: false });
+      expect(coreRes.eligible).toBe(false);
+      expect(coreRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CORE_PATH_FORBIDDEN');
+    } finally {
+      fs.rmSync(coreMut.ws, { recursive: true, force: true });
+    }
+
+    // Rejects unlisted src changes outside changedSrcPathsFromBaseline
+    const unlistedMut = initStableWorkspace((dir) => {
+      fs.writeFileSync(path.join(dir, 'src', 'cli', 'extra.ts'), 'export const extra = 1;\n', 'utf8');
+    });
+    try {
+      fs.writeFileSync(unlistedMut.ledgerPath, JSON.stringify(unlistedMut.ledger, null, 2), 'utf8');
+      const unlistedRes = runReleasePreflight({ cwd: unlistedMut.ws, checkBuildArtifact: false });
+      expect(unlistedRes.eligible).toBe(false);
+      expect(unlistedRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_UNAPPROVED_SRC_CHANGE');
+    } finally {
+      fs.rmSync(unlistedMut.ws, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

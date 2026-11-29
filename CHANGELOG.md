@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-29
+
+### Added
+
+- Non-destructive default `setup` and `inject` behavior (`preserveTrackedFiles: true` default plus `--mcp-only` and `--inject-tracked` opt-ins) that keeps Git-tracked repository instruction files unchanged, backed by comment-preserving JSONC MCP configuration merges (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`) and `managed_files.json` safe empty-file tracking across `setup` and `hypersabmemory remove`.
+- Source-verifiable compact task continuation (`hypersabmemory_task_context({ compact: true })` and CLI `handoff`), active-only memory projection with atomic transaction persistence, single-owner lease fencing, SHA-256 source freshness checks, and canonical workspace symlink/Windows NTFS junction containment guards.
+- Dual-channel OIDC Trusted Publishing workflow (`.github/workflows/release.yml` separating `npm-preview` and `npm-stable` environments) with isolated empty temp `--userconfig`/`--globalconfig` files, fail-closed `HyperSABMemory Stable Release` acceptance ledger verification (`scripts/release-preflight.mjs`, `scripts/release-candidate.mjs`), and upgrade coverage across `1.4.0`, `1.4.1`, `1.5.0-preview.1`, and `1.5.0-preview.3`.
+
+### Fixed
+
+- Hardened atomic MCP configuration replacement with rollback on late write failure, preserved user edits to `.cursor/rules/hypersabmemory.mdc` across `setup`/`remove`, reported cleanup errors transparently on uninstall, and settled concurrent child `git` subprocesses in `AutoCommitEngine` via `Promise.allSettled` to eliminate Windows cleanup races.
+
 ## [1.5.0-preview.3] - 2026-11-28
 
 > **Developer Preview (`--tag preview`)**: Infrastructure-only release recovery over the unpublished `v1.5.0-preview.2` Git tag (`bc4893e`). Runtime `src/` code, dependencies, build configuration, and acceptance thresholds are byte-identical to `v1.5.0-preview.2` (`5e6093d`); `latest` remains `1.4.1` and stable `X.Y.Z` remains fail-closed `NO-GO`.

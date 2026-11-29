@@ -23,21 +23,43 @@ export function releaseChannel(version, changelog, ref) {
   return match[4] === undefined ? 'latest' : 'preview';
 }
 
+export function expectedReleaseEnvironment(tag) {
+  if (tag === 'preview') return 'npm-preview';
+  if (tag === 'latest') return 'npm-stable';
+  throw new Error('unsupported release dist-tag: ' + String(tag));
+}
+
+export function validateReleaseEnvironment(tag, env = process.env) {
+  const expected = expectedReleaseEnvironment(tag);
+  assert.equal(env.RELEASE_ENVIRONMENT, expected, 'release environment mismatch for dist-tag ' + tag);
+  assert.ok(!env.NODE_AUTH_TOKEN && !env.NPM_TOKEN, 'long-lived npm credentials are forbidden');
+  return expected;
+}
+
 export function checkRegistry(metadata, candidate, published = false) {
   const tags = metadata?.['dist-tags'];
   const versions = metadata?.versions;
   assert.equal(metadata?.name, name, 'registry package identity mismatch');
   assert.ok(tags && versions && Object.hasOwn(versions, tags.latest), 'registry metadata is incomplete');
-  if (candidate.tag === 'preview') {
-    assert.ok(releasePattern.test(tags.latest) && !tags.latest.includes('-'), 'registry latest must point to a stable version');
-  }
+  assert.ok(releasePattern.test(tags.latest) && !tags.latest.includes('-'), 'registry latest must point to a stable version');
   if (published) {
     assert.equal(tags[candidate.tag], candidate.version, 'published distribution tag mismatch');
     assert.equal(versions[candidate.version]?.dist?.integrity, candidate.integrity, 'published integrity mismatch');
     if (candidate.tag === 'preview') assert.equal(tags.latest, candidate.latestBefore, 'preview changed latest');
+    if (candidate.tag === 'latest') {
+      if (candidate.latestBefore !== undefined) {
+        assert.notEqual(candidate.version, candidate.latestBefore, 'latest did not advance');
+      }
+      if (candidate.previewBefore !== undefined) {
+        assert.equal(tags.preview, candidate.previewBefore, 'stable publication modified preview dist-tag');
+      }
+    }
     return;
   }
   assert.ok(!Object.hasOwn(versions, candidate.version), 'version already published');
+  if (candidate.tag === 'latest' && tags.preview !== undefined) {
+    assert.ok(Object.hasOwn(versions, tags.preview), 'preview distribution tag points to a missing version');
+  }
   const current = tags[candidate.tag];
   if (current === undefined) return;
   assert.ok(Object.hasOwn(versions, current), 'distribution tag points to a missing version');
@@ -64,14 +86,18 @@ function inspectTarball(file) {
 }
 
 async function registryMetadata() {
-  const response = await fetch(registry + '/' + name, { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+  const response = await fetch(registry + '/' + name, {
+    signal: AbortSignal.timeout(15_000),
+    redirect: 'error',
+    headers: { 'cache-control': 'no-cache', pragma: 'no-cache' }
+  });
   assert.ok(response.ok, 'npm registry metadata returned HTTP ' + response.status);
   return response.json();
 }
 
 export function buildNpmPublishArgs(tarball, tag, userConfig, globalConfig, dryRun = false) {
   assert.ok(typeof tarball === 'string' && tarball.length > 0, 'tarball path is required');
-  assert.equal(tag, 'preview', 'isolated npm publish only supports preview dist-tag');
+  assert.ok(tag === 'preview' || tag === 'latest', 'isolated npm publish only supports preview or latest dist-tag');
   assert.ok(typeof userConfig === 'string' && userConfig.length > 0, 'userconfig path is required');
   assert.ok(typeof globalConfig === 'string' && globalConfig.length > 0, 'globalconfig path is required');
   assert.notEqual(path.resolve(userConfig), path.resolve(globalConfig), 'userconfig and globalconfig must be distinct paths');
@@ -178,19 +204,30 @@ function candidateIdentity(bindAcceptance = true) {
   if (process.env.GITHUB_SHA) assert.equal(commit, process.env.GITHUB_SHA, 'runner SHA mismatch');
   const identity = { name, version, tag, commit };
   if (!bindAcceptance) return identity;
-  assert.equal(tag, 'preview', 'stable release is pending approved Profile 2 enforcement');
+  assert.ok(tag === 'preview' || tag === 'latest', 'unsupported release channel');
   const ledgerPath = 'docs/acceptance/v' + version + '-acceptance.json';
   const ledger = json(ledgerPath);
   assert.match(ledger.candidateCommit, /^[a-f0-9]{40}$/);
   assert.match(ledger.tarballSha256, /^[a-f0-9]{64}$/, 'acceptance ledger must identify its evaluated tarball');
   git('merge-base', '--is-ancestor', ledger.candidateCommit, commit);
   git('diff', '--exit-code', ledger.candidateCommit, commit, '--', 'src');
-  if (ledger.acceptanceMode === 'scoped_delta') {
+  if (tag === 'preview' && ledger.acceptanceMode === 'scoped_delta') {
     validateScopedDeltaGitDiff(
       ledger.baselineAcceptance?.evaluatedCommit,
       ledger.candidateCommit,
       commit,
       ledger.scopedDelta?.allowedChangedSrcPaths
+    );
+  } else if (tag === 'latest') {
+    assert.equal(ledger.profile, 'HyperSABMemory Stable Release', 'stable acceptance profile mismatch');
+    assert.equal(ledger.releaseChannel, 'latest', 'stable acceptance channel mismatch');
+    assert.equal(ledger.historicalGate55Baseline?.historicalWaiverInherited, false, 'historical preview.1 waiver cannot be inherited by stable');
+    assert.equal(ledger.historicalGate55Baseline?.reExecutedForStable, false, 'historical Gate 5.5 evidence cannot be marked re-executed for stable');
+    validateScopedDeltaGitDiff(
+      ledger.historicalGate55Baseline?.evaluatedCommit,
+      ledger.candidateCommit,
+      commit,
+      ledger.historicalGate55Baseline?.changedSrcPathsFromBaseline
     );
   }
   return {
@@ -255,7 +292,10 @@ async function main(mode, directory) {
       const metadata = await registryMetadata();
       checkRegistry(metadata, identity);
       const hashes = pack(directory, file, identity);
-      Object.assign(report.candidate, hashes, { latestBefore: metadata['dist-tags'].latest });
+      Object.assign(report.candidate, hashes, {
+        latestBefore: metadata['dist-tags'].latest,
+        ...(metadata['dist-tags'].preview !== undefined ? { previewBefore: metadata['dist-tags'].preview } : {})
+      });
       assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
     } else if (mode === 'publish-dry-run') {
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
@@ -264,21 +304,29 @@ async function main(mode, directory) {
     } else if (mode === 'publish') {
       assert.equal(process.env.GITHUB_REF_TYPE, 'tag', 'publication requires a release tag');
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'verify');
-      assert.equal(report.candidate.tag, 'preview');
+      validateReleaseEnvironment(report.candidate.tag);
       assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GitHub OIDC is unavailable');
-      assert.ok(!process.env.NODE_AUTH_TOKEN && !process.env.NPM_TOKEN, 'long-lived npm credentials are forbidden');
       report.dryRun = false;
       runIsolatedNpmPublish(file, report.candidate.tag, { dryRun: false });
     } else {
       assert.equal(process.env.GITHUB_REF_TYPE, 'tag', 'publication requires a release tag');
+      if (mode === 'verify') {
+        validateReleaseEnvironment(identity.tag);
+      }
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
       const metadata = await registryMetadata();
       checkRegistry(metadata, report.candidate, mode === 'published');
       if (mode === 'verify') {
         assert.equal(metadata['dist-tags'].latest, report.candidate.latestBefore, 'latest changed after candidate preparation');
+        if (report.candidate.previewBefore !== undefined) {
+          assert.equal(metadata['dist-tags'].preview, report.candidate.previewBefore, 'preview changed after candidate preparation');
+        }
         assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GitHub OIDC is unavailable');
-        assert.ok(!process.env.NODE_AUTH_TOKEN && !process.env.NPM_TOKEN, 'long-lived npm credentials are forbidden');
-        writeFileSync(process.env.GITHUB_OUTPUT, 'tarball=' + file + '\ntag=' + identity.tag + '\n', { flag: 'a' });
+        writeFileSync(
+          process.env.GITHUB_OUTPUT,
+          'tarball=' + file + '\ntag=' + identity.tag + '\nenvironment=' + expectedReleaseEnvironment(identity.tag) + '\n',
+          { flag: 'a' }
+        );
       }
     }
     report.passed = true;

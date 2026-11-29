@@ -54,9 +54,9 @@ jobs:
           path: ${{ runner.temp }}/npm-candidate/
           if-no-files-found: warn
 
-  publish:
+  publish-preview:
     needs: gates
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')
     runs-on: ubuntu-latest
     environment: npm-preview
     permissions:
@@ -81,22 +81,76 @@ jobs:
           npm --version | node -e "const [major, minor, patch] = require('node:fs').readFileSync(0, 'utf8').trim().split('.').map(Number); if (!(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))))) process.exit(1)"
       - name: Recheck candidate and registry
         id: candidate
+        env:
+          RELEASE_ENVIRONMENT: npm-preview
         run: node scripts/release-candidate.mjs verify "$RUNNER_TEMP/npm-candidate"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: npm-publication-verification
           path: ${{ runner.temp }}/npm-candidate/verify.json
-      - name: Publish verified tarball with OIDC
+      - name: Publish verified preview tarball with OIDC
         env:
           RELEASE_TARBALL: ${{ steps.candidate.outputs.tarball }}
           RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_ENVIRONMENT: npm-preview
         run: |
           test "$RELEASE_TAG" = preview
+          test "$RELEASE_ENVIRONMENT" = npm-preview
+          node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"
+
+  publish-stable:
+    needs: gates
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    environment: npm-stable
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-candidate
+          path: ${{ runner.temp }}/npm-candidate
+      - name: Verify trusted-publishing toolchain
+        run: |
+          node -e "const [major, minor] = process.versions.node.split('.').map(Number); if (major < 22 || (major === 22 && minor < 14)) process.exit(1)"
+          npm --version | node -e "const [major, minor, patch] = require('node:fs').readFileSync(0, 'utf8').trim().split('.').map(Number); if (!(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))))) process.exit(1)"
+      - name: Recheck candidate and registry
+        id: candidate
+        env:
+          RELEASE_ENVIRONMENT: npm-stable
+        run: node scripts/release-candidate.mjs verify "$RUNNER_TEMP/npm-candidate"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: npm-publication-verification
+          path: ${{ runner.temp }}/npm-candidate/verify.json
+      - name: Publish verified stable tarball with OIDC
+        env:
+          RELEASE_TARBALL: ${{ steps.candidate.outputs.tarball }}
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_ENVIRONMENT: npm-stable
+        run: |
+          test "$RELEASE_TAG" = latest
+          test "$RELEASE_ENVIRONMENT" = npm-stable
           node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"
 
   smoke-published:
-    needs: publish
+    needs: [publish-preview, publish-stable]
+    if: >-
+      always() && (
+        (needs.publish-preview.result == 'success' && needs.publish-stable.result == 'skipped') ||
+        (needs.publish-stable.result == 'success' && needs.publish-preview.result == 'skipped')
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,13 +169,20 @@ jobs:
         run: |
           candidate="$RUNNER_TEMP/npm-candidate"
           version="$(node -p "require('./package.json').version")"
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+          for attempt in $(seq 1 30); do
             if node scripts/release-candidate.mjs published "$candidate"; then break; fi
-            test "$attempt" -lt 12 || exit 1
+            echo "Waiting for npm registry metadata propagation (attempt $attempt/30)..." >&2
+            test "$attempt" -lt 30 || exit 1
+            sleep 15
+          done
+          mkdir -p "$RUNNER_TEMP/npm-published"
+          for pack_attempt in $(seq 1 6); do
+            rm -f "$RUNNER_TEMP"/npm-published/*.tgz
+            if npm pack "hypersabmemory@$version" --registry https://registry.npmjs.org --prefer-online --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-published"; then break; fi
+            echo "Retrying npm pack after metadata propagation (attempt $pack_attempt/6)..." >&2
+            test "$pack_attempt" -lt 6 || exit 1
             sleep 10
           done
-          mkdir "$RUNNER_TEMP/npm-published"
-          npm pack "hypersabmemory@$version" --registry https://registry.npmjs.org --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-published"
           cmp "$candidate/hypersabmemory-$version.tgz" "$RUNNER_TEMP/npm-published/hypersabmemory-$version.tgz"
       - name: Smoke the exact published tarball
         id: smoke
