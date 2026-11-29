@@ -1,0 +1,361 @@
+/**
+ * HyperSABMemory — CLI `task` Subcommands
+ * Minimal daily developer workflow commands over TaskLedger and restoreTaskContext.
+ */
+
+import { Command } from 'commander';
+import picocolors from 'picocolors';
+import type { TaskState } from '../memory/taskLedger.js';
+import {
+  checkpointTask,
+  formatTaskError,
+  listTasks,
+  releaseTask,
+  resumeTask,
+  showTask,
+  startTask,
+  type CheckpointTaskWorkflowInput
+} from './taskWorkflow.js';
+
+function collect(value: string, previous: string[]): string[] {
+  return previous.concat([value]);
+}
+
+function handleFailure(err: unknown, selector?: string, asJson?: boolean): void {
+  const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
+  const message = formatTaskError(err, selector);
+  if (asJson) {
+    console.log(JSON.stringify({ ok: false, code, error: message }, null, 2));
+  } else {
+    console.log(picocolors.red(`✖ [${code}] ${message}`));
+  }
+  process.exitCode = 1;
+}
+
+function printFreshnessAndWarnings(
+  sources: Array<{ path: string; status: string; sha256: string; detail?: string }>,
+  evidence: Array<{ path: string; status: string; sha256: string; detail?: string }>,
+  warnings: string[]
+): void {
+  if (sources.length > 0) {
+    console.log(picocolors.cyan('  Sources:'));
+    for (const s of sources) {
+      const badge = s.status === 'current' ? picocolors.green('current') : picocolors.red(s.status);
+      const digest = s.sha256 ? s.sha256.slice(0, 8) : 'unverified';
+      console.log(`    - ${s.path} [${badge} #${digest}]${s.detail ? ` (${s.detail})` : ''}`);
+    }
+  }
+  if (evidence.length > 0) {
+    console.log(picocolors.cyan('  Evidence:'));
+    for (const e of evidence) {
+      const badge = e.status === 'current' ? picocolors.green('current') : picocolors.red(e.status);
+      const digest = e.sha256 ? e.sha256.slice(0, 8) : 'unverified';
+      console.log(`    - ${e.path} [${badge} #${digest}]${e.detail ? ` (${e.detail})` : ''}`);
+    }
+  }
+  if (warnings.length > 0) {
+    console.log(picocolors.yellow('  Warnings:'));
+    for (const warning of warnings) {
+      console.log(picocolors.yellow(`    ! ${warning}`));
+    }
+  }
+}
+
+export function registerTaskCommands(program: Command): void {
+  const taskCmd = program
+    .command('task')
+    .description('Daily task workflow commands: list, start, show, resume, checkpoint, release');
+
+  taskCmd
+    .command('list')
+    .description('List active tasks with lease and source-freshness status')
+    .option('--all', 'Include completed (reported_complete) tasks', false)
+    .option('--state <state>', 'Filter by state: ready | claimed | blocked | reported_complete')
+    .option('--json', 'Output JSON', false)
+    .action((options: { all?: boolean; state?: TaskState; json?: boolean }) => {
+      try {
+        const entries = listTasks(process.cwd(), { all: options.all === true, state: options.state });
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, count: entries.length, tasks: entries }, null, 2));
+          return;
+        }
+        if (entries.length === 0) {
+          console.log(picocolors.yellow('ℹ No matching tasks. Start one with: hypersabmemory task start "<goal>"'));
+          return;
+        }
+        console.log(picocolors.cyan(`\nTasks (${entries.length})\n`));
+        for (const entry of entries) {
+          const t = entry.task;
+          const lease = t.owner
+            ? `${t.owner} (${entry.leaseStatus})`
+            : 'unclaimed';
+          const staleNote = entry.stalePaths.length > 0
+            ? picocolors.red(` | stale: ${entry.stalePaths.join(', ')}`)
+            : '';
+          console.log(
+            `  ${picocolors.green(entry.shortId)}  r${t.revision}  [${t.state}]  ${lease}${staleNote}\n` +
+            `    Goal: ${t.goal}` +
+            (t.nextAction ? `\n    Next: ${t.nextAction}` : '')
+          );
+        }
+        console.log('');
+      } catch (err) {
+        handleFailure(err, undefined, options.json);
+      }
+    });
+
+  taskCmd
+    .command('start')
+    .description('Create a task and claim its lease in one step (pass --no-claim to leave ready)')
+    .argument('<goal>', 'Task objective')
+    .option('--accept <criterion>', 'Acceptance criterion (repeatable)', collect, [])
+    .option('--constraint <text>', 'Constraint (repeatable)', collect, [])
+    .option('--source <path>', 'Source file to hash-pin cleanly inside workspace (repeatable)', collect, [])
+    .option('--decision <text>', 'Initial decision (repeatable)', collect, [])
+    .option('--summary <text>', 'Initial summary')
+    .option('--next <text>', 'Immediate next action')
+    .option('--agent <id>', 'Claiming agent ID (defaults to HYPERSABMEMORY_AGENT or cli:<user>)')
+    .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
+    .option('--no-claim', 'Create in ready state without claiming a lease')
+    .option('--json', 'Output JSON', false)
+    .action((goal: string, options: {
+      accept: string[];
+      constraint: string[];
+      source: string[];
+      decision: string[];
+      summary?: string;
+      next?: string;
+      agent?: string;
+      lease: string;
+      claim: boolean;
+      json?: boolean;
+    }) => {
+      try {
+        const leaseMinutes = Number.parseFloat(options.lease);
+        const result = startTask(process.cwd(), {
+          goal,
+          acceptanceCriteria: options.accept,
+          constraints: options.constraint,
+          sourcePaths: options.source,
+          decisions: options.decision,
+          summary: options.summary,
+          nextAction: options.next,
+          agent: options.agent,
+          leaseMinutes,
+          claim: options.claim
+        });
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+          return;
+        }
+        console.log(
+          picocolors.green(`✔ Started ${result.shortId} (${result.task.id}) [${result.task.state}] r${result.task.revision}`) +
+          (result.claimed ? ` owner=${result.agentId} leaseGen=${result.task.leaseGeneration}` : ' (unclaimed)')
+        );
+        if (result.usedDefaultAcceptance) {
+          console.log(picocolors.gray('  Default acceptance applied: "Goal verified against current source and checks"'));
+        }
+        console.log(picocolors.gray(`  Capsule tokens: ${result.context.estimatedTokens}/600`));
+      } catch (err) {
+        handleFailure(err, undefined, options.json);
+      }
+    });
+
+  taskCmd
+    .command('show')
+    .description('Inspect task details, lease status, source freshness, and warnings (read-only)')
+    .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
+    .option('--capsule', 'Include full compact task capsule text', false)
+    .option('--json', 'Output JSON', false)
+    .action((id: string | undefined, options: { capsule?: boolean; json?: boolean }) => {
+      try {
+        const result = showTask(process.cwd(), id);
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+          return;
+        }
+        const t = result.task;
+        const c = result.context;
+        console.log(picocolors.cyan(`\n${result.shortId} (${t.id})  r${t.revision}  [${t.state}]`));
+        console.log(`  Goal: ${t.goal}`);
+        console.log(`  Lease: ${c.lease.status}${c.lease.recordedOwner ? ` owner=${c.lease.recordedOwner}` : ''} gen=${c.lease.generation}${c.lease.expiresAt ? ` expires=${c.lease.expiresAt}` : ''}`);
+        console.log(`  Capsule tokens: ${c.estimatedTokens}/600 | Decisions status: ${c.decisionsStatus}`);
+        if (t.summary) console.log(`  Summary: ${t.summary}`);
+        if (t.decisions.length) console.log(`  Decisions: ${t.decisions.join('; ')}`);
+        if (t.completedWork.length) console.log(`  Done: ${t.completedWork.join('; ')}`);
+        if (t.checks.length) console.log(`  Checks: ${t.checks.join('; ')}`);
+        if (t.openIssues.length) console.log(`  Open issues: ${t.openIssues.join('; ')}`);
+        if (t.blockers.length) console.log(`  Blockers: ${t.blockers.join('; ')}`);
+        console.log(`  Next action: ${t.nextAction || '(not recorded)'}`);
+        printFreshnessAndWarnings(c.sources, c.evidence, c.warnings);
+        if (options.capsule) {
+          console.log(picocolors.cyan('\n  --- Capsule ---'));
+          console.log(c.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
+        }
+        console.log('');
+      } catch (err) {
+        handleFailure(err, id, options.json);
+      }
+    });
+
+  taskCmd
+    .command('checkpoint')
+    .description('Record progress, decisions, checks, and source/evidence hashes (appends by default)')
+    .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
+    .option('--summary <text>', 'Updated progress summary')
+    .option('--next <text>', 'Next concrete action for resumption')
+    .option('--decision <text>', 'Engineering decision (repeatable)', collect, [])
+    .option('--done <text>', 'Completed work item (repeatable)', collect, [])
+    .option('--issue <text>', 'Open issue (repeatable)', collect, [])
+    .option('--blocker <text>', 'Blocker (repeatable)', collect, [])
+    .option('--check <text>', 'Verified check result (repeatable)', collect, [])
+    .option('--source <path>', 'Source file to pin (repeatable)', collect, [])
+    .option('--evidence <path>', 'Evidence file to pin (repeatable)', collect, [])
+    .option('--clear-issues', 'Clear existing openIssues before applying any new --issue flags', false)
+    .option('--clear-blockers', 'Clear existing blockers before applying any new --blocker flags', false)
+    .option('--state <state>', 'claimed | blocked | reported_complete')
+    .option('--complete', 'Mark reported_complete (requires readable --evidence and --check)', false)
+    .option('--replace', 'Replace array fields instead of appending to existing values', false)
+    .option('--remember-decisions', 'Also persist new --decision entries into TemporalMemory', false)
+    .option('--revision <n>', 'Explicit expected revision number (fail closed if stale)')
+    .option('--agent <id>', 'Agent ID matching the active lease owner')
+    .option('--json', 'Output JSON', false)
+    .action((id: string | undefined, options: {
+      summary?: string;
+      next?: string;
+      decision: string[];
+      done: string[];
+      issue: string[];
+      blocker: string[];
+      check: string[];
+      source: string[];
+      evidence: string[];
+      clearIssues?: boolean;
+      clearBlockers?: boolean;
+      state?: 'claimed' | 'blocked' | 'reported_complete';
+      complete?: boolean;
+      replace?: boolean;
+      rememberDecisions?: boolean;
+      revision?: string;
+      agent?: string;
+      json?: boolean;
+    }) => {
+      try {
+        const hasRevision = options.revision !== undefined;
+        const parsedRevision = hasRevision ? Number(options.revision) : undefined;
+        if (hasRevision && (!Number.isInteger(parsedRevision) || (parsedRevision as number) < 1)) {
+          throw new Error('--revision must be a positive integer.');
+        }
+
+        const payload: CheckpointTaskWorkflowInput = {
+          agent: options.agent,
+          revision: parsedRevision,
+          state: options.state,
+          complete: options.complete === true,
+          summary: options.summary,
+          nextAction: options.next,
+          decisions: options.decision.length > 0 ? options.decision : undefined,
+          completedWork: options.done.length > 0 ? options.done : undefined,
+          openIssues: options.issue.length > 0 ? options.issue : undefined,
+          blockers: options.blocker.length > 0 ? options.blocker : undefined,
+          checks: options.check.length > 0 ? options.check : undefined,
+          sourcePaths: options.source.length > 0 ? options.source : undefined,
+          evidencePaths: options.evidence.length > 0 ? options.evidence : undefined,
+          clearIssues: options.clearIssues === true,
+          clearBlockers: options.clearBlockers === true,
+          replace: options.replace === true,
+          rememberDecisions: options.rememberDecisions === true
+        };
+
+        const result = checkpointTask(process.cwd(), id, payload);
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+          return;
+        }
+        console.log(
+          picocolors.green(`✔ Checkpointed ${result.shortId} -> r${result.task.revision} [${result.task.state}]`) +
+          ` (tokens ${result.context.estimatedTokens}/600)`
+        );
+        if (result.rememberedDecisions.length > 0) {
+          console.log(picocolors.gray(`  Remembered ${result.rememberedDecisions.length} decision(s) in Memory.md / store`));
+        }
+        printFreshnessAndWarnings([], [], result.context.warnings);
+      } catch (err) {
+        handleFailure(err, id, options.json);
+      }
+    });
+
+  taskCmd
+    .command('resume')
+    .description('Acquire an unclaimed/expired task or renew your lease, printing freshness warnings')
+    .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
+    .option('--agent <id>', 'Agent ID claiming/renewing the task')
+    .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
+    .option('--capsule', 'Print compact capsule text on resume', false)
+    .option('--json', 'Output JSON', false)
+    .action((id: string | undefined, options: {
+      agent?: string;
+      lease: string;
+      capsule?: boolean;
+      json?: boolean;
+    }) => {
+      try {
+        const leaseMinutes = Number.parseFloat(options.lease);
+        const result = resumeTask(process.cwd(), id, {
+          agent: options.agent,
+          leaseMinutes
+        });
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+          return;
+        }
+        const expireNote = result.leaseWasExpired ? ' (reclaimed expired lease)' : '';
+        console.log(
+          picocolors.green(`✔ Resumed ${result.shortId} (${result.action}) as ${result.agentId}${expireNote} -> r${result.task.revision}, leaseGen=${result.task.leaseGeneration}`)
+        );
+        console.log(`  Next action: ${result.task.nextAction || '(not recorded)'}`);
+        printFreshnessAndWarnings(result.context.sources, result.context.evidence, result.context.warnings);
+        if (options.capsule) {
+          console.log(picocolors.cyan('\n  --- Capsule ---'));
+          console.log(result.context.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
+        }
+      } catch (err) {
+        handleFailure(err, id, options.json);
+      }
+    });
+
+  taskCmd
+    .command('release')
+    .description('Release your task lease (optionally updating summary/next action before handoff)')
+    .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
+    .option('--agent <id>', 'Current lease owner agent ID')
+    .option('--summary <text>', 'Handoff summary recorded before release')
+    .option('--next <text>', 'Next concrete action for the incoming agent')
+    .option('--json', 'Output JSON', false)
+    .action((id: string | undefined, options: {
+      agent?: string;
+      summary?: string;
+      next?: string;
+      json?: boolean;
+    }) => {
+      try {
+        const result = releaseTask(process.cwd(), id, {
+          agent: options.agent,
+          summary: options.summary,
+          nextAction: options.next
+        });
+        if (options.json) {
+          console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+          return;
+        }
+        console.log(
+          picocolors.green(`✔ Released ${result.shortId} (was owned by ${result.agentId}) -> [${result.task.state}] r${result.task.revision}`)
+        );
+        if (result.task.nextAction) {
+          console.log(picocolors.gray(`  Next for incoming agent: ${result.task.nextAction}`));
+        }
+      } catch (err) {
+        handleFailure(err, id, options.json);
+      }
+    });
+}

@@ -23,6 +23,7 @@ import { inspectMcpConfigFile, McpAccessEngine, MCP_HOST_TARGETS, MCP_TOOL_FLOW 
 import { getPackageVersion } from '../version.js';
 import { parseIntervalMinutes, readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { registerMemoryCommands } from './memoryCommands.js';
+import { registerTaskCommands } from './taskCommands.js';
 import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
 import { buildHandoffBrief } from './handoffCommand.js';
@@ -476,5 +477,6 @@ program
   });
 
 registerMemoryCommands(program);
+registerTaskCommands(program);
 
 program.parse(process.argv);
