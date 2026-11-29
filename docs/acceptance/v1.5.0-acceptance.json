@@ -1,0 +1,224 @@
+{
+  "schemaVersion": 1,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.5.0",
+  "evaluatedAt": "2026-11-29T12:25:00.000Z",
+  "productBaselineCommit": "26dcca3896446f6b14b11d98a0ec2e9c0179ddd0",
+  "candidateCommit": "080aa791b9cf8d8ccc96893c1c96e4058d3c09fa",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/46261692210",
+  "ciJobsPassed": 9,
+  "ciJobsTotal": 9,
+  "tarballSha256": "895197231681053017fbf7e0680b6b1ce7e68431506dbddf72301fbe519f0769",
+  "tarballIntegrity": "sha512-UieABof52PoS11h4nzdBs9NqEZafwlYFtaiJypY9CuNTQbL7sux16XEOJpP2LnEXYCg2hkQrN6OOm6h/zWt3pg==",
+  "tarballToolchain": "win32-x64 / local pack",
+  "srcFileCount": 48,
+  "srcTreeSha256": "a6122c07cf86410eabed08850bab279c122092fa096039dea2b8f394b8c034c3",
+  "stableCandidateVerification": {
+    "runtimeDependenciesChangedFromBaseline": false,
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 53,
+      "filesTotal": 53,
+      "testsPassed": 418,
+      "testsTotal": 418
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 1.28,
+      "latencyP95Ms": 2.6,
+      "estimatedTokens": 243,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeMatrix": {
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.5.0-preview.3"
+      ],
+      "allPassed": true
+    },
+    "reliabilityStress": {
+      "runs": 2,
+      "iterationsPerRun": 2,
+      "totalIterations": 4,
+      "testsPerIteration": 79,
+      "allPassed": true
+    },
+    "sevenAreaChecks": {
+      "freshInstallsAndUpgrades": {
+        "passed": true,
+        "evidence": "Freshly executed on hypersabmemory@1.5.0 (080aa79): npm run package:smoke PASS + npm run test:upgrade across 1.4.0, 1.4.1, 1.5.0-preview.1, and 1.5.0-preview.3 (4/4 PASS)."
+      },
+      "nonDestructiveSetupAndUninstall": {
+        "passed": true,
+        "evidence": "Freshly executed tests/nonDestructiveSetup.test.ts and tests/removeCommand.test.ts inside npm test (53/53 files, 418/418 PASS) and 9/9 CI run 46261692210."
+      },
+      "mcpClientCompatibility": {
+        "passed": true,
+        "evidence": "Freshly executed tests/jsonc.test.ts, tests/mcpAccess.test.ts, and tests/doctorVerify.test.ts inside 53/53 full suite + live stdio MCP handoff in package:smoke."
+      },
+      "workspaceContainmentAndRollback": {
+        "passed": true,
+        "evidence": "Freshly executed storeContainment, worktreePortability, autoCommitGuards (B3), autoCommit (immediate rmSync), and 9/9 CI run 46261692210 across ubuntu/macos/windows."
+      },
+      "memoryFreshnessAndForgetting": {
+        "passed": true,
+        "evidence": "Freshly executed npm run eval (MemoryBench 8/8 PASS, 0 forgotten/superseded leaks) and eval:baseline (staleLeaks: 0)."
+      },
+      "taskContinuationAndCompactHandoff": {
+        "passed": true,
+        "evidence": "Freshly executed taskLedger, handoffCommand, taskSources, installed MCP handoff smoke, and 1.5.0-preview.1/.3 lease-resumption upgrade checks."
+      },
+      "retrievalGroundingAndReliability": {
+        "passed": true,
+        "evidence": "Freshly executed tsc --noEmit (0 errors), npm test (53/53, 418/418), eval:baseline (p95 2.60 ms, 243 tokens), 2x2 npm run test:reliability (4x79 PASS), and 9/9 CI run 46261692210."
+      }
+    }
+  },
+  "historicalGate55Baseline": {
+    "reExecutedForStable": false,
+    "historicalWaiverInherited": false,
+    "ledgerPath": "docs/acceptance/v1.5.0-preview.1-acceptance.json",
+    "ledgerSha256": "d192713391cf0047dbcb8eeba6e5fc76b232b3ee73334afc03487ce9f5c92fcf",
+    "evaluatedCommit": "fc0d3c6fe4476c9c62363b1926e0e7122ddb0aae",
+    "evaluatedAt": "2026-11-26T09:53:03.413Z",
+    "srcFileCount": 47,
+    "srcTreeSha256": "acfe0e144b414f1af9b8327fbfe21e20f3088a1c9373b18dc09fa5c1d1d0bc70",
+    "changedSrcPathsFromBaseline": [
+      "src/cli/cliUtils.ts",
+      "src/cli/doctor.ts",
+      "src/cli/handoffCommand.ts",
+      "src/cli/index.ts",
+      "src/cli/oneShotSetup.ts",
+      "src/cli/removeCommand.ts",
+      "src/harness/gitWorktree.ts",
+      "src/harness/jsonc.ts",
+      "src/harness/mcpAccess.ts",
+      "src/harness/universalAdapters.ts",
+      "src/hooks/autoCommit.ts",
+      "src/memory/temporalMemory.ts"
+    ],
+    "changedSrcFiles": {
+      "src/cli/cliUtils.ts": "70451824756194e5897fe27c8e9f571eadbb8be853bfe5c4211431e225be4861",
+      "src/cli/doctor.ts": "7f59f8a330718b211cdfc746fad2663d6388402978157e64863aabde8f527da5",
+      "src/cli/handoffCommand.ts": "be2fdeaf3c6d6098ee7486de433f4c5c88a63553f5bbd897e3c6c8197dbcf8ff",
+      "src/cli/index.ts": "f9864dd3504dfd1852f9c922bbffe94e0799b151338d32568aab362b17a00b58",
+      "src/cli/oneShotSetup.ts": "6318182f5184fbe8d4b5788e89a504814d669f463399c477928a6b345ac95984",
+      "src/cli/removeCommand.ts": "169c3c7756b223b6d68f6d0ac9d8d80912c81648658e80b9de526aaa1abc9cd1",
+      "src/harness/gitWorktree.ts": "339afc135f32a3223b8924478c4e3856606d151e05ae415d345a66db3d240d24",
+      "src/harness/jsonc.ts": "234323817844f01a737896e678897cd893fa2eaad9e441e908bfd469b2a18f0b",
+      "src/harness/mcpAccess.ts": "6d301e79e5bf19515ce00d9befd8d2d78bca44223db48e9102e3289db937de8a",
+      "src/harness/universalAdapters.ts": "8bd435876e0d39e3b3a95833dff4ac2cc55515056190c04ef174dd52a5922440",
+      "src/hooks/autoCommit.ts": "78331cb3958f170cdcafc03d15f70f8eb6de6ac0d7c4cc5f9cc78d453e2d4add",
+      "src/memory/temporalMemory.ts": "be2e685689aaa4c2067d47215aedc321798c1e65a24a4c4ac80092d3a7043162"
+    },
+    "preservedCoreSubtreeFileCount": 36,
+    "preservedCoreSubtreeSha256": "07d7478828e08106699d959c55efc0662e4f61bfd3ae4a305beaff54c9e54b08",
+    "baselineMetrics": {
+      "repositories": [
+        {
+          "key": "headers-polyfill",
+          "name": "mswjs/headers-polyfill",
+          "license": "MIT",
+          "commit": "b02d0437eaf705a1cfe2657fea6ee47ee7496f47"
+        },
+        {
+          "key": "js-yaml",
+          "name": "nodeca/js-yaml",
+          "license": "MIT",
+          "commit": "3edb91fbc78a10a8ddc15d2e82c8f6d0baa1c3d3"
+        },
+        {
+          "key": "fast-json-stringify",
+          "name": "fastify/fast-json-stringify",
+          "license": "MIT",
+          "commit": "192949a2baaf827648ef6b8fce4e3183fe7cceef"
+        }
+      ],
+      "retrieval": {
+        "queriesTotal": 45,
+        "answerableCount": 30,
+        "unanswerableCount": 15,
+        "rawMacroRecallAt5": 0.85,
+        "groundedMacroRecallAt5": 0.8,
+        "rawNormalizedPrecisionAt5": 0.7917,
+        "groundedNormalizedPrecisionAt5": 0.75,
+        "groundedMrrAt5": 0.9,
+        "groundedTop1Precision": 0.8667,
+        "unanswerableStrictEmitRate": 0.4,
+        "honestAbstentionRate": 1,
+        "provenancePassed": 170,
+        "provenanceTotal": 170
+      },
+      "safety": {
+        "unsupportedAssertionsTotal": 0,
+        "forgottenCanaryLeaks": 0,
+        "populatedMemoryMdLeaks": 0,
+        "emptyAfterLastForgetEdgePassed": true,
+        "sameSizeStaleLeaks": 0,
+        "sameSizeStaleRate": 1,
+        "midVerificationMutationPassed": 3,
+        "midVerificationMutationTotal": 3,
+        "workspaceContainmentViolations": 0,
+        "junctionEscapeBlocked": true,
+        "falseStaticTestLinks": 0,
+        "positiveStaticTestLinks": 0,
+        "positiveDeterministicRate": 0.9333,
+        "unsupportedDeterministicRate": 1,
+        "conflictingEvidenceRate": 1,
+        "setupCleanDiffVerified": true
+      },
+      "performance": {
+        "warmMcpSamples": 90,
+        "warmMcpP95Ms": 34.13,
+        "coldTsSamples": 30,
+        "coldTsP95MsExcludingStartup": 220.44,
+        "compactHandoffSamples": 60,
+        "compactHandoffP95Ms": 21.54,
+        "compactByteReductionMinObserved": 0.5993,
+        "compactByteReductionMean": 0.6044,
+        "compactCompletenessVerified": true
+      },
+      "continuation": {
+        "passedTasks": 3,
+        "totalTasks": 3,
+        "allPassed": true,
+        "model": "gpt-6.2-sol",
+        "cliVersion": "codex-cli 0.171.0",
+        "results": [
+          {
+            "repoKey": "headers-polyfill",
+            "verdict": "PASS"
+          },
+          {
+            "repoKey": "js-yaml",
+            "verdict": "PASS"
+          },
+          {
+            "repoKey": "fast-json-stringify",
+            "verdict": "PASS"
+          }
+        ]
+      }
+    },
+    "historicalDeviationDisclosure": {
+      "scope": "Historical Gate 5.5 unseen-repo benchmark (v1.5.0-preview.1 only; NOT extended to preview.2, preview.3, or v1.5.0 stable).",
+      "incident": "During Gate 5.5 (task-3749 -> task-3769), raw execution logs for two repositories from task-3749 were overwritten before archival.",
+      "resolutionForPreview1": "On 2026-11-27, the owner explicitly granted a preview.1-only Option A waiver accepting the recovered task-3749 diffs and summaries alongside the complete 3/3 externally verified task-3769 continuation run.",
+      "applicabilityToStable": "The preview.1 waiver is NOT extended to v1.5.0 (historicalWaiverInherited: false), and Gate 5.5 continuation/benchmark experiments are NOT presented as freshly executed v1.5.0 runs (reExecutedForStable: false). Stable verification rests on unchanged preservation of all 36 core runtime modules relative to fc0d3c6fe4476c9c62363b1926e0e7122ddb0aae combined with freshly executed verification of all seven stable criteria on frozen candidate 26dcca3896446f6b14b11d98a0ec2e9c0179ddd0 and v1.5.0 metadata 080aa791b9cf8d8ccc96893c1c96e4058d3c09fa."
+    }
+  }
+}
