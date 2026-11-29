@@ -19,7 +19,11 @@ Every `task` command operates directly on `.hypersabmemory/tasks.json` via `Task
 | `hypersabmemory task resume [id] [--agent <name>]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts with the exact release command |
 | `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release |
 
-> **Ambiguity safety**: When two or more active tasks exist, omitting `[id]` always fails closed (`AMBIGUOUS_ACTIVE_TASK`) and lists every active short ID so tasks are never silently mixed up.
+> **Safety & Concurrency Guards**:
+> - When two or more active tasks exist, omitting `[id]` always fails closed (`AMBIGUOUS_ACTIVE_TASK`).
+> - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`) so concurrent terminals never collide; `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
+> - Appending `--source` or `--evidence` never silently re-hashes already stale files (`STALE_REF_REFRESH_BLOCKED`); re-read and explicitly pass the modified path (or `--revision <n>` for concurrency fencing).
+> - `--remember-decisions` tags memories with `agent-reported` + `agent:<id>` provenance and refuses promotion while pinned sources are stale (`STALE_SOURCES_FOR_PROMOTION`).
 
 ---
 
@@ -35,7 +39,7 @@ Every `task` command operates directly on `.hypersabmemory/tasks.json` via `Task
    ```bash
    hypersabmemory task checkpoint --done "Fixed off-by-one cursor slice" \
      --decision "Keep cursor opaque base64 with limit <= 100" \
-     --check "vitest 12/12 passed" --evidence src/routes.ts --remember-decisions --agent codex-impl
+     --check "vitest 12/12 passed" --source src/routes.ts --evidence src/routes.ts --remember-decisions --agent codex-impl
    hypersabmemory task release --summary "Cursor fix tested and ready for review" \
      --next "Review diff, edge cases, and test coverage" --agent codex-impl
    ```

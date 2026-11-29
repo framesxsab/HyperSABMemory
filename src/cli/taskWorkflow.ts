@@ -5,12 +5,14 @@
  */
 
 import * as os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import {
   TaskError,
   TaskLedger,
   type TaskRecord,
   type TaskState
 } from '../memory/taskLedger.js';
+import { inspectTaskSources, type TaskSource } from '../harness/taskSources.js';
 import {
   restoreTaskContext,
   type RestoredTaskContext
@@ -55,6 +57,7 @@ export interface StartTaskResult {
   shortId: string;
   context: RestoredTaskContext;
   agentId: string;
+  agentIdGenerated: boolean;
   claimed: boolean;
   usedDefaultAcceptance: boolean;
 }
@@ -103,6 +106,7 @@ export interface ResumeTaskResult {
   shortId: string;
   context: RestoredTaskContext;
   agentId: string;
+  agentIdGenerated: boolean;
   action: 'acquired' | 'renewed';
   previousOwner?: string;
   leaseWasExpired: boolean;
@@ -110,6 +114,7 @@ export interface ResumeTaskResult {
 
 export interface ReleaseTaskInput {
   agent?: string;
+  revision?: number;
   summary?: string;
   nextAction?: string;
 }
@@ -125,18 +130,79 @@ export function shortTaskId(taskId: string): string {
   return taskId.length > 13 ? taskId.slice(0, 13) : taskId;
 }
 
-export function resolveAgentId(explicit?: string): string {
-  const fromArg = explicit?.trim();
-  if (fromArg) return fromArg.slice(0, 128);
-  const fromEnv = process.env.HYPERSABMEMORY_AGENT?.trim();
-  if (fromEnv) return fromEnv.slice(0, 128);
-  let user = 'dev';
+function readOsUsername(): string {
   try {
-    user = os.userInfo().username?.trim() || 'dev';
+    return os.userInfo().username?.trim() || 'dev';
   } catch {
-    user = process.env.USERNAME?.trim() || process.env.USER?.trim() || 'dev';
+    return process.env.USERNAME?.trim() || process.env.USER?.trim() || 'dev';
   }
-  return `cli:${user}`.slice(0, 128);
+}
+
+export function resolveAgentIdentity(explicit?: string): { agentId: string; generated: boolean } {
+  const fromArg = explicit?.trim();
+  if (fromArg) return { agentId: fromArg.slice(0, 128), generated: false };
+  const fromEnv = process.env.HYPERSABMEMORY_AGENT?.trim();
+  if (fromEnv) return { agentId: fromEnv.slice(0, 128), generated: false };
+  const user = readOsUsername();
+  const sessionSuffix = randomBytes(4).toString('hex');
+  return {
+    agentId: `cli:${user}:${sessionSuffix}`.slice(0, 128),
+    generated: true
+  };
+}
+
+export function resolveAgentId(explicit?: string): string {
+  return resolveAgentIdentity(explicit).agentId;
+}
+
+function requireMutationAgentId(
+  explicit: string | undefined,
+  task: TaskRecord,
+  action: 'checkpoint' | 'release'
+): string {
+  const identity = resolveAgentIdentity(explicit);
+  if (!identity.generated) {
+    return identity.agentId;
+  }
+  const ownerNote = task.owner ? ` (current owner: ${task.owner})` : ' (task is unclaimed)';
+  throw new TaskWorkflowError(
+    'AGENT_ID_REQUIRED',
+    `Explicit --agent <id> or HYPERSABMEMORY_AGENT is required for \`task ${action}\`${ownerNote}.`,
+    {
+      taskId: task.id,
+      shortId: shortTaskId(task.id),
+      owner: task.owner ?? null,
+      action
+    }
+  );
+}
+
+function validateLeaseMinutes(leaseMinutes?: number): void {
+  if (leaseMinutes === undefined) return;
+  if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) {
+    throw new TaskWorkflowError(
+      'INVALID_LEASE',
+      'Lease duration must be a finite number > 0 and <= 1440 minutes.',
+      { leaseMinutes }
+    );
+  }
+}
+
+function normalizeRelPath(p: string): string {
+  const normalized = p.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function findUnacknowledgedStaleRefs(
+  workspaceDir: string,
+  existingRefs: TaskSource[],
+  incomingPaths: string[]
+): string[] {
+  if (existingRefs.length === 0) return [];
+  const acknowledged = new Set(incomingPaths.map(normalizeRelPath).filter(Boolean));
+  return inspectTaskSources(workspaceDir, existingRefs)
+    .filter((item) => item.status !== 'current' && !acknowledged.has(normalizeRelPath(item.path)))
+    .map((item) => item.path);
 }
 
 function summarizeTaskChoice(task: TaskRecord): string {
@@ -214,8 +280,13 @@ function mergePathRefs(existingRefs: Array<{ path: string }>, incomingPaths: str
 }
 
 export function startTask(workspaceDir: string, input: StartTaskInput): StartTaskResult {
+  const shouldClaim = input.claim !== false;
+  if (shouldClaim) {
+    validateLeaseMinutes(input.leaseMinutes);
+  }
   const ledger = new TaskLedger(workspaceDir);
-  const agentId = resolveAgentId(input.agent);
+  const identity = resolveAgentIdentity(input.agent);
+  const agentId = identity.agentId;
   const cleanedAcceptance = (input.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
   const usedDefaultAcceptance = cleanedAcceptance.length === 0;
   const acceptanceCriteria = usedDefaultAcceptance
@@ -232,14 +303,31 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     nextAction: input.nextAction
   });
 
-  const shouldClaim = input.claim !== false;
   if (shouldClaim) {
-    task = ledger.claim({
-      taskId: task.id,
-      agentId,
-      action: 'acquire',
-      leaseMinutes: input.leaseMinutes
-    });
+    try {
+      task = ledger.claim({
+        taskId: task.id,
+        agentId,
+        action: 'acquire',
+        leaseMinutes: input.leaseMinutes
+      });
+    } catch (error) {
+      const shortId = shortTaskId(task.id);
+      const causeCode = error instanceof TaskError ? error.code : 'CLAIM_FAILED';
+      const causeMsg = error instanceof Error ? error.message : String(error);
+      throw new TaskWorkflowError(
+        'PARTIAL_START_FAILURE',
+        `Task ${shortId} was created at r${task.revision} [${task.state}], but initial claim failed (${causeCode}: ${causeMsg}). Recover with: hypersabmemory task resume ${shortId} --agent ${agentId}`,
+        {
+          taskId: task.id,
+          shortId,
+          persistedState: task.state,
+          persistedRevision: task.revision,
+          agentId,
+          causeCode
+        }
+      );
+    }
   }
 
   return {
@@ -247,6 +335,7 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     shortId: shortTaskId(task.id),
     context: restoreTaskContext(workspaceDir, task),
     agentId,
+    agentIdGenerated: shouldClaim && identity.generated,
     claimed: shouldClaim,
     usedDefaultAcceptance
   };
@@ -296,8 +385,100 @@ export function checkpointTask(
 ): CheckpointTaskWorkflowResult {
   const ledger = new TaskLedger(workspaceDir);
   const current = resolveTask(ledger, selector);
-  const agentId = resolveAgentId(input.agent);
+  const shortId = shortTaskId(current.id);
+  const agentId = requireMutationAgentId(input.agent, current, 'checkpoint');
   const replace = input.replace === true;
+
+  if (input.complete && input.state && input.state !== 'reported_complete') {
+    throw new TaskWorkflowError(
+      'INVALID_INPUT',
+      `Cannot combine --complete with --state ${input.state}.`,
+      { taskId: current.id, shortId, state: input.state }
+    );
+  }
+
+  const hasChanges =
+    input.summary !== undefined ||
+    input.nextAction !== undefined ||
+    input.decisions !== undefined ||
+    input.completedWork !== undefined ||
+    input.openIssues !== undefined ||
+    input.blockers !== undefined ||
+    input.checks !== undefined ||
+    input.sourcePaths !== undefined ||
+    input.evidencePaths !== undefined ||
+    input.clearIssues === true ||
+    input.clearBlockers === true ||
+    input.state !== undefined ||
+    input.complete === true;
+
+  if (!hasChanges) {
+    throw new TaskWorkflowError(
+      'NO_CHANGES',
+      'No checkpoint updates supplied; provide --done, --decision, --summary, --next, --check, --issue, --blocker, --source, --evidence, --state, or --complete.',
+      { taskId: current.id, shortId, revision: current.revision }
+    );
+  }
+
+  if (input.revision !== undefined && input.revision !== current.revision) {
+    throw new TaskWorkflowError(
+      'REVISION_CONFLICT',
+      'Task revision changed before this checkpoint was applied.',
+      {
+        taskId: current.id,
+        shortId,
+        expectedRevision: input.revision,
+        currentRevision: current.revision
+      }
+    );
+  }
+
+  if (!replace && input.sourcePaths !== undefined) {
+    const blockedSources = findUnacknowledgedStaleRefs(workspaceDir, current.sourceRefs, input.sourcePaths);
+    if (blockedSources.length > 0) {
+      throw new TaskWorkflowError(
+        'STALE_REF_REFRESH_BLOCKED',
+        `Cannot append --source while existing pinned source(s) are stale (${blockedSources.join(', ')}); re-read and explicitly pass ${blockedSources.map((p) => `--source ${p}`).join(' ')} (or use --replace) to acknowledge changes.`,
+        { taskId: current.id, shortId, refKind: 'source', stalePaths: blockedSources }
+      );
+    }
+  }
+
+  if (!replace && input.evidencePaths !== undefined) {
+    const blockedEvidence = findUnacknowledgedStaleRefs(workspaceDir, current.evidenceRefs, input.evidencePaths);
+    if (blockedEvidence.length > 0) {
+      throw new TaskWorkflowError(
+        'STALE_REF_REFRESH_BLOCKED',
+        `Cannot append --evidence while existing evidence file(s) are stale (${blockedEvidence.join(', ')}); re-read and explicitly pass ${blockedEvidence.map((p) => `--evidence ${p}`).join(' ')} (or use --replace) to acknowledge changes.`,
+        { taskId: current.id, shortId, refKind: 'evidence', stalePaths: blockedEvidence }
+      );
+    }
+  }
+
+  const cleanedDecisionsToPromote = (input.decisions ?? []).map((item) => item.trim()).filter(Boolean);
+  if (input.rememberDecisions) {
+    if (cleanedDecisionsToPromote.length === 0) {
+      throw new TaskWorkflowError(
+        'INVALID_INPUT',
+        '--remember-decisions requires at least one non-empty --decision entry.',
+        { taskId: current.id, shortId }
+      );
+    }
+    if (!replace) {
+      const staleForPromotion = findUnacknowledgedStaleRefs(
+        workspaceDir,
+        current.sourceRefs,
+        input.sourcePaths ?? []
+      );
+      if (staleForPromotion.length > 0) {
+        throw new TaskWorkflowError(
+          'STALE_SOURCES_FOR_PROMOTION',
+          `Cannot promote decisions to durable memory while pinned source(s) are stale (${staleForPromotion.join(', ')}); re-read and re-pin them with --source before using --remember-decisions.`,
+          { taskId: current.id, shortId, stalePaths: staleForPromotion }
+        );
+      }
+    }
+  }
 
   const baseIssues = input.clearIssues ? [] : current.openIssues;
   const baseBlockers = input.clearBlockers ? [] : current.blockers;
@@ -332,8 +513,9 @@ export function checkpointTask(
     ...(mergedEvidence !== undefined ? { evidencePaths: mergedEvidence } : {})
   });
 
+  const postContext = restoreTaskContext(workspaceDir, updated);
   const rememberedDecisions: string[] = [];
-  if (input.rememberDecisions && input.decisions?.length) {
+  if (input.rememberDecisions && cleanedDecisionsToPromote.length > 0) {
     const memory = new TemporalMemoryEngine(workspaceDir);
     const artifactPaths = [
       ...new Set([
@@ -341,31 +523,51 @@ export function checkpointTask(
         ...updated.sourceRefs.map((ref) => ref.path)
       ])
     ];
-    for (const rawDecision of input.decisions) {
-      const cleaned = rawDecision.trim();
-      if (!cleaned) continue;
-      memory.remember('decision', cleaned, ['task-decision', shortTaskId(updated.id)], {
-        intent: `Task ${shortTaskId(updated.id)}: ${updated.goal}`,
-        ...(artifactPaths.length > 0 ? { artifacts: artifactPaths.slice(0, 8) } : {}),
-        ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
-      });
-      rememberedDecisions.push(cleaned);
+    try {
+      for (const cleaned of cleanedDecisionsToPromote) {
+        memory.remember(
+          'decision',
+          cleaned,
+          ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
+          {
+            intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
+            ...(artifactPaths.length > 0 ? { artifacts: artifactPaths.slice(0, 8) } : {}),
+            ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+          }
+        );
+        rememberedDecisions.push(cleaned);
+      }
+    } catch (error) {
+      throw new TaskWorkflowError(
+        'PARTIAL_DECISION_PROMOTION',
+        `Task ${shortId} persisted at r${updated.revision}, but durable memory promotion failed after ${rememberedDecisions.length}/${cleanedDecisionsToPromote.length} decision(s): ${error instanceof Error ? error.message : String(error)}`,
+        {
+          taskId: updated.id,
+          shortId,
+          persistedRevision: updated.revision,
+          promotedCount: rememberedDecisions.length,
+          totalDecisions: cleanedDecisionsToPromote.length,
+          rememberedDecisions
+        }
+      );
     }
   }
 
   return {
     task: updated,
-    shortId: shortTaskId(updated.id),
-    context: restoreTaskContext(workspaceDir, updated),
+    shortId,
+    context: postContext,
     agentId,
     rememberedDecisions
   };
 }
 
 export function resumeTask(workspaceDir: string, selector?: string, input: ResumeTaskInput = {}): ResumeTaskResult {
+  validateLeaseMinutes(input.leaseMinutes);
   const ledger = new TaskLedger(workspaceDir);
   const current = resolveTask(ledger, selector);
-  const agentId = resolveAgentId(input.agent);
+  const identity = resolveAgentIdentity(input.agent);
+  const agentId = identity.agentId;
   const preContext = restoreTaskContext(workspaceDir, current);
   const isSameOwnerActive = current.owner === agentId && preContext.lease.status === 'active';
 
@@ -389,6 +591,7 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
     shortId: shortTaskId(updated.id),
     context: restoreTaskContext(workspaceDir, updated),
     agentId,
+    agentIdGenerated: identity.generated,
     action: isSameOwnerActive ? 'renewed' : 'acquired',
     previousOwner: current.owner,
     leaseWasExpired: preContext.lease.status === 'expired'
@@ -398,29 +601,65 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
 export function releaseTask(workspaceDir: string, selector?: string, input: ReleaseTaskInput = {}): ReleaseTaskResult {
   const ledger = new TaskLedger(workspaceDir);
   let current = resolveTask(ledger, selector);
-  const agentId = resolveAgentId(input.agent);
+  const shortId = shortTaskId(current.id);
+  const agentId = requireMutationAgentId(input.agent, current, 'release');
 
+  if (input.revision !== undefined && input.revision !== current.revision) {
+    throw new TaskWorkflowError(
+      'REVISION_CONFLICT',
+      'Task revision changed before this release was applied.',
+      {
+        taskId: current.id,
+        shortId,
+        expectedRevision: input.revision,
+        currentRevision: current.revision
+      }
+    );
+  }
+
+  let checkpointPersisted = false;
   if (input.summary !== undefined || input.nextAction !== undefined) {
     current = ledger.checkpoint({
       taskId: current.id,
       agentId,
-      expectedRevision: current.revision,
+      expectedRevision: input.revision ?? current.revision,
       leaseGeneration: current.leaseGeneration,
       ...(input.summary !== undefined ? { summary: input.summary } : {}),
       ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {})
     });
+    checkpointPersisted = true;
   }
 
-  const released = ledger.claim({
-    taskId: current.id,
-    agentId,
-    action: 'release',
-    leaseGeneration: current.leaseGeneration
-  });
+  let released: TaskRecord;
+  try {
+    released = ledger.claim({
+      taskId: current.id,
+      agentId,
+      action: 'release',
+      leaseGeneration: current.leaseGeneration
+    });
+  } catch (error) {
+    if (!checkpointPersisted) throw error;
+    const causeCode = error instanceof TaskError ? error.code : 'RELEASE_FAILED';
+    const causeMsg = error instanceof Error ? error.message : String(error);
+    throw new TaskWorkflowError(
+      'PARTIAL_RELEASE_FAILURE',
+      `Handoff checkpoint persisted on ${shortId} at r${current.revision}, but lease release failed (${causeCode}: ${causeMsg}). Retry: hypersabmemory task release ${shortId} --agent ${agentId} --revision ${current.revision}`,
+      {
+        taskId: current.id,
+        shortId,
+        checkpointPersisted: true,
+        persistedRevision: current.revision,
+        leaseGeneration: current.leaseGeneration,
+        agentId,
+        causeCode
+      }
+    );
+  }
 
   return {
     task: released,
-    shortId: shortTaskId(released.id),
+    shortId,
     context: restoreTaskContext(workspaceDir, released),
     agentId
   };
@@ -430,7 +669,7 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
   if (!(error instanceof TaskError || error instanceof TaskWorkflowError)) {
     return error instanceof Error ? error.message : String(error);
   }
-  const target = selectorHint || '<task-id>';
+  const target = selectorHint || (typeof error.details.shortId === 'string' ? error.details.shortId : '<task-id>');
   switch (error.code) {
     case 'CLAIM_CONFLICT': {
       const owner = typeof error.details.owner === 'string' ? error.details.owner : 'another agent';
@@ -441,8 +680,12 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
       const owner = typeof error.details.owner === 'string' ? error.details.owner : 'nobody';
       return `${error.message} Current owner: ${owner}. Inspect with \`hypersabmemory task show ${target}\` or claim with \`hypersabmemory task resume ${target}\` if released/expired.`;
     }
+    case 'AGENT_ID_REQUIRED': {
+      const owner = typeof error.details.owner === 'string' ? error.details.owner : '<owner>';
+      return `${error.message} Pass \`--agent ${owner}\` or set HYPERSABMEMORY_AGENT.`;
+    }
     case 'LEASE_EXPIRED':
-      return `${error.message} Run: hypersabmemory task resume ${target}`;
+      return `${error.message} Run: hypersabmemory task resume ${target} --agent <your-agent-id>`;
     case 'REVISION_CONFLICT': {
       const expected = error.details.expectedRevision;
       const current = error.details.currentRevision;

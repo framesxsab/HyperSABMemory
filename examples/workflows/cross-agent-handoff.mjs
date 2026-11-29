@@ -69,6 +69,7 @@ try {
     '--done', 'Switched to exclusive cursor filter',
     '--decision', 'Filter items strictly after decoded cursor ID',
     '--check', 'vitest 8/8 passed',
+    '--source', 'src/routes.ts',
     '--evidence', 'src/routes.ts',
     '--clear-issues',
     '--remember-decisions',

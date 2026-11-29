@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TaskLedger } from '../src/memory/taskLedger.js';
+import { TaskError, TaskLedger } from '../src/memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import {
   checkpointTask,
@@ -14,7 +14,8 @@ import {
   resolveTask,
   resumeTask,
   showTask,
-  startTask
+  startTask,
+  TaskWorkflowError
 } from '../src/cli/taskWorkflow.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -207,4 +208,180 @@ describe('task workflow CLI layer', () => {
     const t2 = JSON.parse(runCli(['task', 'start', 'Second CLI task', '--agent', 'owner-a', '--json'])) as { shortId: string };
     expect(() => runCli(['task', 'resume', t2.shortId, '--agent', 'owner-b', '--json'])).toThrow();
   }, 30_000);
+
+  it('prevents anonymous session identity collisions and requires explicit agent for mutations', () => {
+    const ws = makeWorkspace();
+    const prevEnv = process.env.HYPERSABMEMORY_AGENT;
+    delete process.env.HYPERSABMEMORY_AGENT;
+    try {
+      const s1 = startTask(ws, { goal: 'Session isolation check' });
+      expect(s1.agentIdGenerated).toBe(true);
+      expect(s1.agentId).toMatch(/^cli:.+:[0-9a-f]{8}$/);
+
+      // A second anonymous resume receives a distinct session ID and must hit CLAIM_CONFLICT
+      expect(() => resumeTask(ws, s1.shortId)).toThrowError(/already claimed/i);
+
+      // Anonymous checkpoint & release fail closed with AGENT_ID_REQUIRED
+      let cpErr: unknown;
+      try {
+        checkpointTask(ws, s1.shortId, { summary: 'anonymous edit' });
+      } catch (err) {
+        cpErr = err;
+      }
+      expect(cpErr).toBeInstanceOf(TaskWorkflowError);
+      expect((cpErr as TaskWorkflowError).code).toBe('AGENT_ID_REQUIRED');
+
+      let relErr: unknown;
+      try {
+        releaseTask(ws, s1.shortId);
+      } catch (err) {
+        relErr = err;
+      }
+      expect(relErr).toBeInstanceOf(TaskWorkflowError);
+      expect((relErr as TaskWorkflowError).code).toBe('AGENT_ID_REQUIRED');
+    } finally {
+      if (prevEnv !== undefined) process.env.HYPERSABMEMORY_AGENT = prevEnv;
+    }
+  });
+
+  it('pre-validates leases before creating tasks and surfaces partial start/release failures clearly', () => {
+    const ws = makeWorkspace();
+    expect(() =>
+      startTask(ws, { goal: 'Bad lease', agent: 'dev-a', leaseMinutes: 0 })
+    ).toThrowError(/Lease duration/i);
+    // No orphaned task left behind when lease pre-validation fails
+    expect(listTasks(ws, { all: true })).toHaveLength(0);
+
+    // Simulate claim failing after ledger.create persisted -> PARTIAL_START_FAILURE with recovery ID
+    const claimSpy = vi.spyOn(TaskLedger.prototype, 'claim').mockImplementationOnce(() => {
+      throw new TaskError('TASK_COORDINATION_FAILED', 'Simulated SQLite hiccup');
+    });
+    try {
+      let partialStart: unknown;
+      try {
+        startTask(ws, { goal: 'Half-started task', agent: 'dev-a' });
+      } catch (err) {
+        partialStart = err;
+      }
+      expect(partialStart).toBeInstanceOf(TaskWorkflowError);
+      const errObj = partialStart as TaskWorkflowError;
+      expect(errObj.code).toBe('PARTIAL_START_FAILURE');
+      expect(errObj.details.persistedRevision).toBe(1);
+      expect(errObj.message).toContain('task resume');
+    } finally {
+      claimSpy.mockRestore();
+    }
+
+    // Reacquire the orphaned ready task cleanly and test PARTIAL_RELEASE_FAILURE
+    const [orphaned] = listTasks(ws);
+    expect(orphaned.task.state).toBe('ready');
+    resumeTask(ws, orphaned.shortId, { agent: 'dev-a' });
+
+    const releaseSpy = vi.spyOn(TaskLedger.prototype, 'claim').mockImplementationOnce(() => {
+      throw new TaskError('LEASE_EXPIRED', 'Simulated expiry during release');
+    });
+    try {
+      let partialRelease: unknown;
+      try {
+        releaseTask(ws, orphaned.shortId, { agent: 'dev-a', summary: 'Saved handoff before error', nextAction: 'Retry release' });
+      } catch (err) {
+        partialRelease = err;
+      }
+      expect(partialRelease).toBeInstanceOf(TaskWorkflowError);
+      const errObj = partialRelease as TaskWorkflowError;
+      expect(errObj.code).toBe('PARTIAL_RELEASE_FAILURE');
+      expect(errObj.details.checkpointPersisted).toBe(true);
+      expect(errObj.details.persistedRevision).toBe(3);
+      expect(showTask(ws, orphaned.shortId).task.summary).toBe('Saved handoff before error');
+    } finally {
+      releaseSpy.mockRestore();
+    }
+  });
+
+  it('rejects empty/conflicting checkpoints, blocks silent stale ref refreshes, and enforces decision provenance', () => {
+    const ws = makeWorkspace();
+    fs.writeFileSync(path.join(ws, 'src', 'other.ts'), 'export const other = 1;\n', 'utf8');
+    const started = startTask(ws, {
+      goal: 'Guard stale refs & provenance',
+      sourcePaths: ['src/app.ts'],
+      agent: 'codex-1'
+    });
+
+    // Empty checkpoint fails closed without bumping revision
+    let emptyErr: unknown;
+    try {
+      checkpointTask(ws, started.shortId, { agent: 'codex-1' });
+    } catch (err) {
+      emptyErr = err;
+    }
+    expect((emptyErr as TaskWorkflowError).code).toBe('NO_CHANGES');
+    expect(showTask(ws, started.shortId).task.revision).toBe(2);
+
+    // Conflicting --complete and --state blocked fails closed
+    expect(() =>
+      checkpointTask(ws, started.shortId, { agent: 'codex-1', complete: true, state: 'blocked' })
+    ).toThrowError(/Cannot combine --complete/i);
+
+    // Modify pinned src/app.ts on disk
+    fs.writeFileSync(path.join(ws, 'src', 'app.ts'), 'export const version = 2;\n', 'utf8');
+
+    // Appending src/other.ts WITHOUT re-passing stale src/app.ts must fail closed (STALE_REF_REFRESH_BLOCKED)
+    let staleBlockErr: unknown;
+    try {
+      checkpointTask(ws, started.shortId, {
+        agent: 'codex-1',
+        sourcePaths: ['src/other.ts']
+      });
+    } catch (err) {
+      staleBlockErr = err;
+    }
+    expect(staleBlockErr).toBeInstanceOf(TaskWorkflowError);
+    expect((staleBlockErr as TaskWorkflowError).code).toBe('STALE_REF_REFRESH_BLOCKED');
+    expect(showTask(ws, started.shortId).context.sources[0]?.status).toBe('modified');
+
+    // Promoting decisions while pinned source is stale must fail closed (STALE_SOURCES_FOR_PROMOTION)
+    let promoStaleErr: unknown;
+    try {
+      checkpointTask(ws, started.shortId, {
+        agent: 'codex-1',
+        decisions: ['Unverified decision on stale file'],
+        rememberDecisions: true
+      });
+    } catch (err) {
+      promoStaleErr = err;
+    }
+    expect(promoStaleErr).toBeInstanceOf(TaskWorkflowError);
+    expect((promoStaleErr as TaskWorkflowError).code).toBe('STALE_SOURCES_FOR_PROMOTION');
+
+    // Explicitly re-passing src/app.ts alongside src/other.ts succeeds and records agent-reported provenance
+    const okCp = checkpointTask(ws, started.shortId, {
+      agent: 'codex-1',
+      sourcePaths: ['src/app.ts', 'src/other.ts'],
+      decisions: ['Re-read app.ts v2 and confirmed contract'],
+      rememberDecisions: true
+    });
+    expect(okCp.context.sources.every((s) => s.status === 'current')).toBe(true);
+    const active = new TemporalMemoryEngine(ws).getActive();
+    const rec = active.find((m) => m.content === 'Re-read app.ts v2 and confirmed contract');
+    expect(rec?.tags).toContain('agent-reported');
+    expect(rec?.tags).toContain('agent:codex-1');
+    expect(rec?.intent).toContain('Agent-reported decision by codex-1');
+
+    // Verify stale evidenceRefs are also protected against silent re-hash
+    checkpointTask(ws, started.shortId, {
+      agent: 'codex-1',
+      evidencePaths: ['src/app.ts']
+    });
+    fs.writeFileSync(path.join(ws, 'src', 'app.ts'), 'export const version = 3;\n', 'utf8');
+    let staleEvErr: unknown;
+    try {
+      checkpointTask(ws, started.shortId, {
+        agent: 'codex-1',
+        evidencePaths: ['src/other.ts']
+      });
+    } catch (err) {
+      staleEvErr = err;
+    }
+    expect((staleEvErr as TaskWorkflowError).code).toBe('STALE_REF_REFRESH_BLOCKED');
+  });
 });

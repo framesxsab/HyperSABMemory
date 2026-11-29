@@ -5,6 +5,7 @@
  * structural graph data, and guarded rollback.
  */
 
+import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
@@ -18,6 +19,40 @@ import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
 const TOKEN_CEILING = 1500;
+const MAX_DASHBOARD_TASKS = 8;
+const TASK_SNAPSHOT_TTL_MS = 2500;
+
+export interface DashboardTaskEntry {
+  shortId: string;
+  state: string;
+  goal: string;
+  owner: string | null;
+  leaseStatus: string;
+  leaseExpiresAt: string | null;
+  revision: number;
+  leaseGeneration: number;
+  nextAction: string;
+  openIssueCount: number;
+  blockerCount: number;
+  staleSourceCount: number;
+  staleSources: string[];
+  estimatedTokens: number;
+  warningsCount: number;
+  updatedAt: string;
+}
+
+export interface DashboardTaskSnapshot {
+  activeCount: number;
+  totalCount: number;
+  truncated: boolean;
+  tasks: DashboardTaskEntry[];
+}
+
+function truncateText(value: string | undefined, maxLen: number): string {
+  const cleaned = (value ?? '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
+}
 
 export class DashboardServer {
   private port: number;
@@ -30,6 +65,7 @@ export class DashboardServer {
   private hybridSearch: HybridSearchEngine;
   private swarm: SwarmMeshEngine;
   private harness: ContextHarness;
+  private taskSnapshotCache: { key: string; expiresAt: number; payload: DashboardTaskSnapshot } | null = null;
 
   constructor(port: number = 4321, workspaceDir: string = process.cwd()) {
     this.port = port;
@@ -63,61 +99,74 @@ export class DashboardServer {
     });
   }
 
-  private getTaskWorkflowSnapshot(): {
-    activeCount: number;
-    totalCount: number;
-    tasks: Array<{
-      id: string;
-      shortId: string;
-      state: string;
-      goal: string;
-      owner: string | null;
-      leaseStatus: string;
-      leaseExpiresAt: string | null;
-      revision: number;
-      leaseGeneration: number;
-      nextAction: string;
-      summary: string;
-      estimatedTokens: number;
-      staleSources: string[];
-      warningsCount: number;
-      updatedAt: string;
-    }>;
-  } {
+  private getTaskFileCacheKey(): string {
+    const tasksFile = path.join(this.workspaceDir, '.hypersabmemory', 'tasks.json');
+    try {
+      const stat = fs.statSync(tasksFile);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return 'absent';
+    }
+  }
+
+  private getTaskWorkflowSnapshot(): DashboardTaskSnapshot {
+    const cacheKey = this.getTaskFileCacheKey();
+    const now = Date.now();
+    if (this.taskSnapshotCache && this.taskSnapshotCache.key === cacheKey && now < this.taskSnapshotCache.expiresAt) {
+      return this.taskSnapshotCache.payload;
+    }
+
+    let payload: DashboardTaskSnapshot;
     try {
       const ledger = new TaskLedger(this.workspaceDir);
-      const all = ledger.list().sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id));
-      const tasks = all.slice(0, 12).map((task) => {
+      const all = ledger.list().sort((a, b) => {
+        const aActive = a.state !== 'reported_complete' ? 0 : 1;
+        const bActive = b.state !== 'reported_complete' ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id);
+      });
+      const tasks: DashboardTaskEntry[] = all.slice(0, MAX_DASHBOARD_TASKS).map((task) => {
         const ctx = restoreTaskContext(this.workspaceDir, task);
         const staleSources = [...new Set(
-          [...ctx.sources, ...ctx.evidence].filter((s) => s.status !== 'current').map((s) => s.path)
+          [...ctx.sources, ...ctx.evidence]
+            .filter((s) => s.status !== 'current' && !path.isAbsolute(s.path))
+            .map((s) => s.path)
         )];
         return {
-          id: task.id,
           shortId: task.id.length > 13 ? task.id.slice(0, 13) : task.id,
           state: task.state,
-          goal: task.goal,
-          owner: task.owner ?? null,
+          goal: truncateText(task.goal, 160),
+          owner: task.owner ? truncateText(task.owner, 64) : null,
           leaseStatus: ctx.lease.status,
           leaseExpiresAt: ctx.lease.expiresAt ?? null,
           revision: task.revision,
           leaseGeneration: task.leaseGeneration,
-          nextAction: task.nextAction,
-          summary: task.summary,
+          nextAction: truncateText(task.nextAction, 140),
+          openIssueCount: task.openIssues.length,
+          blockerCount: task.blockers.length,
+          staleSourceCount: staleSources.length,
+          staleSources: staleSources.slice(0, 5),
           estimatedTokens: ctx.estimatedTokens,
-          staleSources,
           warningsCount: ctx.warnings.length,
           updatedAt: task.updatedAt
         };
       });
-      return {
+      payload = {
         activeCount: all.filter((t) => t.state !== 'reported_complete').length,
         totalCount: all.length,
+        truncated: all.length > MAX_DASHBOARD_TASKS,
         tasks
       };
     } catch {
-      return { activeCount: 0, totalCount: 0, tasks: [] };
+      payload = { activeCount: 0, totalCount: 0, truncated: false, tasks: [] };
     }
+
+    this.taskSnapshotCache = {
+      key: cacheKey,
+      expiresAt: now + TASK_SNAPSHOT_TTL_MS,
+      payload
+    };
+    return payload;
   }
 
   private readBody(req: http.IncomingMessage): Promise<string> {
@@ -128,6 +177,15 @@ export class DashboardServer {
     });
   }
 
+  private isAllowedLocalHost(hostHeader: string | undefined): boolean {
+    const host = hostHeader || '';
+    return (
+      host === `127.0.0.1:${this.boundPort}` ||
+      host === `localhost:${this.boundPort}` ||
+      host === `[::1]:${this.boundPort}`
+    );
+  }
+
   /**
    * Guards state-changing POSTs against CSRF and DNS rebinding. Only loopback
    * Host names pass (defeats rebinding to 127.0.0.1), and requiring both a
@@ -135,8 +193,7 @@ export class DashboardServer {
    * cross-origin no-cors requests cannot pass (defeats drive-by POSTs).
    */
   private guardStateChange(req: http.IncomingMessage): { status: number; error: string } | null {
-    const host = req.headers.host || '';
-    if (host !== `127.0.0.1:${this.boundPort}` && host !== `localhost:${this.boundPort}`) {
+    if (!this.isAllowedLocalHost(req.headers.host)) {
       return { status: 403, error: 'Forbidden host' };
     }
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -234,7 +291,17 @@ export class DashboardServer {
 
         // Endpoint: /api/tasks (read-only engineering task workflow snapshot)
         if (url.pathname === '/api/tasks') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (!this.isAllowedLocalHost(req.headers.host)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Forbidden host' }));
+            return;
+          }
+          if (req.method !== 'GET') {
+            res.writeHead(405, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify(this.getTaskWorkflowSnapshot()));
           return;
         }
@@ -567,7 +634,12 @@ export class DashboardServer {
       }).join('');
     }
     function esc(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
     async function loadData() {
       const res = await fetch('/api/status');
@@ -687,9 +759,16 @@ export class DashboardServer {
     }
     loadSwarm();
     loadTasks();
-    setInterval(loadTasks, 5000);
-    setInterval(loadContext, 5000);
-    setInterval(loadSwarm, 5000);
+    function pollIfVisible() {
+      if (document.hidden) return;
+      loadTasks();
+      loadContext();
+      loadSwarm();
+    }
+    setInterval(pollIfVisible, 10000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) pollIfVisible();
+    });
   </script>
 </body>
 </html>`);
