@@ -1,8 +1,18 @@
 import type { TaskRecord } from '../memory/taskLedger.js';
-import { TokenCompressor } from './tokenCompressor.js';
+import { TASK_CAPSULE_TOKEN_BUDGET, TokenCompressor } from './tokenCompressor.js';
+import { adaptiveTaskContext } from './adaptiveTaskContext.js';
+import { sourceKey } from '../memory/groundedSearch.js';
 import { inspectTaskSources, inspectTaskSourceContents, type TaskSource, type TaskSourceInspection, type TaskSourceContentInspection } from './taskSources.js';
 
-export const TASK_CAPSULE_TOKEN_BUDGET = 600;
+export { TASK_CAPSULE_TOKEN_BUDGET } from './tokenCompressor.js';
+
+export interface RestoreTaskContextOptions {
+  onContent?: (source: TaskSourceContentInspection) => void;
+  agentRole?: string;
+  focusPaths?: string[];
+  mode?: 'resume' | 'show' | 'review';
+  adaptiveContext?: boolean;
+}
 
 export class TaskContextError extends Error {
   readonly code = 'CAPSULE_BUDGET_EXCEEDED';
@@ -88,7 +98,21 @@ export function* markdownProseLineIndices(lines: string[]): Iterable<number> {
 }
 
 /** Restore only the compact task capsule and freshness metadata; it never updates recorded hashes. */
-export function restoreTaskContext(workspaceDir: string, task: TaskRecord, onContent?: (source: TaskSourceContentInspection) => void): RestoredTaskContext {
+export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
+  options: RestoreTaskContextOptions & { adaptiveContext: true }): ReturnType<typeof adaptiveTaskContext>;
+export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
+  onContent?: RestoreTaskContextOptions['onContent'] | (RestoreTaskContextOptions & { adaptiveContext?: false })): RestoredTaskContext;
+export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
+  options: RestoreTaskContextOptions): RestoredTaskContext | ReturnType<typeof adaptiveTaskContext>;
+export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
+  options?: RestoreTaskContextOptions | RestoreTaskContextOptions['onContent']) {
+  const onContent = typeof options === 'function' ? options : options?.onContent;
+  if (typeof options === 'object' && options.adaptiveContext) {
+    const requested = new Set((options.focusPaths ?? []).map(sourceKey));
+    const paths = [...task.sourceRefs, ...task.evidenceRefs].map(ref => ref.path).filter(item => requested.has(sourceKey(item)));
+    const focus = [options.mode, options.agentRole, ...paths, task.goal].filter(Boolean).join(' ').slice(0, 512);
+    return adaptiveTaskContext(workspaceDir, task, focus, () => [], false, onContent);
+  }
   const capsule = renderTaskCapsule(task);
   const estimatedTokens = TokenCompressor.estimateTokens(capsule);
   if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);

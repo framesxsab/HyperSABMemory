@@ -265,6 +265,28 @@ export function verifyGitWorktree(
   };
 }
 
+/** Bypass the Git for Windows launcher for read-only status when its native peer exists. */
+export function gitStatusExecutable(workspaceDir = process.cwd()): string {
+  if (process.platform !== 'win32' ||
+      fs.existsSync(path.join(workspaceDir, 'git.exe')) || fs.existsSync(path.join(process.cwd(), 'git.exe'))) return 'git';
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    const directory = entry.replace(/^"|"$/g, '');
+    if (!directory) continue;
+    // Relative entries have child-working-directory semantics. Let Windows resolve them.
+    if (!path.isAbsolute(directory)) return 'git';
+    const executable = path.join(directory, 'git.exe');
+    if (!fs.existsSync(executable)) continue;
+    if (!/^(?:cmd|bin)$/i.test(path.basename(directory))) return 'git';
+    const root = path.dirname(directory);
+    for (const architecture of ['mingw64', 'mingw32', 'clangarm64']) {
+      const native = path.join(root, architecture, 'bin', 'git.exe');
+      if (fs.existsSync(native) && checkContainedWorkspacePath(root, path.relative(root, native), 'file').ok) return native;
+    }
+    return 'git';
+  }
+  return 'git';
+}
+
 /** Resolve an explicit workspace root without spawning Git or searching its parent directories. */
 export function resolveLocalGitWorktree(workspaceDir: string): GitWorktreeResolution {
   try {

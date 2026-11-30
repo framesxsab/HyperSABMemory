@@ -3,6 +3,8 @@
  * Ensures context harness headers never exceed specified token ceilings.
  */
 
+export const TASK_CAPSULE_TOKEN_BUDGET = 600;
+
 export interface CompressionOptions {
   maxTokens?: number;
   preserveFocus?: boolean;

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { adaptiveTaskContext } from '../src/harness/adaptiveTaskContext.js';
+import { adaptiveTaskContext, experienceSourceFingerprint } from '../src/harness/adaptiveTaskContext.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
-import { resolveLocalGitWorktree } from '../src/harness/gitWorktree.js';
+import { gitStatusExecutable, resolveLocalGitWorktree } from '../src/harness/gitWorktree.js';
+import { restoreTaskContext } from '../src/harness/taskContext.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
@@ -53,15 +54,17 @@ it('fails closed on stale experience support, conflicting hashes and unsupported
   const claim = ledger.claim({ taskId: task.id, agentId: 'reviewer' });
   mkdirSync(join(workspace, '.hypersabmemory/experience'), { recursive: true });
   const file = '.hypersabmemory/experience/' + task.id + '.json';
-  const details = { version: 1, intent: 'Compare versions', approach: 'Compare text', outcome: 'Reported misordering',
-    applicability: 'Numeric segments', nextAction: 'Use normalized versions', sourcePaths: ['versions.py'] };
+  const source = task.sourceRefs.find(ref => ref.path === 'versions.py')!;
+  const sourceFingerprints = [experienceSourceFingerprint(source)];
+  const details = { version: 2, intent: 'fix_defect', approach: 'raw_prefix_match', outcome: 'regression_observed',
+    applicability: 'overlapping_identifiers', nextAction: 'check_boundary', sourceFingerprints };
   writeFileSync(join(workspace, file), JSON.stringify(details));
   const checkpoint = (revision: number) => ledger.checkpoint({ taskId: task.id, agentId: 'reviewer',
     expectedRevision: revision, leaseGeneration: claim.leaseGeneration, evidencePaths: [file] });
   const saved = checkpoint(claim.revision);
-  const restore = (record = saved) => adaptiveTaskContext(workspace, record, 'review versions', () => []);
+  const restore = (record = saved) => adaptiveTaskContext(workspace, record, 'review versions', () => [], true);
   const fresh = restore() as ReturnType<typeof restore> & { experience?: object };
-  expect(fresh.experience).toMatchObject({ status: 'current', attribution: 'agent_reported',
+  expect(fresh.experience).toMatchObject({ status: 'current', attribution: 'agent_reported_unverified',
     support: [{ path: 'versions.py', sha256: expect.any(String) }] });
   const conflicting = { ...saved, evidenceRefs: [...saved.evidenceRefs, { path: 'versions.py', sha256: '0'.repeat(64) }] };
   expect(restore(conflicting)).toMatchObject({ experience: { status: 'stale_or_unavailable' },
@@ -69,8 +72,26 @@ it('fails closed on stale experience support, conflicting hashes and unsupported
   writeFileSync(join(workspace, 'versions.py'), 'changed\n');
   expect(restore()).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
   writeFileSync(join(workspace, 'versions.py'), 'current\n');
-  writeFileSync(join(workspace, file), JSON.stringify({ ...details, version: 2 }));
-  expect(restore(checkpoint(saved.revision))).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  const ordinary = executeTaskTool(workspace, ledger, 'hypersabmemory_task_context', { taskId: task.id, adaptive: true })!;
+  expect(ordinary.structuredContent.experience).toBeUndefined();
+  expect(restore({ ...saved, state: 'reported_complete' })).not.toHaveProperty('experience');
+  expect(restore({ ...saved, evidenceRefs: [] })).not.toHaveProperty('experience');
+  const outOfScope = { ...saved, sourceRefs: saved.sourceRefs.filter(ref => ref.path !== 'versions.py') };
+  expect(restore(outOfScope)).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  writeFileSync(join(workspace, 'alias.py'), 'current\n');
+  expect(restore({ ...outOfScope, sourceRefs: [...outOfScope.sourceRefs, { ...source, path: 'alias.py' }] }))
+    .toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  unlinkSync(join(workspace, file));
+  expect(restore()).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  let revision = saved.revision;
+  for (const invalid of [{ ...details, version: 1 }, { ...details, approach: 'tool --token test-value' },
+    { ...details, transcript: 'raw diagnostic' }, { ...details, outcome: 'X'.repeat(5000) }]) {
+    writeFileSync(join(workspace, file), JSON.stringify(invalid));
+    const record = checkpoint(revision);
+    revision = record.revision;
+    if (invalid.outcome.length > 4096) expect(record.evidenceRefs[0].sha256).toBe('');
+    expect(restore(record)).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  }
 });
 
 it('only surfaces active temporal memory selected through a current captured source', () => {
@@ -95,4 +116,38 @@ it('rejects a linked Git pointer without its matching worktree backlink', () => 
   writeFileSync(join(metadata, 'gitdir'), '../worktree/.git\n');
   writeFileSync(join(metadata, 'commondir'), '.\n');
   expect(resolveLocalGitWorktree(worktree).status).toBe('valid');
+});
+
+it('keeps the restore callback overload and opts into focused review explicitly', () => {
+  const { task } = fixture();
+  const paths: string[] = [];
+  const callback = (source: { path: string }) => { paths.push(source.path); };
+  expect(restoreTaskContext(workspace, task, callback).capsule).toBe(restoreTaskContext(workspace, task, { onContent: callback }).capsule);
+  paths.length = 0;
+  const reviewed = restoreTaskContext(workspace, task, { mode: 'review', focusPaths: ['test_versions.py'],
+    adaptiveContext: true, onContent: callback });
+  expect(reviewed).toMatchObject({ adaptive: true, sources: [expect.objectContaining({ path: 'test_versions.py' }),
+    expect.anything(), expect.anything()] });
+  expect(paths).toContain('test_versions.py');
+  expect(reviewed).not.toHaveProperty('experience');
+});
+
+it.skipIf(process.platform !== 'win32')('chooses a native Git peer only for the first PATH Git installation', () => {
+  const previous = process.env.PATH;
+  try {
+    const installed = join(workspace, 'Git');
+    mkdirSync(join(installed, 'cmd'), { recursive: true });
+    mkdirSync(join(installed, 'mingw64', 'bin'), { recursive: true });
+    writeFileSync(join(installed, 'cmd', 'git.exe'), '');
+    const native = join(installed, 'mingw64', 'bin', 'git.exe');
+    writeFileSync(native, '');
+    process.env.PATH = ';' + join(installed, 'cmd');
+    expect(gitStatusExecutable()).toBe(native);
+    writeFileSync(join(workspace, 'git.exe'), '');
+    process.env.PATH = workspace + ';' + join(installed, 'cmd');
+    expect(gitStatusExecutable()).toBe('git');
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
 });

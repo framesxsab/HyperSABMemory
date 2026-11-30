@@ -125,7 +125,30 @@ function resolveSource(
   return { absolute, relative: path.relative(root, absolute).split(path.sep).join('/') };
 }
 
-function readContent(absolute: string, knownStat?: fs.Stats): Buffer {
+const EXPERIENCE_FILE = /^\.hypersabmemory\/experience\/task_[a-f0-9-]+\.json$/i;
+const MAX_EXPERIENCE_BYTES = 4096;
+
+function readContent(absolute: string, knownStat: fs.Stats | undefined, relative: string): Buffer {
+  if (EXPERIENCE_FILE.test(relative)) {
+    const initial = knownStat ?? fs.statSync(absolute);
+    if (!initial.isFile() || initial.size > MAX_EXPERIENCE_BYTES) throw new Error('invalid or oversized experience file');
+    const fd = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_EXPERIENCE_BYTES) throw new Error('invalid or oversized experience file');
+      const buffer = Buffer.alloc(MAX_EXPERIENCE_BYTES + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      if (length > MAX_EXPERIENCE_BYTES) throw new Error('experience file grew beyond its byte limit');
+      return buffer.subarray(0, length);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
   const stat = knownStat ?? fs.statSync(absolute);
   if (!stat.isFile()) throw new Error('source is not a regular file');
   if (stat.size > MAX_SOURCE_BYTES) throw new Error('source exceeds the 16 MiB inspection limit');
@@ -165,7 +188,7 @@ export function captureTaskSourceContents(
     if (seen.has(key)) continue;
     seen.add(key);
     try {
-      const content = readContent(resolved.absolute, resolved.directStat);
+      const content = readContent(resolved.absolute, resolved.directStat, resolved.relative);
       const sha256 = createHash('sha256').update(content).digest('hex');
       results.push({ path: resolved.relative, sha256, status: 'current', currentSha256: sha256, content });
     } catch (error) {
@@ -226,7 +249,7 @@ function inspectSourceContents(
       let started = timing ? performance.now() : 0;
       const resolved = resolveSource(workspaceDir, source.path, root, parentRealCache);
       if (timing) { timing.pathMs += performance.now() - started; started = performance.now(); }
-      const content = readContent(resolved.absolute, resolved.directStat);
+      const content = readContent(resolved.absolute, resolved.directStat, resolved.relative);
       if (timing) { timing.readMs += performance.now() - started; started = performance.now(); }
       const currentSha256 = createHash('sha256').update(content).digest('hex');
       if (timing) timing.hashMs += performance.now() - started;
