@@ -44,6 +44,7 @@ export interface CreateTaskInput {
   nextAction?: string;
   summary?: string;
   checks?: string[];
+  rejectDuplicateGoal?: boolean;
 }
 
 export interface CreateAndClaimTaskInput extends CreateTaskInput {
@@ -99,7 +100,7 @@ const TASK_KEYS = [
   'decisions', 'completedWork', 'evidenceRefs', 'openIssues', 'blockers', 'nextAction',
   'summary', 'checks', 'revision', 'leaseGeneration', 'state', 'owner', 'leaseExpiresAt', 'createdAt', 'updatedAt'
 ];
-const CREATE_KEYS = ['goal', 'constraints', 'acceptanceCriteria', 'sourceRefs', 'decisions', 'completedWork', 'openIssues', 'blockers', 'nextAction', 'summary', 'checks'];
+const CREATE_KEYS = ['goal', 'constraints', 'acceptanceCriteria', 'sourceRefs', 'decisions', 'completedWork', 'openIssues', 'blockers', 'nextAction', 'summary', 'checks', 'rejectDuplicateGoal'];
 const CHECKPOINT_KEYS = ['taskId', 'agentId', 'expectedRevision', 'leaseGeneration', 'state', 'summary', 'decisions', 'completedWork', 'evidencePaths', 'sourcePaths', 'openIssues', 'blockers', 'nextAction', 'checks'];
 const ARRAY_FIELDS = ['constraints', 'acceptanceCriteria', 'decisions', 'completedWork', 'openIssues', 'blockers', 'checks'] as const;
 const MAX_CAPSULE_TOKENS = 600;
@@ -332,9 +333,15 @@ export class TaskLedger {
   }
 
   public create(input: CreateTaskInput): TaskRecord {
-    const task = this.buildTask(keys(input, CREATE_KEYS), this.clock().toISOString());
+    const record = keys(input, CREATE_KEYS);
+    const rejectDuplicate = rejectDuplicateFlag(record.rejectDuplicateGoal);
+    const task = this.buildTask(record, this.clock().toISOString());
     this.validate(task);
-    return this.mutate((state) => { state.tasks.push(task); return task; });
+    return this.mutate((state) => {
+      if (rejectDuplicate) rejectDuplicateUnfinishedGoal(state.tasks, task.goal);
+      state.tasks.push(task);
+      return task;
+    });
   }
 
   public claim(input: ClaimTaskInput): TaskRecord {
@@ -372,9 +379,11 @@ export class TaskLedger {
     const record = keys(input, [...CREATE_KEYS, 'agentId', 'leaseMinutes']);
     const agentId = text(record.agentId, 'agentId', true, 128);
     const minutes = leaseDuration(record.leaseMinutes);
+    const rejectDuplicate = rejectDuplicateFlag(record.rejectDuplicateGoal);
     return this.mutate((state) => {
       const now = this.clock();
       const task = this.buildTask(record, now.toISOString());
+      if (rejectDuplicate) rejectDuplicateUnfinishedGoal(state.tasks, task.goal);
       task.state = 'claimed';
       task.owner = agentId;
       task.leaseGeneration = 1;
@@ -468,4 +477,28 @@ function clearTaskLease(task: TaskRecord): void {
   delete task.owner;
   delete task.leaseExpiresAt;
   if (task.state === 'claimed') task.state = 'ready';
+}
+
+function rejectDuplicateFlag(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') throw new TaskError('INVALID_INPUT', 'rejectDuplicateGoal must be a boolean.');
+  return value;
+}
+
+function normalizeGoalKey(goal: string): string {
+  return goal.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function rejectDuplicateUnfinishedGoal(tasks: TaskRecord[], goal: string): void {
+  const goalKey = normalizeGoalKey(goal);
+  const existing = tasks.find((entry) => entry.state !== 'reported_complete' && normalizeGoalKey(entry.goal) === goalKey);
+  if (existing) {
+    throw new TaskError('DUPLICATE_TASK', 'An unfinished task with the same goal already exists.', {
+      taskId: existing.id,
+      shortId: existing.id.length > 13 ? existing.id.slice(0, 13) : existing.id,
+      state: existing.state,
+      owner: existing.owner ?? null,
+      revision: existing.revision
+    });
+  }
 }

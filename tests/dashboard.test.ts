@@ -278,7 +278,7 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       expect(pop.totalCount).toBe(1);
       expect(pop.tasks[0].shortId).toBe(started.shortId);
       expect(pop.tasks[0].owner).toBe('codex-ui');
-      expect(pop.tasks[0].revision).toBe(3);
+      expect(pop.tasks[0].revision).toBe(2);
       expect(pop.tasks[0].staleSources).toContain('src/index.ts');
 
       const htmlRes = await fetch(`http://127.0.0.1:${port}/`);

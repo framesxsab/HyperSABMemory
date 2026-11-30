@@ -10,8 +10,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   checkpointTask,
-  releaseTask,
-  shortTaskId,
   TaskWorkflowError,
   type CheckpointTaskWorkflowInput,
   type CheckpointTaskWorkflowResult
@@ -242,9 +240,8 @@ function mergeScalar<T>(field: string, fromFlag: T | undefined, fromInput: T | u
 
 /**
  * Applies a structured checkpoint through the existing workflow functions.
- * `release: true` hands off the lease after the checkpoint (two ledger writes; a
- * failed release after a persisted checkpoint is reported as PARTIAL_RELEASE_FAILURE).
- * Completion already ends the lease, so `release` is a no-op for completed tasks.
+ * `release: true` checkpoints and releases the lease atomically in a single
+ * TaskLedger mutation (`checkpointAndRelease`). Completion already ends the lease.
  */
 export function applyStructuredCheckpoint(
   workspaceDir: string,
@@ -255,30 +252,11 @@ export function applyStructuredCheckpoint(
   const agent = mergeScalar('agent', flags.agent, structured.agent);
   const revision = mergeScalar('revision', flags.revision, structured.revision);
 
-  const result = checkpointTask(workspaceDir, selector, { ...structured.input, agent, revision });
-  if (!structured.release || result.task.state === 'reported_complete') {
-    return { ...result, released: result.task.state === 'reported_complete' };
-  }
-
-  try {
-    const released = releaseTask(workspaceDir, result.task.id, { agent: result.agentId, revision: result.task.revision });
-    return { ...result, task: released.task, context: released.context, released: true };
-  } catch (error) {
-    const shortId = shortTaskId(result.task.id);
-    const causeCode = error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code) : 'RELEASE_FAILED';
-    const recovery = `hypersabmemory task release ${shortId} --agent ${result.agentId} --revision ${result.task.revision}`;
-    throw new TaskWorkflowError(
-      'PARTIAL_RELEASE_FAILURE',
-      `Checkpoint persisted on ${shortId} at r${result.task.revision}, but lease release failed (${causeCode}).`,
-      {
-        taskId: result.task.id,
-        shortId,
-        checkpointPersisted: true,
-        persistedRevision: result.task.revision,
-        agentId: result.agentId,
-        causeCode,
-        recovery
-      }
-    );
-  }
+  const result = checkpointTask(workspaceDir, selector, {
+    ...structured.input,
+    agent,
+    revision,
+    release: structured.release
+  });
+  return { ...result, released: structured.release || result.task.state === 'reported_complete' };
 }

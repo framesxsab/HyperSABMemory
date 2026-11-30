@@ -93,6 +93,8 @@ export interface CheckpointTaskWorkflowInput {
   clearBlockers?: boolean;
   replace?: boolean;
   rememberDecisions?: boolean;
+  /** Release the lease atomically in the same TaskLedger mutation (via checkpointAndRelease). */
+  release?: boolean;
 }
 
 export interface CheckpointTaskWorkflowResult {
@@ -294,71 +296,55 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
   const ledger = new TaskLedger(workspaceDir);
   const identity = resolveAgentIdentity(input.agent);
   const agentId = identity.agentId;
-  if (!input.allowDuplicate) {
-    const goalKey = normalizeGoal(input.goal ?? '');
-    const existing = ledger.list().find((task) => task.state !== 'reported_complete' && normalizeGoal(task.goal) === goalKey);
-    if (existing) {
-      const existingShort = shortTaskId(existing.id);
-      const recovery = existing.owner
-        ? `hypersabmemory task show ${existingShort}`
-        : `hypersabmemory task resume ${existingShort} --agent ${identity.generated ? '<your-agent-id>' : agentId}`;
-      throw new TaskWorkflowError(
-        'DUPLICATE_TASK',
-        `An unfinished task with the same goal already exists: ${existingShort} [${existing.state}${existing.owner ? ` owner:${existing.owner}` : ''}] r${existing.revision}. No new task was created.`,
-        {
-          taskId: existing.id,
-          shortId: existingShort,
-          state: existing.state,
-          owner: existing.owner ?? null,
-          revision: existing.revision,
-          recovery
-        }
-      );
-    }
-  }
   const cleanedAcceptance = (input.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
   const usedDefaultAcceptance = cleanedAcceptance.length === 0;
   const acceptanceCriteria = usedDefaultAcceptance
     ? ['Goal verified against current source and checks']
     : cleanedAcceptance;
 
-  let task = ledger.create({
+  const baseCreateInput = {
     goal: input.goal,
     acceptanceCriteria,
     constraints: input.constraints,
     sourceRefs: input.sourcePaths,
     decisions: input.decisions,
     summary: input.summary,
-    nextAction: input.nextAction
-  });
+    nextAction: input.nextAction,
+    rejectDuplicateGoal: !input.allowDuplicate
+  };
 
-  if (shouldClaim) {
-    try {
-      task = ledger.claim({
-        taskId: task.id,
-        agentId,
-        action: 'acquire',
-        leaseMinutes: input.leaseMinutes
-      });
-    } catch (error) {
-      const shortId = shortTaskId(task.id);
-      const causeCode = error instanceof TaskError ? error.code : 'CLAIM_FAILED';
-      const causeMsg = error instanceof Error ? error.message : String(error);
-      const recovery = `hypersabmemory task resume ${shortId} --agent ${agentId}`;
-      throw new TaskWorkflowError(
-        'PARTIAL_START_FAILURE',
-        `Task ${shortId} was created at r${task.revision} [${task.state}], but initial claim failed (${causeCode}: ${causeMsg}). Do not re-run start; recover with: ${recovery}`,
-        {
-          taskId: task.id,
-          shortId,
-          persistedState: task.state,
-          persistedRevision: task.revision,
+  let task: TaskRecord;
+  try {
+    task = shouldClaim
+      ? ledger.createAndClaim({
+          ...baseCreateInput,
           agentId,
-          causeCode,
+          leaseMinutes: input.leaseMinutes
+        })
+      : ledger.create(baseCreateInput);
+  } catch (error) {
+    if (error instanceof TaskError && error.code === 'DUPLICATE_TASK') {
+      const existingShort = typeof error.details.shortId === 'string' ? error.details.shortId : '<task-id>';
+      const existingState = typeof error.details.state === 'string' ? error.details.state : 'active';
+      const existingOwner = typeof error.details.owner === 'string' ? error.details.owner : null;
+      const existingRevision = typeof error.details.revision === 'number' ? error.details.revision : 1;
+      const recovery = existingOwner
+        ? `hypersabmemory task show ${existingShort}`
+        : `hypersabmemory task resume ${existingShort} --agent ${identity.generated ? '<your-agent-id>' : agentId}`;
+      throw new TaskWorkflowError(
+        'DUPLICATE_TASK',
+        `An unfinished task with the same goal already exists: ${existingShort} [${existingState}${existingOwner ? ` owner:${existingOwner}` : ''}] r${existingRevision}. No new task was created.`,
+        {
+          taskId: error.details.taskId,
+          shortId: existingShort,
+          state: existingState,
+          owner: existingOwner,
+          revision: existingRevision,
           recovery
         }
       );
     }
+    throw error;
   }
 
   return {
@@ -441,7 +427,8 @@ export function checkpointTask(
     input.clearIssues === true ||
     input.clearBlockers === true ||
     input.state !== undefined ||
-    input.complete === true;
+    input.complete === true ||
+    input.release === true;
 
   if (!hasChanges) {
     throw new TaskWorkflowError(
@@ -527,7 +514,7 @@ export function checkpointTask(
   const mergedEvidence = mergePathRefs(current.evidenceRefs, input.evidencePaths, replace);
   const nextState = input.complete ? 'reported_complete' : input.state;
 
-  const updated = ledger.checkpoint({
+  const checkpointPayload = {
     taskId: current.id,
     agentId,
     expectedRevision: input.revision ?? current.revision,
@@ -542,7 +529,10 @@ export function checkpointTask(
     ...(mergedChecks !== undefined ? { checks: mergedChecks } : {}),
     ...(mergedSources !== undefined ? { sourcePaths: mergedSources } : {}),
     ...(mergedEvidence !== undefined ? { evidencePaths: mergedEvidence } : {})
-  });
+  };
+  const updated = input.release
+    ? ledger.checkpointAndRelease(checkpointPayload)
+    : ledger.checkpoint(checkpointPayload);
 
   const postContext = restoreTaskContext(workspaceDir, updated);
   const rememberedDecisions: string[] = [];
@@ -632,7 +622,7 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
 
 export function releaseTask(workspaceDir: string, selector?: string, input: ReleaseTaskInput = {}): ReleaseTaskResult {
   const ledger = new TaskLedger(workspaceDir);
-  let current = resolveTask(ledger, selector);
+  const current = resolveTask(ledger, selector);
   const shortId = shortTaskId(current.id);
   const agentId = requireMutationAgentId(input.agent, current, 'release');
 
@@ -649,47 +639,14 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
     );
   }
 
-  let checkpointPersisted = false;
-  if (input.summary !== undefined || input.nextAction !== undefined) {
-    current = ledger.checkpoint({
-      taskId: current.id,
-      agentId,
-      expectedRevision: input.revision ?? current.revision,
-      leaseGeneration: current.leaseGeneration,
-      ...(input.summary !== undefined ? { summary: input.summary } : {}),
-      ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {})
-    });
-    checkpointPersisted = true;
-  }
-
-  let released: TaskRecord;
-  try {
-    released = ledger.claim({
-      taskId: current.id,
-      agentId,
-      action: 'release',
-      leaseGeneration: current.leaseGeneration
-    });
-  } catch (error) {
-    if (!checkpointPersisted) throw error;
-    const causeCode = error instanceof TaskError ? error.code : 'RELEASE_FAILED';
-    const causeMsg = error instanceof Error ? error.message : String(error);
-    const recovery = `hypersabmemory task release ${shortId} --agent ${agentId} --revision ${current.revision}`;
-    throw new TaskWorkflowError(
-      'PARTIAL_RELEASE_FAILURE',
-      `Handoff checkpoint persisted on ${shortId} at r${current.revision}, but lease release failed (${causeCode}: ${causeMsg}). Do not repeat the checkpoint; retry only the release: ${recovery}`,
-      {
-        taskId: current.id,
-        shortId,
-        checkpointPersisted: true,
-        persistedRevision: current.revision,
-        leaseGeneration: current.leaseGeneration,
-        agentId,
-        causeCode,
-        recovery
-      }
-    );
-  }
+  const released = ledger.checkpointAndRelease({
+    taskId: current.id,
+    agentId,
+    expectedRevision: input.revision ?? current.revision,
+    leaseGeneration: current.leaseGeneration,
+    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {})
+  });
 
   return {
     task: released,
@@ -728,6 +685,11 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
       const appendRecovery = recovery && !error.message.includes(recovery) ? ` Recover with: ${recovery}` : '';
       const override = error.code === 'DUPLICATE_TASK' ? ' Pass --allow-duplicate only if a second task is intended.' : '';
       return `${error.message}${appendRecovery}${override}`;
+    }
+    case 'TASK_COMMIT_UNCERTAIN': {
+      const taskId = typeof error.details.taskId === 'string' ? shortTaskId(error.details.taskId) : target;
+      const rev = typeof error.details.revision === 'number' ? ` at r${error.details.revision}` : '';
+      return `${error.message} Inspect authoritative tasks.json with \`hypersabmemory task show ${taskId}\`${rev} before retrying.`;
     }
     case 'LEASE_EXPIRED':
       return `${error.message} Run: hypersabmemory task resume ${target} --agent <your-agent-id>`;

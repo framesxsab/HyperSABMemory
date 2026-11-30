@@ -48,7 +48,7 @@ function parseRevision(raw: string | undefined): number | undefined {
 
 /** Only these error detail keys are echoed in --json failures (never full task snapshots). */
 const SAFE_DETAIL_KEYS = [
-  'shortId', 'owner', 'state', 'revision', 'expectedRevision', 'currentRevision', 'persistedRevision',
+  'taskId', 'shortId', 'owner', 'state', 'revision', 'expectedRevision', 'currentRevision', 'persistedRevision',
   'checkpointPersisted', 'stalePaths', 'refKind', 'recovery', 'field', 'unknownFields', 'leaseExpiresAt'
 ];
 

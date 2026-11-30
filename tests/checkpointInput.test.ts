@@ -4,7 +4,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TaskError, TaskLedger } from '../src/memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import {
   applyStructuredCheckpoint,
@@ -135,7 +134,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     expect(() => applyStructuredCheckpoint(ws, hijack, { selector: started.shortId })).toThrowError(/current task owner/i);
 
     // Stale revision fails closed
-    const staleRev = parseCheckpointInput(JSON.stringify({ revision: 1, summary: 'old rev' }));
+    const staleRev = parseCheckpointInput(JSON.stringify({ revision: 99, summary: 'old rev' }));
     expect(() =>
       applyStructuredCheckpoint(ws, staleRev, { selector: started.shortId, agent: 'codex-1' })
     ).toThrowError(/revision changed/i);
@@ -165,6 +164,8 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     expect(applied.released).toBe(true);
     expect(applied.task.state).toBe('ready');
     expect(applied.task.owner).toBeUndefined();
+    // Single-mutation checkpointAndRelease bumps revision once (r1 -> r2)
+    expect(applied.task.revision).toBe(2);
     // Honest provenance: current hashes still stay reported_unverified, never verified
     expect(applied.context.decisionsStatus).toBe('reported_unverified');
     const rec = new TemporalMemoryEngine(ws).getActive().find((m) => m.content === 'Keep parser data-only');
@@ -172,28 +173,33 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     expect(rec?.tags).toContain('agent:codex-1');
     expect(rec?.intent).toContain('reported_unverified');
 
-    // Partial release failure surfaces recovery details cleanly
+    // Partial decision-promotion failure still reports persisted revision cleanly after atomic release
     resumeTask(ws, started.shortId, { agent: 'gemini-2' });
-    const releaseSpy = vi.spyOn(TaskLedger.prototype, 'claim').mockImplementationOnce(() => {
-      throw new TaskError('LEASE_EXPIRED', 'Simulated expiry');
+    const rememberSpy = vi.spyOn(TemporalMemoryEngine.prototype, 'remember').mockImplementationOnce(() => {
+      throw new Error('Simulated memory store disk full');
     });
     try {
       let partialErr: unknown;
       try {
         applyStructuredCheckpoint(
           ws,
-          parseCheckpointInput(JSON.stringify({ summary: 'Saved before release fail', release: true })),
+          parseCheckpointInput(JSON.stringify({
+            summary: 'Saved before memory fail',
+            decisions: ['Decision not persisted in memory'],
+            rememberDecisions: true,
+            release: true
+          })),
           { selector: started.shortId, agent: 'gemini-2' }
         );
       } catch (e) {
         partialErr = e;
       }
       expect(partialErr).toBeInstanceOf(TaskWorkflowError);
-      expect((partialErr as TaskWorkflowError).code).toBe('PARTIAL_RELEASE_FAILURE');
-      expect((partialErr as TaskWorkflowError).details.checkpointPersisted).toBe(true);
-      expect(String((partialErr as TaskWorkflowError).details.recovery)).toContain('task release');
+      expect((partialErr as TaskWorkflowError).code).toBe('PARTIAL_DECISION_PROMOTION');
+      expect((partialErr as TaskWorkflowError).details.persistedRevision).toBe(4);
+      expect(showTask(ws, started.shortId).task.state).toBe('ready');
     } finally {
-      releaseSpy.mockRestore();
+      rememberSpy.mockRestore();
     }
   });
 

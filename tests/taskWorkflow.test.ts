@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { TaskError, TaskLedger } from '../src/memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
@@ -51,7 +51,7 @@ describe('task workflow CLI layer', () => {
     expect(started.claimed).toBe(true);
     expect(started.task.state).toBe('claimed');
     expect(started.task.owner).toBe('codex-agent');
-    expect(started.task.revision).toBe(2);
+    expect(started.task.revision).toBe(1);
     expect(started.task.leaseGeneration).toBe(1);
     expect(started.usedDefaultAcceptance).toBe(false);
 
@@ -63,7 +63,7 @@ describe('task workflow CLI layer', () => {
       completedWork: ['Updated src/app.ts handler'],
       checks: ['npm test passed']
     });
-    expect(cp1.task.revision).toBe(3);
+    expect(cp1.task.revision).toBe(2);
 
     // Second checkpoint appends without wiping earlier decisions/completedWork
     const cp2 = checkpointTask(ws, started.shortId.slice(5), {
@@ -142,6 +142,7 @@ describe('task workflow CLI layer', () => {
     ).toThrowError(/current task owner/i);
 
     // Explicit stale --revision fails closed with REVISION_CONFLICT
+    checkpointTask(ws, t1.shortId, { agent: 'codex-1', summary: 'advance to r2' });
     expect(() =>
       checkpointTask(ws, t1.shortId, { agent: 'codex-1', revision: 1, summary: 'stale write' })
     ).toThrowError(/revision changed/i);
@@ -244,7 +245,7 @@ describe('task workflow CLI layer', () => {
     }
   });
 
-  it('pre-validates leases before creating tasks and surfaces partial start/release failures clearly', () => {
+  it('pre-validates leases, starts/releases atomically, and formats TASK_COMMIT_UNCERTAIN recovery', () => {
     const ws = makeWorkspace();
     expect(() =>
       startTask(ws, { goal: 'Bad lease', agent: 'dev-a', leaseMinutes: 0 })
@@ -252,51 +253,56 @@ describe('task workflow CLI layer', () => {
     // No orphaned task left behind when lease pre-validation fails
     expect(listTasks(ws, { all: true })).toHaveLength(0);
 
-    // Simulate claim failing after ledger.create persisted -> PARTIAL_START_FAILURE with recovery ID
-    const claimSpy = vi.spyOn(TaskLedger.prototype, 'claim').mockImplementationOnce(() => {
-      throw new TaskError('TASK_COORDINATION_FAILED', 'Simulated SQLite hiccup');
-    });
-    try {
-      let partialStart: unknown;
-      try {
-        startTask(ws, { goal: 'Half-started task', agent: 'dev-a' });
-      } catch (err) {
-        partialStart = err;
-      }
-      expect(partialStart).toBeInstanceOf(TaskWorkflowError);
-      const errObj = partialStart as TaskWorkflowError;
-      expect(errObj.code).toBe('PARTIAL_START_FAILURE');
-      expect(errObj.details.persistedRevision).toBe(1);
-      expect(errObj.message).toContain('task resume');
-    } finally {
-      claimSpy.mockRestore();
-    }
+    // Single-mutation createAndClaim starts claimed at r1, leaseGen=1
+    const started = startTask(ws, { goal: 'Atomic start task', agent: 'dev-a' });
+    expect(started.task.state).toBe('claimed');
+    expect(started.task.revision).toBe(1);
+    expect(started.task.leaseGeneration).toBe(1);
 
-    // Reacquire the orphaned ready task cleanly and test PARTIAL_RELEASE_FAILURE
-    const [orphaned] = listTasks(ws);
-    expect(orphaned.task.state).toBe('ready');
-    resumeTask(ws, orphaned.shortId, { agent: 'dev-a' });
-
-    const releaseSpy = vi.spyOn(TaskLedger.prototype, 'claim').mockImplementationOnce(() => {
-      throw new TaskError('LEASE_EXPIRED', 'Simulated expiry during release');
+    // Single-mutation checkpointAndRelease updates summary + releases lease in one revision bump
+    const released = releaseTask(ws, started.shortId, {
+      agent: 'dev-a',
+      summary: 'Atomic handoff',
+      nextAction: 'Continue review'
     });
-    try {
-      let partialRelease: unknown;
-      try {
-        releaseTask(ws, orphaned.shortId, { agent: 'dev-a', summary: 'Saved handoff before error', nextAction: 'Retry release' });
-      } catch (err) {
-        partialRelease = err;
-      }
-      expect(partialRelease).toBeInstanceOf(TaskWorkflowError);
-      const errObj = partialRelease as TaskWorkflowError;
-      expect(errObj.code).toBe('PARTIAL_RELEASE_FAILURE');
-      expect(errObj.details.checkpointPersisted).toBe(true);
-      expect(errObj.details.persistedRevision).toBe(3);
-      expect(showTask(ws, orphaned.shortId).task.summary).toBe('Saved handoff before error');
-    } finally {
-      releaseSpy.mockRestore();
-    }
+    expect(released.task.state).toBe('ready');
+    expect(released.task.owner).toBeUndefined();
+    expect(released.task.revision).toBe(2);
+    expect(released.task.summary).toBe('Atomic handoff');
+
+    // TASK_COMMIT_UNCERTAIN recovery guidance includes taskId and revision
+    const uncertain = new TaskError('TASK_COMMIT_UNCERTAIN', 'The task ledger was replaced, but the SQLite coordinator commit failed.', {
+      taskId: started.task.id,
+      revision: 3
+    });
+    const formatted = formatTaskError(uncertain);
+    expect(formatted).toContain(started.shortId);
+    expect(formatted).toContain('r3');
+    expect(formatted).toContain('task show');
   });
+
+  it('rejects duplicate starts cleanly across concurrent OS processes', async () => {
+    const ws = makeWorkspace();
+    const runStart = (agent: string) => new Promise<{ code: number; stdout: string }>((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliEntry, 'task', 'start', 'Concurrent duplicate goal', '--agent', agent, '--json'],
+        { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code: code ?? 1, stdout }));
+    });
+
+    const [a, b] = await Promise.all([runStart('proc-a'), runStart('proc-b')]);
+    const results = [a, b].map((item) => ({ code: item.code, body: JSON.parse(item.stdout) as { ok: boolean; code?: string; shortId?: string } }));
+    const winners = results.filter((r) => r.code === 0 && r.body.ok);
+    const losers = results.filter((r) => r.code !== 0 && r.body.code === 'DUPLICATE_TASK');
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(listTasks(ws)).toHaveLength(1);
+  }, 30_000);
 
   it('rejects empty/conflicting checkpoints, blocks silent stale ref refreshes, and enforces decision provenance', () => {
     const ws = makeWorkspace();
@@ -315,7 +321,7 @@ describe('task workflow CLI layer', () => {
       emptyErr = err;
     }
     expect((emptyErr as TaskWorkflowError).code).toBe('NO_CHANGES');
-    expect(showTask(ws, started.shortId).task.revision).toBe(2);
+    expect(showTask(ws, started.shortId).task.revision).toBe(1);
 
     // Conflicting --complete and --state blocked fails closed
     expect(() =>
