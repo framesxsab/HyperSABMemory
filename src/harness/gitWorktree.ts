@@ -268,17 +268,25 @@ export function verifyGitWorktree(
 /** Bypass the Git for Windows launcher for read-only status when its native peer exists. */
 export function gitStatusExecutable(workspaceDir = process.cwd()): string {
   if (process.platform !== 'win32' ||
-      fs.existsSync(path.join(workspaceDir, 'git.exe')) || fs.existsSync(path.join(process.cwd(), 'git.exe'))) return 'git';
+      fs.existsSync(path.join(workspaceDir, 'git.exe')) || fs.existsSync(path.join(process.cwd(), 'git.exe')) ||
+      fs.existsSync(path.join(workspaceDir, 'git.com')) || fs.existsSync(path.join(process.cwd(), 'git.com'))) return 'git';
+  const architectures = process.arch === 'arm64'
+    ? ['clangarm64', 'mingw64', 'mingw32']
+    : ['mingw64', 'mingw32', 'clangarm64'];
   for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
-    const directory = entry.replace(/^"|"$/g, '');
+    const directory = entry.replace(/^"|"$/g, '').trim();
     if (!directory) continue;
-    // Relative entries have child-working-directory semantics. Let Windows resolve them.
-    if (!path.isAbsolute(directory)) return 'git';
+    // Relative entries have child-working-directory semantics; UNC shares are untrusted remote lookups. Let Windows resolve them.
+    if (!path.isAbsolute(directory) || !/^[a-zA-Z]:[\\/]/.test(directory)) return 'git';
+    const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
     const executable = path.join(directory, 'git.exe');
-    if (!fs.existsSync(executable)) continue;
+    const exeStat = fs.lstatSync(executable, { throwIfNoEntry: false });
+    if (!exeStat) continue;
+    if (exeStat.isSymbolicLink() || !exeStat.isFile()) return 'git';
     if (!/^(?:cmd|bin)$/i.test(path.basename(directory))) return 'git';
     const root = path.dirname(directory);
-    for (const architecture of ['mingw64', 'mingw32', 'clangarm64']) {
+    for (const architecture of architectures) {
       const native = path.join(root, architecture, 'bin', 'git.exe');
       if (fs.existsSync(native) && checkContainedWorkspacePath(root, path.relative(root, native), 'file').ok) return native;
     }

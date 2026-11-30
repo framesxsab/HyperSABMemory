@@ -1,8 +1,8 @@
 # HyperSABMemory — Codex Adaptive Context & Failure-Memory Interface Contract
 
-Status: **Coordinated Integration Contract (`v1.6.0-dev` Workflows <-> Codex Adaptive Context)**
+Status: **Integrated Contract (`integration/adaptive-engineering` — Workflows + Atomic Helpers + Opt-in Adaptive Context)**
 
-This branch intentionally keeps `src/memory/taskLedger.ts` (`schemaVersion: 1`), `src/mcp/server.ts` (`17` tools), and Codex-owned retrieval modules (`hybridSearch.ts`, `groundedSearch.ts`, `claimVerification.ts`, `implementationEvidence.ts`, `sqliteStore.ts`) unmodified so Codex's adaptive context intelligence workstream can evolve independently without merge conflicts.
+This integration composes `v1.6.0-dev` workflow ergonomics (`04e48f4`) with Codex's single-mutation task lifecycle helpers (`80b575d`) and opt-in adaptive context / experience sidecar (`d305ef5`, `fc1faa4`) while keeping `TaskRecord` strictly at `schemaVersion: 1` (`TASK_KEYS` unchanged) and `src/mcp/server.ts` at `17` tools.
 
 ## 1. Strict `TASK_KEYS` Allowlist & Schema Compatibility Constraint
 
@@ -57,7 +57,8 @@ export interface CheckpointAndReleaseTaskInput extends CheckpointTaskInput {
 - **`createAndClaim(input)`**: Validates all create + claim inputs (`agentId`, `leaseMinutes` in `(0, 1440]`, source capture) **before** writing; persists `state: 'claimed'`, `owner`, `leaseExpiresAt`, `leaseGeneration: 1`, `revision: 1` inside a single `mutate()` call. Eliminates orphaned unclaimed tasks on claim failure.
 - **`checkpointAndRelease(input)`**: Validates `expectedRevision`, `requireOwner`, `leaseGeneration`, and all checkpoint fields inside a single `mutate()` call; updates task fields, clears `owner`/`leaseExpiresAt`, transitions `claimed -> ready` (keeping `blocked` if `state: 'blocked'`; no-op lease release if `state: 'reported_complete'` since completion already ends the lease), and increments `revision` once. Eliminates `PARTIAL_RELEASE_FAILURE` for `task release --summary/--next` and `task checkpoint --input <file> (release: true)`.
 - **Preserved durability boundary**: Like existing `create`/`claim`/`checkpoint`, JSON replacement and SQLite commit remain non-distributed-atomic across a crash between `renameSync` and commit (`TASK_COMMIT_UNCERTAIN`), so callers continue re-reading revision on uncertain commit.
-- **Zero CLI breaking change**: `src/cli/taskWorkflow.ts` and `src/cli/checkpointInput.ts` can swap internally to `createAndClaim` / `checkpointAndRelease` once available without changing CLI flags, JSON input schemas, or error codes.
+- **Implemented in `integration/adaptive-engineering`**: `startTask` (claimed), `releaseTask`, and `applyStructuredCheckpoint` (`release: true`) now call `TaskLedger.createAndClaim` and `TaskLedger.checkpointAndRelease` directly inside single SQLite-coordinated mutations, and `create`/`createAndClaim` enforce optional `rejectDuplicateGoal` inside `mutate()` for concurrent OS-process duplicate-start safety.
+- **Experience sidecar & forgetting limitations**: Older writers replacing `evidenceRefs` without retaining `.hypersabmemory/experience/<taskId>.json` unlink the experience report while leaving the file on disk. Forgetting a promoted durable memory removes its active projection (`forgotten === 0` leakage) and does **not** physically erase the original evidence or experience file on disk.
 
 ## 4. Non-Negotiable Safety & Honest Provenance Invariants
 
