@@ -265,6 +265,18 @@ export function verifyGitWorktree(
   };
 }
 
+/** Resolve an explicit workspace root without spawning Git or searching its parent directories. */
+export function resolveLocalGitWorktree(workspaceDir: string): GitWorktreeResolution {
+  try {
+    const root = canonicalPath(workspaceDir);
+    const dotGit = path.join(root, '.git');
+    if (isRealDirectory(dotGit)) return verifyGitWorktree(root, dotGit, root);
+    const target = readSingleLineControlFile(dotGit)?.match(/^gitdir:\s*(.+)$/)?.[1];
+    if (target) return verifyGitWorktree(root, target, root);
+  } catch {}
+  return { status: 'invalid', reason: 'invalid workspace Git metadata' };
+}
+
 /** Discover and cryptographically/structurally verify Git worktree metadata without trusting forged .git files. */
 export async function resolveVerifiedGitWorktree(workspaceDir: string): Promise<GitWorktreeResolution> {
   try {

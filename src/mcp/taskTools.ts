@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { adaptiveTaskContext } from '../harness/adaptiveTaskContext.js';
 import * as path from 'node:path';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { TaskError, TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
@@ -443,10 +444,10 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_context',
-    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set compact: true for a non-duplicative handoff projection. Returns the task snapshot, next action, source-verified decision/rationale evidence, cross-file linked constraints, task-linked active memories, source SHA-256 freshness, warnings, and verification limitations.',
+    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set compact: true for a non-duplicative handoff projection. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Returns the task snapshot, next action, source-verified decision/rationale evidence, cross-file linked constraints, task-linked active memories, source SHA-256 freshness, warnings, and verification limitations.',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, adaptive: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 } },
       required: [],
       additionalProperties: false
     }
@@ -587,7 +588,18 @@ export function executeTaskTool(
       if (compact !== undefined && typeof compact !== 'boolean') {
         throw new TaskError('INVALID_ARGUMENT', 'compact must be a boolean');
       }
-      return result(taskAnswerBundle(workspaceDir, resolveContextTask(ledger, requestedTaskId), Boolean(compact)), false, Boolean(compact));
+      const adaptive = args.adaptive;
+      const focus = stringArg(args, 'focus');
+      if ((adaptive !== undefined && typeof adaptive !== 'boolean') ||
+          (args.focus !== undefined && (adaptive !== true || (focus?.length ?? 0) > 512))) {
+        throw new TaskError('INVALID_ARGUMENT', 'adaptive must be a boolean; focus requires adaptive: true and at most 512 characters');
+      }
+      const task = resolveContextTask(ledger, requestedTaskId);
+      if (adaptive) {
+        return result(adaptiveTaskContext(workspaceDir, task, focus ?? '',
+          current => collectTaskMemories(workspaceDir, current)), false, true);
+      }
+      return result(taskAnswerBundle(workspaceDir, task, Boolean(compact)), false, Boolean(compact));
     }
     const taskId = stringArg(args, 'taskId', true)!;
     if (name === 'hypersabmemory_task_grounded_query') {

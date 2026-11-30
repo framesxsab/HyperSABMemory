@@ -1,0 +1,98 @@
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { adaptiveTaskContext } from '../src/harness/adaptiveTaskContext.js';
+import { TokenCompressor } from '../src/harness/tokenCompressor.js';
+import { resolveLocalGitWorktree } from '../src/harness/gitWorktree.js';
+import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
+import { executeTaskTool } from '../src/mcp/taskTools.js';
+
+let workspace: string;
+beforeEach(() => { workspace = mkdtempSync(join(tmpdir(), 'adaptive-context-')); });
+afterEach(() => { rmSync(workspace, { recursive: true, force: true }); });
+
+function fixture() {
+  writeFileSync(join(workspace, 'test_versions.py'), 'assert True\n');
+  writeFileSync(join(workspace, 'versions.py'), 'current\n');
+  writeFileSync(join(workspace, 'Architecture.md'), 'Current design\n');
+  const ledger = new TaskLedger(workspace);
+  const task = ledger.create({
+    goal: 'Review versions and tests', acceptanceCriteria: ['Check normalization'],
+    constraints: ['Keep Python support'],
+    sourceRefs: ['Architecture.md', 'versions.py', 'test_versions.py']
+  });
+  return { ledger, task };
+}
+
+it('ranks role and path signals and rechecks captured bytes while preserving the stock view', () => {
+  const { task, ledger } = fixture();
+  const run = (args: Record<string, unknown>) =>
+    executeTaskTool(workspace, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...args })!;
+  const stock = run({ compact: true });
+  expect(run({ compact: true, adaptive: false })).toEqual(stock);
+  expect(run({ focus: 'test' }).isError).toBe(true);
+  expect(run({ adaptive: 'true' }).isError).toBe(true);
+  const args = { adaptive: true, focus: 'review versions test' };
+  const first = run(args);
+  expect(first.structuredContent).toMatchObject({
+    constraints: ['Keep Python support'], acceptanceCriteria: ['Check normalization'],
+    git: { status: 'unavailable' },
+    sources: [expect.objectContaining({ path: 'test_versions.py', role: 'test',
+      freshness: 'current', reasons: expect.arrayContaining(['intent_role', 'path_terms']) }),
+    expect.anything(), expect.anything()]
+  });
+  expect(TokenCompressor.estimateTokens(first.content[0].text)).toBeLessThanOrEqual(600);
+  writeFileSync(join(workspace, 'versions.py'), 'changed\n');
+  expect(run(args).structuredContent.sources).toContainEqual(expect.objectContaining({ path: 'versions.py', freshness: 'modified' }));
+});
+
+it('fails closed on stale experience support, conflicting hashes and unsupported versions', () => {
+  const { task, ledger } = fixture();
+  const claim = ledger.claim({ taskId: task.id, agentId: 'reviewer' });
+  mkdirSync(join(workspace, '.hypersabmemory/experience'), { recursive: true });
+  const file = '.hypersabmemory/experience/' + task.id + '.json';
+  const details = { version: 1, intent: 'Compare versions', approach: 'Compare text', outcome: 'Reported misordering',
+    applicability: 'Numeric segments', nextAction: 'Use normalized versions', sourcePaths: ['versions.py'] };
+  writeFileSync(join(workspace, file), JSON.stringify(details));
+  const checkpoint = (revision: number) => ledger.checkpoint({ taskId: task.id, agentId: 'reviewer',
+    expectedRevision: revision, leaseGeneration: claim.leaseGeneration, evidencePaths: [file] });
+  const saved = checkpoint(claim.revision);
+  const restore = (record = saved) => adaptiveTaskContext(workspace, record, 'review versions', () => []);
+  const fresh = restore() as ReturnType<typeof restore> & { experience?: object };
+  expect(fresh.experience).toMatchObject({ status: 'current', attribution: 'agent_reported',
+    support: [{ path: 'versions.py', sha256: expect.any(String) }] });
+  const conflicting = { ...saved, evidenceRefs: [...saved.evidenceRefs, { path: 'versions.py', sha256: '0'.repeat(64) }] };
+  expect(restore(conflicting)).toMatchObject({ experience: { status: 'stale_or_unavailable' },
+    sources: expect.arrayContaining([expect.objectContaining({ path: 'versions.py', freshness: 'conflicting_capture' })]) });
+  writeFileSync(join(workspace, 'versions.py'), 'changed\n');
+  expect(restore()).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+  writeFileSync(join(workspace, 'versions.py'), 'current\n');
+  writeFileSync(join(workspace, file), JSON.stringify({ ...details, version: 2 }));
+  expect(restore(checkpoint(saved.revision))).toMatchObject({ experience: { status: 'stale_or_unavailable' } });
+});
+
+it('only surfaces active temporal memory selected through a current captured source', () => {
+  const { task, ledger } = fixture();
+  const memory = new TemporalMemoryEngine(workspace);
+  const saved = memory.remember('decision', 'Use normalized versions', [], { artifacts: ['versions.py'] });
+  const restore = () => executeTaskTool(workspace, ledger, 'hypersabmemory_task_context',
+    { taskId: task.id, adaptive: true, focus: 'debug versions' })!.structuredContent;
+  expect(restore().relatedMemory).toMatchObject({ id: saved.id, freshness: 'statement_unverified' });
+  memory.forget(saved.id);
+  expect(restore().relatedMemory).toBeUndefined();
+});
+
+it('rejects a linked Git pointer without its matching worktree backlink', () => {
+  const worktree = join(workspace, 'worktree');
+  const metadata = join(workspace, 'metadata');
+  mkdirSync(worktree);
+  mkdirSync(metadata);
+  writeFileSync(join(worktree, '.git'), 'gitdir: ../metadata\n');
+  writeFileSync(join(metadata, 'HEAD'), 'ref: refs/heads/main\n');
+  expect(resolveLocalGitWorktree(worktree).status).toBe('invalid');
+  writeFileSync(join(metadata, 'gitdir'), '../worktree/.git\n');
+  writeFileSync(join(metadata, 'commondir'), '.\n');
+  expect(resolveLocalGitWorktree(worktree).status).toBe('valid');
+});
