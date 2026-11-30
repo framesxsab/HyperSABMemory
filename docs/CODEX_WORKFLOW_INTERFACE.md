@@ -29,14 +29,17 @@ This branch intentionally keeps `src/memory/taskLedger.ts` (`schemaVersion: 1`),
     adaptiveContext?: boolean; // opt-in without mutating default deterministic output
   }
   ```
-- **Hard `600`-token capsule invariant**: Any adaptive ranking or contextual snippet added behind `RestoreTaskContextOptions` **must** remain strictly bounded by `TASK_CAPSULE_TOKEN_BUDGET` (`600` tokens) and preserve `stale` / `missing` warning lines above optional detail.
+- **Hard compact context budget invariants**:
+  - Task capsules remain strictly bounded by `TASK_CAPSULE_TOKEN_BUDGET` (`<= 600` tokens), preserving `stale` / `missing` warning lines above optional adaptive detail.
+  - Project context headers (`ContextHarness` / `hypersabmemory_get_context` / `/api/context`) remain strictly bounded at `<= 1500` tokens.
+  - Handoff briefs (`buildHandoffBrief`) remain strictly bounded at `<= 600` tokens.
 
 ## 3. Atomic Task Operations Assessment (`createAndClaim` & `checkpointAndRelease`)
 
 ### Feasibility under existing locking primitives
 Inspecting `TaskLedger.mutate(fn)` (`src/memory/taskLedger.ts:287-312`) confirms that existing coordination primitives **already support** single-write atomic `createAndClaim` and `checkpointAndRelease` without changing `schemaVersion: 1`, `TASK_KEYS`, or SQLite locking semantics:
 - `TaskLedger.mutate()` acquires an exclusive SQLite `BEGIN IMMEDIATE` lock (`task_coordinator.db`, `synchronous = FULL`), loads `tasks.json`, runs `fn(state)`, validates the mutated `TaskRecord`, atomically replaces `tasks.json` via `.tmp` + `fsync` + `renameSync`, and refreshes `.bak` in one call.
-- Today, `src/cli/taskWorkflow.ts` (`startTask`, `releaseTask`) and `src/cli/checkpointInput.ts` (`applyStructuredCheckpoint` with `"release": true`) must execute **two** separate `mutate()` calls (`create` then `claim`; `checkpoint` then `claim('release')`), forcing partial-failure error handling (`PARTIAL_START_FAILURE`, `PARTIAL_RELEASE_FAILURE`) and an extra revision increment on start/handoff.
+- Today, single-command lifecycle operations (`startTask`, `releaseTask` with `--summary`/`--next`, and `applyStructuredCheckpoint` with `"release": true`) are **not yet single-transaction operations**: they execute **two** separate `mutate()` calls (`create` then `claim`; `checkpoint` then `claim('release')`), relying on fail-closed recovery errors (`PARTIAL_START_FAILURE`, `PARTIAL_RELEASE_FAILURE`) and causing an extra revision increment on start/handoff.
 
 ### Requested Codex/Core interface (when ready to coordinate)
 ```ts
