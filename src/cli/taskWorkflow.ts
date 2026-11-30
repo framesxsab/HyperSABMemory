@@ -50,6 +50,13 @@ export interface StartTaskInput {
   agent?: string;
   leaseMinutes?: number;
   claim?: boolean;
+  /** Create even when an unfinished task with the same goal exists (default: fail closed with DUPLICATE_TASK). */
+  allowDuplicate?: boolean;
+}
+
+/** Whitespace/case-insensitive goal key used to detect accidental duplicate `task start` calls. */
+export function normalizeGoal(goal: string): string {
+  return goal.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 export interface StartTaskResult {
@@ -287,6 +294,28 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
   const ledger = new TaskLedger(workspaceDir);
   const identity = resolveAgentIdentity(input.agent);
   const agentId = identity.agentId;
+  if (!input.allowDuplicate) {
+    const goalKey = normalizeGoal(input.goal ?? '');
+    const existing = ledger.list().find((task) => task.state !== 'reported_complete' && normalizeGoal(task.goal) === goalKey);
+    if (existing) {
+      const existingShort = shortTaskId(existing.id);
+      const recovery = existing.owner
+        ? `hypersabmemory task show ${existingShort}`
+        : `hypersabmemory task resume ${existingShort} --agent ${identity.generated ? '<your-agent-id>' : agentId}`;
+      throw new TaskWorkflowError(
+        'DUPLICATE_TASK',
+        `An unfinished task with the same goal already exists: ${existingShort} [${existing.state}${existing.owner ? ` owner:${existing.owner}` : ''}] r${existing.revision}. No new task was created.`,
+        {
+          taskId: existing.id,
+          shortId: existingShort,
+          state: existing.state,
+          owner: existing.owner ?? null,
+          revision: existing.revision,
+          recovery
+        }
+      );
+    }
+  }
   const cleanedAcceptance = (input.acceptanceCriteria ?? []).map((item) => item.trim()).filter(Boolean);
   const usedDefaultAcceptance = cleanedAcceptance.length === 0;
   const acceptanceCriteria = usedDefaultAcceptance
@@ -315,16 +344,18 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
       const shortId = shortTaskId(task.id);
       const causeCode = error instanceof TaskError ? error.code : 'CLAIM_FAILED';
       const causeMsg = error instanceof Error ? error.message : String(error);
+      const recovery = `hypersabmemory task resume ${shortId} --agent ${agentId}`;
       throw new TaskWorkflowError(
         'PARTIAL_START_FAILURE',
-        `Task ${shortId} was created at r${task.revision} [${task.state}], but initial claim failed (${causeCode}: ${causeMsg}). Recover with: hypersabmemory task resume ${shortId} --agent ${agentId}`,
+        `Task ${shortId} was created at r${task.revision} [${task.state}], but initial claim failed (${causeCode}: ${causeMsg}). Do not re-run start; recover with: ${recovery}`,
         {
           taskId: task.id,
           shortId,
           persistedState: task.state,
           persistedRevision: task.revision,
           agentId,
-          causeCode
+          causeCode,
+          recovery
         }
       );
     }
@@ -547,7 +578,8 @@ export function checkpointTask(
           persistedRevision: updated.revision,
           promotedCount: rememberedDecisions.length,
           totalDecisions: cleanedDecisionsToPromote.length,
-          rememberedDecisions
+          rememberedDecisions,
+          recovery: `Task ${shortId} is saved at r${updated.revision}; inspect Memory.md or run \`hypersabmemory remember\` only for unpromoted decisions.`
         }
       );
     }
@@ -642,9 +674,10 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
     if (!checkpointPersisted) throw error;
     const causeCode = error instanceof TaskError ? error.code : 'RELEASE_FAILED';
     const causeMsg = error instanceof Error ? error.message : String(error);
+    const recovery = `hypersabmemory task release ${shortId} --agent ${agentId} --revision ${current.revision}`;
     throw new TaskWorkflowError(
       'PARTIAL_RELEASE_FAILURE',
-      `Handoff checkpoint persisted on ${shortId} at r${current.revision}, but lease release failed (${causeCode}: ${causeMsg}). Retry: hypersabmemory task release ${shortId} --agent ${agentId} --revision ${current.revision}`,
+      `Handoff checkpoint persisted on ${shortId} at r${current.revision}, but lease release failed (${causeCode}: ${causeMsg}). Do not repeat the checkpoint; retry only the release: ${recovery}`,
       {
         taskId: current.id,
         shortId,
@@ -652,7 +685,8 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
         persistedRevision: current.revision,
         leaseGeneration: current.leaseGeneration,
         agentId,
-        causeCode
+        causeCode,
+        recovery
       }
     );
   }
@@ -681,8 +715,19 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
       return `${error.message} Current owner: ${owner}. Inspect with \`hypersabmemory task show ${target}\` or claim with \`hypersabmemory task resume ${target}\` if released/expired.`;
     }
     case 'AGENT_ID_REQUIRED': {
-      const owner = typeof error.details.owner === 'string' ? error.details.owner : '<owner>';
-      return `${error.message} Pass \`--agent ${owner}\` or set HYPERSABMEMORY_AGENT.`;
+      const owner = typeof error.details.owner === 'string' ? error.details.owner : undefined;
+      return owner
+        ? `${error.message} If this session holds the lease, pass \`--agent ${owner}\` (or set HYPERSABMEMORY_AGENT). Otherwise inspect with \`hypersabmemory task show ${target}\`; leases are never taken over implicitly.`
+        : `${error.message} Pass \`--agent <id>\` or set HYPERSABMEMORY_AGENT.`;
+    }
+    case 'DUPLICATE_TASK':
+    case 'PARTIAL_START_FAILURE':
+    case 'PARTIAL_RELEASE_FAILURE':
+    case 'PARTIAL_DECISION_PROMOTION': {
+      const recovery = typeof error.details.recovery === 'string' ? error.details.recovery : undefined;
+      const appendRecovery = recovery && !error.message.includes(recovery) ? ` Recover with: ${recovery}` : '';
+      const override = error.code === 'DUPLICATE_TASK' ? ' Pass --allow-duplicate only if a second task is intended.' : '';
+      return `${error.message}${appendRecovery}${override}`;
     }
     case 'LEASE_EXPIRED':
       return `${error.message} Run: hypersabmemory task resume ${target} --agent <your-agent-id>`;

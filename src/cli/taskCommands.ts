@@ -3,9 +3,9 @@
  * Minimal daily developer workflow commands over TaskLedger and restoreTaskContext.
  */
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import picocolors from 'picocolors';
-import type { TaskState } from '../memory/taskLedger.js';
+import { TaskError, type TaskState } from '../memory/taskLedger.js';
 import {
   checkpointTask,
   formatTaskError,
@@ -15,11 +15,18 @@ import {
   showTask,
   startTask,
   TaskWorkflowError,
-  type CheckpointTaskWorkflowInput
+  type CheckpointTaskWorkflowInput,
+  type CheckpointTaskWorkflowResult
 } from './taskWorkflow.js';
+import { applyStructuredCheckpoint, readCheckpointInput } from './checkpointInput.js';
 
 function collect(value: string, previous: string[]): string[] {
   return previous.concat([value]);
+}
+
+function identityHint(agentId: string): string {
+  return `  Session identity: ${agentId}. Reuse it for checkpoint/release with --agent ${agentId}, ` +
+    `or set it once: PowerShell \`$env:HYPERSABMEMORY_AGENT='${agentId}'\` | bash \`export HYPERSABMEMORY_AGENT='${agentId}'\``;
 }
 
 function parseLeaseMinutes(raw: string): number {
@@ -39,11 +46,19 @@ function parseRevision(raw: string | undefined): number | undefined {
   return Number(trimmed);
 }
 
+/** Only these error detail keys are echoed in --json failures (never full task snapshots). */
+const SAFE_DETAIL_KEYS = [
+  'shortId', 'owner', 'state', 'revision', 'expectedRevision', 'currentRevision', 'persistedRevision',
+  'checkpointPersisted', 'stalePaths', 'refKind', 'recovery', 'field', 'unknownFields', 'leaseExpiresAt'
+];
+
 function handleFailure(err: unknown, selector?: string, asJson?: boolean): void {
   const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
   const message = formatTaskError(err, selector);
   if (asJson) {
-    console.log(JSON.stringify({ ok: false, code, error: message }, null, 2));
+    const rawDetails = err instanceof TaskWorkflowError || err instanceof TaskError ? err.details : {};
+    const details = Object.fromEntries(Object.entries(rawDetails).filter(([key]) => SAFE_DETAIL_KEYS.includes(key)));
+    console.log(JSON.stringify({ ok: false, code, error: message, ...(Object.keys(details).length ? { details } : {}) }, null, 2));
   } else {
     console.log(picocolors.red(`✖ [${code}] ${message}`));
   }
@@ -126,7 +141,8 @@ export function registerTaskCommands(program: Command): void {
     .command('start')
     .description('Create a task and claim its lease in one step (pass --no-claim to leave ready)')
     .argument('<goal>', 'Task objective')
-    .option('--accept <criterion>', 'Acceptance criterion (repeatable)', collect, [])
+    .option('--accept <criterion>', 'Acceptance criterion (repeatable; --acceptance is accepted as an alias)', collect, [])
+    .addOption(new Option('--acceptance <criterion>', 'Alias for --accept').hideHelp().argParser(collect).default([]))
     .option('--constraint <text>', 'Constraint (repeatable)', collect, [])
     .option('--source <path>', 'Source file to hash-pin cleanly inside workspace (repeatable)', collect, [])
     .option('--decision <text>', 'Initial decision (repeatable)', collect, [])
@@ -135,9 +151,11 @@ export function registerTaskCommands(program: Command): void {
     .option('--agent <id>', 'Claiming agent ID (defaults to HYPERSABMEMORY_AGENT or a unique session ID)')
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--no-claim', 'Create in ready state without claiming a lease')
+    .option('--allow-duplicate', 'Create even if an unfinished task with the same goal exists (default: fail closed)', false)
     .option('--json', 'Output JSON', false)
     .action((goal: string, options: {
       accept: string[];
+      acceptance: string[];
       constraint: string[];
       source: string[];
       decision: string[];
@@ -146,13 +164,14 @@ export function registerTaskCommands(program: Command): void {
       agent?: string;
       lease: string;
       claim: boolean;
+      allowDuplicate?: boolean;
       json?: boolean;
     }) => {
       try {
         const leaseMinutes = options.claim ? parseLeaseMinutes(options.lease) : undefined;
         const result = startTask(process.cwd(), {
           goal,
-          acceptanceCriteria: options.accept,
+          acceptanceCriteria: [...options.accept, ...options.acceptance],
           constraints: options.constraint,
           sourcePaths: options.source,
           decisions: options.decision,
@@ -160,7 +179,8 @@ export function registerTaskCommands(program: Command): void {
           nextAction: options.next,
           agent: options.agent,
           leaseMinutes,
-          claim: options.claim
+          claim: options.claim,
+          allowDuplicate: options.allowDuplicate === true
         });
         if (options.json) {
           console.log(JSON.stringify({ ok: true, ...result }, null, 2));
@@ -171,7 +191,7 @@ export function registerTaskCommands(program: Command): void {
           (result.claimed ? ` owner=${result.agentId} leaseGen=${result.task.leaseGeneration}` : ' (unclaimed)')
         );
         if (result.agentIdGenerated) {
-          console.log(picocolors.yellow(`  Session identity: ${result.agentId} (reuse via --agent ${result.agentId} or HYPERSABMEMORY_AGENT=${result.agentId})`));
+          console.log(picocolors.yellow(identityHint(result.agentId)));
         }
         if (result.usedDefaultAcceptance) {
           console.log(picocolors.gray('  Default acceptance applied: "Goal verified against current source and checks"'));
@@ -221,27 +241,29 @@ export function registerTaskCommands(program: Command): void {
 
   taskCmd
     .command('checkpoint')
-    .description('Record progress, decisions, checks, and source/evidence hashes (appends by default)')
+    .description('Record progress, decisions, checks, and source/evidence hashes (appends by default; or use --input <file|-> for one JSON document)')
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
+    .option('--input <file|->', 'Read all checkpoint fields from a workspace-local JSON file, or "-" for stdin (max 64 KiB; unknown fields rejected; see docs/WORKFLOWS.md)')
     .option('--summary <text>', 'Updated progress summary')
     .option('--next <text>', 'Next concrete action for resumption')
     .option('--decision <text>', 'Engineering decision (repeatable)', collect, [])
     .option('--done <text>', 'Completed work item (repeatable)', collect, [])
     .option('--issue <text>', 'Open issue (repeatable)', collect, [])
     .option('--blocker <text>', 'Blocker (repeatable)', collect, [])
-    .option('--check <text>', 'Verified check result (repeatable)', collect, [])
-    .option('--source <path>', 'Source file to pin (repeatable)', collect, [])
-    .option('--evidence <path>', 'Evidence file to pin (repeatable)', collect, [])
+    .option('--check <text>', 'Agent-reported check result (repeatable; recorded as reported, not independently verified)', collect, [])
+    .option('--source <path>', 'Source file to pin (repeatable). Adds to existing pins; re-passing an existing path re-hashes it to acknowledge its current bytes. Stale existing pins must be re-passed explicitly (STALE_REF_REFRESH_BLOCKED)', collect, [])
+    .option('--evidence <path>', 'Evidence file to pin (repeatable; same append/re-hash rules as --source)', collect, [])
     .option('--clear-issues', 'Clear existing openIssues before applying any new --issue flags', false)
     .option('--clear-blockers', 'Clear existing blockers before applying any new --blocker flags', false)
     .option('--state <state>', 'claimed | blocked | reported_complete')
-    .option('--complete', 'Mark reported_complete (requires readable --evidence and --check)', false)
-    .option('--replace', 'Replace array fields instead of appending to existing values', false)
-    .option('--remember-decisions', 'Also persist new --decision entries into TemporalMemory', false)
+    .option('--complete', 'Mark reported_complete and end the lease (requires readable --evidence and --check)', false)
+    .option('--replace', 'Replace array fields (including all source/evidence pins) instead of appending', false)
+    .option('--remember-decisions', 'Explicitly promote new --decision entries into durable memory (tagged agent-reported)', false)
     .option('--revision <n>', 'Explicit expected revision number (fail closed if stale)')
     .option('--agent <id>', 'Agent ID matching the active lease owner')
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
+      input?: string;
       summary?: string;
       next?: string;
       decision: string[];
@@ -264,34 +286,52 @@ export function registerTaskCommands(program: Command): void {
       try {
         const parsedRevision = parseRevision(options.revision);
 
-        const payload: CheckpointTaskWorkflowInput = {
-          agent: options.agent,
-          revision: parsedRevision,
-          state: options.state,
-          complete: options.complete === true,
-          summary: options.summary,
-          nextAction: options.next,
-          decisions: options.decision.length > 0 ? options.decision : undefined,
-          completedWork: options.done.length > 0 ? options.done : undefined,
-          openIssues: options.issue.length > 0 ? options.issue : undefined,
-          blockers: options.blocker.length > 0 ? options.blocker : undefined,
-          checks: options.check.length > 0 ? options.check : undefined,
-          sourcePaths: options.source.length > 0 ? options.source : undefined,
-          evidencePaths: options.evidence.length > 0 ? options.evidence : undefined,
-          clearIssues: options.clearIssues === true,
-          clearBlockers: options.clearBlockers === true,
-          replace: options.replace === true,
-          rememberDecisions: options.rememberDecisions === true
-        };
-
-        const result = checkpointTask(process.cwd(), id, payload);
+        let result: CheckpointTaskWorkflowResult & { released?: boolean };
+        if (options.input !== undefined) {
+          const contentFlagsUsed =
+            options.summary !== undefined || options.next !== undefined || options.state !== undefined ||
+            options.decision.length > 0 || options.done.length > 0 || options.issue.length > 0 ||
+            options.blocker.length > 0 || options.check.length > 0 || options.source.length > 0 ||
+            options.evidence.length > 0 || options.clearIssues === true || options.clearBlockers === true ||
+            options.complete === true || options.replace === true || options.rememberDecisions === true;
+          if (contentFlagsUsed) {
+            throw new TaskWorkflowError(
+              'INVALID_INPUT',
+              '--input cannot be combined with checkpoint content flags; put every field in the JSON document (only [id], --agent, --revision, and --json may accompany it).'
+            );
+          }
+          const structured = readCheckpointInput(process.cwd(), options.input);
+          result = applyStructuredCheckpoint(process.cwd(), structured, { selector: id, agent: options.agent, revision: parsedRevision });
+        } else {
+          const payload: CheckpointTaskWorkflowInput = {
+            agent: options.agent,
+            revision: parsedRevision,
+            state: options.state,
+            complete: options.complete === true,
+            summary: options.summary,
+            nextAction: options.next,
+            decisions: options.decision.length > 0 ? options.decision : undefined,
+            completedWork: options.done.length > 0 ? options.done : undefined,
+            openIssues: options.issue.length > 0 ? options.issue : undefined,
+            blockers: options.blocker.length > 0 ? options.blocker : undefined,
+            checks: options.check.length > 0 ? options.check : undefined,
+            sourcePaths: options.source.length > 0 ? options.source : undefined,
+            evidencePaths: options.evidence.length > 0 ? options.evidence : undefined,
+            clearIssues: options.clearIssues === true,
+            clearBlockers: options.clearBlockers === true,
+            replace: options.replace === true,
+            rememberDecisions: options.rememberDecisions === true
+          };
+          result = checkpointTask(process.cwd(), id, payload);
+        }
         if (options.json) {
           console.log(JSON.stringify({ ok: true, ...result }, null, 2));
           return;
         }
         console.log(
           picocolors.green(`✔ Checkpointed ${result.shortId} -> r${result.task.revision} [${result.task.state}]`) +
-          ` (tokens ${result.context.estimatedTokens}/600)`
+          ` (tokens ${result.context.estimatedTokens}/600)` +
+          (result.released ? ' — lease released' : '')
         );
         if (result.rememberedDecisions.length > 0) {
           console.log(picocolors.gray(`  Remembered ${result.rememberedDecisions.length} decision(s) in Memory.md / store`));
@@ -331,7 +371,7 @@ export function registerTaskCommands(program: Command): void {
           picocolors.green(`✔ Resumed ${result.shortId} (${result.action}) as ${result.agentId}${expireNote} -> r${result.task.revision}, leaseGen=${result.task.leaseGeneration}`)
         );
         if (result.agentIdGenerated) {
-          console.log(picocolors.yellow(`  Session identity: ${result.agentId} (reuse via --agent ${result.agentId} or HYPERSABMEMORY_AGENT=${result.agentId})`));
+          console.log(picocolors.yellow(identityHint(result.agentId)));
         }
         console.log(`  Next action: ${result.task.nextAction || '(not recorded)'}`);
         printFreshnessAndWarnings(result.context.sources, result.context.evidence, result.context.warnings);

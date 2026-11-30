@@ -1,8 +1,8 @@
 # HyperSABMemory — Codex Adaptive Context & Failure-Memory Interface Contract
 
-Status: **Finalized Integration Contract (v1.5+ Workflows <-> Codex Adaptive Context)**
+Status: **Coordinated Integration Contract (`v1.6.0-dev` Workflows <-> Codex Adaptive Context)**
 
-This branch (`feature/engineering-workflows`) intentionally kept `src/memory/taskLedger.ts` (`schemaVersion: 1`), `src/mcp/server.ts` (`17` tools), and Codex-owned retrieval modules (`hybridSearch.ts`, `groundedSearch.ts`, `claimVerification.ts`, `implementationEvidence.ts`, `sqliteStore.ts`) unmodified so Codex's adaptive context intelligence workstream can evolve independently without merge conflicts.
+This branch intentionally keeps `src/memory/taskLedger.ts` (`schemaVersion: 1`), `src/mcp/server.ts` (`17` tools), and Codex-owned retrieval modules (`hybridSearch.ts`, `groundedSearch.ts`, `claimVerification.ts`, `implementationEvidence.ts`, `sqliteStore.ts`) unmodified so Codex's adaptive context intelligence workstream can evolve independently without merge conflicts.
 
 ## 1. Strict `TASK_KEYS` Allowlist & Schema Compatibility Constraint
 
@@ -13,12 +13,12 @@ This branch (`feature/engineering-workflows`) intentionally kept `src/memory/tas
 - **Required integration design**: Any Codex failed-check observations, adaptive telemetry, or execution traces **must** either:
   1. Persist in a separate optional sidecar file (leaving `.hypersabmemory/tasks.json` strictly `schemaVersion: 1`), **or**
   2. Bump `schemaVersion` explicitly with a documented homogeneous-writer compatibility rule (no mixed `v1.5.0` and `schemaVersion: 2` writers on the same `.hypersabmemory/tasks.json`).
-- **Workflow E bridge today**: Until coordinated integration lands, `hypersabmemory task checkpoint` records unsuccessful attempts safely in existing `openIssues` / `blockers` fields (`--issue`, `--blocker`, `--state blocked`, `--clear-issues`, `--clear-blockers`) within `schemaVersion: 1`.
+- **Workflow E bridge today**: Until coordinated integration lands, `hypersabmemory task checkpoint` (including `--input <file|->`) records unsuccessful attempts safely in existing `openIssues` / `blockers` fields within `schemaVersion: 1`.
 
 ## 2. Optional Adaptive Context & Capsule Budget Boundary
 
 `restoreTaskContext(workspaceDir, task, onContent?)` deterministically builds the `<= 600`-token `TASK_CAPSULE_TOKEN_BUDGET` capsule and SHA-256 source freshness inspection table.
-- **No CLI flag churn**: Codex adaptive context experiments must remain optional and decoupled so every experiment does not require changing `hypersabmemory task` CLI flags (`start`, `list`, `show`, `checkpoint`, `resume`, `release`).
+- **No CLI flag churn**: Codex adaptive context experiments must remain optional and decoupled so every experiment does not require changing `hypersabmemory task` CLI flags (`start`, `list`, `show`, `checkpoint`, `resume`, `release`) or the `--input` JSON schema.
 - **Additive trailing options signature**: Extend `restoreTaskContext` only via an optional trailing or overloaded options argument while keeping existing 3-argument callers unchanged:
   ```ts
   export interface RestoreTaskContextOptions {
@@ -31,19 +31,38 @@ This branch (`feature/engineering-workflows`) intentionally kept `src/memory/tas
   ```
 - **Hard `600`-token capsule invariant**: Any adaptive ranking or contextual snippet added behind `RestoreTaskContextOptions` **must** remain strictly bounded by `TASK_CAPSULE_TOKEN_BUDGET` (`600` tokens) and preserve `stale` / `missing` warning lines above optional detail.
 
-## 3. Optional Single-Write Atomic `TaskLedger` Primitives
+## 3. Atomic Task Operations Assessment (`createAndClaim` & `checkpointAndRelease`)
 
-Today, `src/cli/taskWorkflow.ts` pre-validates lease inputs and wraps two-step operations (`create` + `claim` in `startTask`, `checkpoint` + `claim('release')` in `releaseTask`) with `PARTIAL_START_FAILURE` and `PARTIAL_RELEASE_FAILURE` recovery errors.
-- During unified integration, `TaskLedger` may optionally expose atomic single-transaction helpers:
-  - `createAndClaim(createInput, claimInput)`
-  - `checkpointAndRelease(checkpointInput)`
-- `src/cli/taskWorkflow.ts` can adopt those helpers internally without changing CLI flags or JSON outputs once available.
+### Feasibility under existing locking primitives
+Inspecting `TaskLedger.mutate(fn)` (`src/memory/taskLedger.ts:287-312`) confirms that existing coordination primitives **already support** single-write atomic `createAndClaim` and `checkpointAndRelease` without changing `schemaVersion: 1`, `TASK_KEYS`, or SQLite locking semantics:
+- `TaskLedger.mutate()` acquires an exclusive SQLite `BEGIN IMMEDIATE` lock (`task_coordinator.db`, `synchronous = FULL`), loads `tasks.json`, runs `fn(state)`, validates the mutated `TaskRecord`, atomically replaces `tasks.json` via `.tmp` + `fsync` + `renameSync`, and refreshes `.bak` in one call.
+- Today, `src/cli/taskWorkflow.ts` (`startTask`, `releaseTask`) and `src/cli/checkpointInput.ts` (`applyStructuredCheckpoint` with `"release": true`) must execute **two** separate `mutate()` calls (`create` then `claim`; `checkpoint` then `claim('release')`), forcing partial-failure error handling (`PARTIAL_START_FAILURE`, `PARTIAL_RELEASE_FAILURE`) and an extra revision increment on start/handoff.
 
-## 4. Non-Negotiable Safety & Provenance Invariants
+### Requested Codex/Core interface (when ready to coordinate)
+```ts
+export interface CreateAndClaimTaskInput extends CreateTaskInput {
+  agentId: string;
+  leaseMinutes?: number;
+}
 
-Any adaptive retrieval, failure memory, or experience store integrated alongside `feature/engineering-workflows` must preserve all enforced safety invariants:
+export interface CheckpointAndReleaseTaskInput extends CheckpointTaskInput {
+  // Applies checkpoint fields under expectedRevision + leaseGeneration + requireOwner,
+  // then clears owner/leaseExpiresAt and transitions claimed -> ready (preserving blocked)
+  // in the same mutate() transaction.
+}
+```
+- **`createAndClaim(input)`**: Validates all create + claim inputs (`agentId`, `leaseMinutes` in `(0, 1440]`, source capture) **before** writing; persists `state: 'claimed'`, `owner`, `leaseExpiresAt`, `leaseGeneration: 1`, `revision: 1` inside a single `mutate()` call. Eliminates orphaned unclaimed tasks on claim failure.
+- **`checkpointAndRelease(input)`**: Validates `expectedRevision`, `requireOwner`, `leaseGeneration`, and all checkpoint fields inside a single `mutate()` call; updates task fields, clears `owner`/`leaseExpiresAt`, transitions `claimed -> ready` (keeping `blocked` if `state: 'blocked'`; no-op lease release if `state: 'reported_complete'` since completion already ends the lease), and increments `revision` once. Eliminates `PARTIAL_RELEASE_FAILURE` for `task release --summary/--next` and `task checkpoint --input <file> (release: true)`.
+- **Preserved durability boundary**: Like existing `create`/`claim`/`checkpoint`, JSON replacement and SQLite commit remain non-distributed-atomic across a crash between `renameSync` and commit (`TASK_COMMIT_UNCERTAIN`), so callers continue re-reading revision on uncertain commit.
+- **Zero CLI breaking change**: `src/cli/taskWorkflow.ts` and `src/cli/checkpointInput.ts` can swap internally to `createAndClaim` / `checkpointAndRelease` once available without changing CLI flags, JSON input schemas, or error codes.
+
+## 4. Non-Negotiable Safety & Honest Provenance Invariants
+
+Any adaptive retrieval, failure memory, or experience store integrated alongside workflow commands must preserve all enforced safety invariants:
 - **Active-only memory projection**: `forgotten === 0` and `superseded === 0` leakage in retrieval and context headers.
-- **Strict lease & revision fencing**: `CLAIM_CONFLICT`, `NOT_TASK_OWNER`, `LEASE_EXPIRED`, `REVISION_CONFLICT`, session-scoped `resolveAgentIdentity`, and `AGENT_ID_REQUIRED` on `checkpoint`/`release`.
+- **Strict lease & revision fencing**: `CLAIM_CONFLICT`, `NOT_TASK_OWNER`, `LEASE_EXPIRED`, `REVISION_CONFLICT`, session-scoped `resolveAgentIdentity`, `AGENT_ID_REQUIRED` on `checkpoint`/`release`, and zero implicit lease takeover.
+- **Duplicate start safety**: Repeated `task start` with the same normalized goal fails closed (`DUPLICATE_TASK`) unless `--allow-duplicate` is passed explicitly.
+- **Structured input containment & data-only parsing**: `task checkpoint --input <file|->` enforces workspace containment (rejecting escapes, symlinks, and directories), 64 KiB cap, strict field allowlist, and pure JSON data parsing (never executing commands from checkpoint data or bypassing agent tool approval).
 - **Anti-stale silent refresh guard**: `STALE_REF_REFRESH_BLOCKED` prevents `--source` / `--evidence` appends from silently re-hashing modified files without explicit re-acknowledgment.
-- **Agent-reported provenance & staleness gating**: `checks`, `evidenceRefs`, and `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) never impersonate independent tool verification.
+- **Honest agent-reported provenance**: `checks`, `evidenceRefs`, capsule `decisionsStatus` (`reported_unverified` / `historical_unverified` — never `verified`), and explicit `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) never represent agent-reported observations as independently verified engineering facts merely because source SHA-256 hashes match disk.
 - **Localhost dashboard hardening**: `/api/tasks` enforces loopback `Host` validation (`403` on rebinding), `GET`-only (`405`), bounded/truncated read-only fields without raw summaries or absolute paths, and TTL snapshot caching.

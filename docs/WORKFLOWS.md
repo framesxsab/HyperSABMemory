@@ -12,18 +12,46 @@ Every `task` command operates directly on `.hypersabmemory/tasks.json` via `Task
 
 | Command | Purpose | Repetitive bookkeeping avoided |
 |---|---|---|
-| `hypersabmemory task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step | Combines `create` + `claim`, supplies safe default acceptance criteria if omitted |
+| `hypersabmemory task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step (`--acceptance` also accepted; duplicate unfinished goals fail closed unless `--allow-duplicate`) | Combines `create` + `claim`, supplies safe default acceptance criteria if omitted, prints PowerShell + bash `HYPERSABMEMORY_AGENT` reuse hint |
 | `hypersabmemory task list [--all]` | List active tasks, owners, lease state, and stale file alerts | Replaces raw `.hypersabmemory/tasks.json` inspection |
 | `hypersabmemory task show [id]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, and capsule | Auto-resolves when 1 active task exists or by short prefix (`task_xxxxxxxx`) |
-| `hypersabmemory task checkpoint [id] [--done "..."] [--decision "..."]` | Append progress, decisions, checks, and source/evidence hashes | Appends deduplicated items cleanly (no rewriting prior history unless `--replace`), auto-supplies current revision unless `--revision <n>` is passed |
-| `hypersabmemory task resume [id] [--agent <name>]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts with the exact release command |
-| `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release |
+| `hypersabmemory task checkpoint [id] --input <file\|->` (or individual flags) | Record progress, decisions, checks, source/evidence hashes, and optionally `release: true` or `complete: true` | Replaces lengthy multi-flag shell commands with one bounded (`<= 64 KiB`) workspace-local JSON file or stdin document; rejects unknown fields and preserves revision/lease fencing |
+| `hypersabmemory task resume [id] [--agent <name>]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts with the exact release command (never takes over active leases implicitly) |
+| `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release with `--revision <n>` fencing and actionable `PARTIAL_RELEASE_FAILURE` recovery |
 
-> **Safety & Concurrency Guards**:
+### Structured Checkpoint Input (`--input <file|->`)
+Instead of chaining 10+ shell flags (which is error-prone across shells and triggers approval friction in coding agents), pass a single workspace-local JSON file or `-` (stdin):
+
+```json
+{
+  "summary": "Implemented cursor fix and verified tests",
+  "done": ["Fixed off-by-one cursor slice"],
+  "decisions": ["Keep cursor opaque base64 with limit <= 100"],
+  "checks": ["PASS vitest 12/12"],
+  "sources": ["src/routes.ts"],
+  "evidence": ["src/routes.ts"],
+  "clearIssues": true,
+  "rememberDecisions": true,
+  "next": "Review diff, edge cases, and test coverage",
+  "release": true
+}
+```
+
+```bash
+# Single concise invocation (checkpoint + release, or use "complete": true to finish):
+hypersabmemory task checkpoint --input .hypersabmemory/handoff.json --agent codex-impl
+# Or via stdin:
+hypersabmemory task checkpoint --input - --agent codex-impl < .hypersabmemory/handoff.json
+```
+
+Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisions`, `done`, `issues`, `blockers`, `checks`, `sources`, `evidence`, `clearIssues`, `clearBlockers`, `complete`, `replace`, `rememberDecisions`, `release`. Unknown fields, symlinks/escaping paths, oversized inputs (`> 64 KiB`), and conflicting CLI/JSON scalars fail closed (`INVALID_INPUT` / `INPUT_PATH_ESCAPES`). Nothing inside checkpoint JSON is ever executed.
+
+> **Safety, Provenance & Concurrency Guards**:
 > - When two or more active tasks exist, omitting `[id]` always fails closed (`AMBIGUOUS_ACTIVE_TASK`).
+> - Repeated `task start` with the same unfinished goal fails closed (`DUPLICATE_TASK`) with the exact recovery command rather than creating silent duplicates (pass `--allow-duplicate` only when intended).
 > - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`) so concurrent terminals never collide; `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
-> - Appending `--source` or `--evidence` never silently re-hashes already stale files (`STALE_REF_REFRESH_BLOCKED`); re-read and explicitly pass the modified path (or `--revision <n>` for concurrency fencing).
-> - `--remember-decisions` tags memories with `agent-reported` + `agent:<id>` provenance and refuses promotion while pinned sources are stale (`STALE_SOURCES_FOR_PROMOTION`).
+> - Appending `--source` or `--evidence` preserves existing pins while re-hashing any explicitly re-passed path; stale existing pins are never silently re-hashed (`STALE_REF_REFRESH_BLOCKED`).
+> - Recorded checks and `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) are always labeled as **agent-reported** (`reported_unverified` / `historical_unverified`), never as independently verified engineering facts merely because source hashes are current.
 
 ---
 
