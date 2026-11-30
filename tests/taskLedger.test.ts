@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import fsDefault from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { TaskLedger } from '../src/memory/taskLedger.js';
@@ -289,4 +291,115 @@ describe('task ledger', () => {
       expect(ledger.list()).toHaveLength(1);
     } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   }, 10_000);
+});
+
+describe('atomic task lifecycle', () => {
+  it('serializes a checkpoint-and-release racing a separate process claiming the same task', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-atomic-race-'));
+    try {
+      const ledger = new TaskLedger(dir);
+      const task = ledger.createAndClaim({ goal: 'race', acceptanceCriteria: ['done'], agentId: 'a' });
+      const ledgerModule = pathToFileURL(path.resolve('dist/memory/taskLedger.js')).href;
+      const run = (action: string) => new Promise<string>((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e',
+          'import { TaskLedger } from ' + JSON.stringify(ledgerModule) + ';' +
+          'const ledger = new TaskLedger(' + JSON.stringify(dir) + ');' +
+          'try { console.log(' + action + '.state); } catch (error) { console.log(error.code); }'
+        ], { stdio: ['ignore', 'pipe', 'inherit'] });
+        let output = '';
+        child.stdout.on('data', data => { output += data.toString(); });
+        child.on('error', reject);
+        child.on('close', code => code === 0 ? resolve(output.trim()) : reject(new Error('Task race child exited ' + code)));
+      });
+      const [release, claim] = await Promise.all([
+        run('ledger.checkpointAndRelease(' + JSON.stringify({ taskId: task.id, agentId: 'a',
+          expectedRevision: task.revision, leaseGeneration: task.leaseGeneration, summary: 'handoff' }) + ')'),
+        run('ledger.claim(' + JSON.stringify({ taskId: task.id, agentId: 'b' }) + ')')
+      ]);
+      expect(release).toBe('ready');
+      expect(['claimed', 'CLAIM_CONFLICT']).toContain(claim);
+      const final = ledger.get(task.id);
+      expect(final.summary).toBe('handoff');
+      expect(final.revision).toBe(claim === 'claimed' ? 3 : 2);
+      expect(final.owner).toBe(claim === 'claimed' ? 'b' : undefined);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('starts claimed at revision one and fences competing owners and stale checkpoints', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-atomic-task-'));
+    try {
+      let now = new Date('2026-01-01T00:00:00.000Z');
+      const a = new TaskLedger(dir, { now: () => now });
+      const b = new TaskLedger(dir, { now: () => now });
+      const created = a.createAndClaim({ goal: 'review', acceptanceCriteria: ['done'], agentId: 'a', leaseMinutes: 1 });
+      expect(b.get(created.id)).toMatchObject({
+        state: 'claimed', revision: 1, leaseGeneration: 1, owner: 'a', leaseExpiresAt: '2026-01-01T00:01:00.000Z'
+      });
+      const input = { taskId: created.id, agentId: 'a', leaseGeneration: 1, expectedRevision: 1 };
+      expect(() => b.claim({ taskId: created.id, agentId: 'b' })).toThrow(expect.objectContaining({ code: 'CLAIM_CONFLICT' }));
+      expect(() => a.checkpointAndRelease({ ...input, leaseGeneration: 2 })).toThrow(expect.objectContaining({ code: 'OWNERSHIP_CONFLICT' }));
+      now = new Date('2026-01-01T00:01:00.000Z');
+      expect(() => a.checkpointAndRelease(input)).toThrow(expect.objectContaining({ code: 'LEASE_EXPIRED' }));
+      const claimed = b.claim({ taskId: created.id, agentId: 'b' });
+      expect(() => a.checkpointAndRelease(input)).toThrow(expect.objectContaining({ code: 'REVISION_CONFLICT' }));
+      const saved = b.checkpointAndRelease({ ...input, agentId: 'b', expectedRevision: claimed.revision,
+        leaseGeneration: claimed.leaseGeneration, state: 'blocked', summary: 'still blocked' });
+      expect(saved).toMatchObject({ state: 'blocked', summary: 'still blocked', revision: claimed.revision + 1, leaseGeneration: 2 });
+      expect(saved.owner).toBeUndefined();
+      expect(saved.leaseExpiresAt).toBeUndefined();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('leaves the ledger intact on input and pre-replacement persistence failures', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-atomic-failed-'));
+    try {
+      const ledger = new TaskLedger(dir);
+      const start = { goal: 'test', acceptanceCriteria: ['done'], agentId: 'a' };
+      expect(() => ledger.createAndClaim({ ...start, leaseMinutes: 0 })).toThrow();
+      expect(ledger.list()).toEqual([]);
+      const task = ledger.createAndClaim(start);
+      const release = { taskId: task.id, agentId: 'a', expectedRevision: task.revision, leaseGeneration: task.leaseGeneration };
+      expect(() => ledger.checkpointAndRelease({ ...release, state: 'reported_complete' })).toThrow(expect.objectContaining({ code: 'EVIDENCE_REQUIRED' }));
+      const filename = path.join(dir, '.hypersabmemory', 'tasks.json');
+      const original = fs.readFileSync(filename, 'utf8');
+      fs.mkdirSync(filename + '.tmp');
+      expect(() => ledger.createAndClaim(start)).toThrow(expect.objectContaining({ code: 'TASK_PERSISTENCE_FAILED' }));
+      expect(() => ledger.checkpointAndRelease({ ...release, summary: 'must roll back' })).toThrow(expect.objectContaining({ code: 'TASK_PERSISTENCE_FAILED' }));
+      expect(fs.readFileSync(filename, 'utf8')).toBe(original);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('recovers an uncertain replacement as a fully released checkpoint', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-atomic-uncertain-'));
+    const probe = new Database(':memory:');
+    const prototype = Object.getPrototypeOf(probe);
+    const original = prototype.transaction;
+    try {
+      const ledger = new TaskLedger(dir);
+      const task = ledger.createAndClaim({ goal: 'test', acceptanceCriteria: ['done'], agentId: 'a' });
+      const input = { taskId: task.id, agentId: 'a', expectedRevision: task.revision, leaseGeneration: task.leaseGeneration };
+      vi.spyOn(prototype, 'transaction').mockImplementation(function (this: Database.Database, fn: () => unknown) {
+        return original.call(this, () => {
+          fn();
+          throw new Error('injected coordinator commit failure');
+        });
+      });
+      expect(() => ledger.checkpointAndRelease({ ...input, summary: 'durable despite coordinator failure' }))
+        .toThrow(expect.objectContaining({ code: 'TASK_COMMIT_UNCERTAIN', details: expect.objectContaining({ taskId: task.id, revision: task.revision + 1 }) }));
+      let uncertainStartId: string | undefined;
+      try {
+        ledger.createAndClaim({ goal: 'uncertain start', acceptanceCriteria: ['done'], agentId: 'b' });
+        expect.fail('expected uncertain start');
+      } catch (error) {
+        expect(error).toMatchObject({ code: 'TASK_COMMIT_UNCERTAIN', details: { taskId: expect.any(String), revision: 1 } });
+        uncertainStartId = (error as { details: { taskId: string } }).details.taskId;
+      }
+      vi.restoreAllMocks();
+      expect(ledger.get(uncertainStartId!)).toMatchObject({ state: 'claimed', owner: 'b', revision: 1 });
+      const reread = new TaskLedger(dir).get(task.id);
+      expect(reread).toMatchObject({ revision: task.revision + 1, state: 'ready', summary: 'durable despite coordinator failure' });
+      expect(reread.owner).toBeUndefined();
+      expect(() => ledger.checkpointAndRelease(input)).toThrow(expect.objectContaining({ code: 'REVISION_CONFLICT' }));
+    } finally { vi.restoreAllMocks(); probe.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
 });

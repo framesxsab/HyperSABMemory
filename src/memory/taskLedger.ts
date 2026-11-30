@@ -46,6 +46,11 @@ export interface CreateTaskInput {
   checks?: string[];
 }
 
+export interface CreateAndClaimTaskInput extends CreateTaskInput {
+  agentId: string;
+  leaseMinutes?: number;
+}
+
 export interface ClaimTaskInput {
   taskId: string;
   agentId: string;
@@ -70,6 +75,8 @@ export interface CheckpointTaskInput {
   nextAction?: string;
   checks?: string[];
 }
+
+export type CheckpointAndReleaseTaskInput = CheckpointTaskInput;
 
 export class TaskError extends Error {
   constructor(
@@ -286,7 +293,7 @@ export class TaskLedger {
 
   private mutate(fn: (state: TaskFile) => TaskRecord): TaskRecord {
     this.safeStorage(true);
-    let persisted = false;
+    const persistence: { taskId?: string; revision?: number } = {};
     let db: Database.Database | undefined;
     try {
       db = new Database(this.coordinator, { timeout: 4000 });
@@ -298,13 +305,14 @@ export class TaskLedger {
         const result = fn(state);
         this.validate(result);
         this.save(state);
-        persisted = true;
+        persistence.taskId = result.id;
+        persistence.revision = result.revision;
         return structuredClone(result);
       });
       return transaction.immediate();
     } catch (error) {
       if (error instanceof TaskError) throw error;
-      if (persisted) throw new TaskError('TASK_COMMIT_UNCERTAIN', 'The task ledger was replaced, but the SQLite coordinator commit failed; read the task revision before retrying.', { cause: error instanceof Error ? error.message : String(error) });
+      if (persistence.taskId) throw new TaskError('TASK_COMMIT_UNCERTAIN', 'The task ledger was replaced, but the SQLite coordinator commit failed; read the task revision before retrying.', { ...persistence, cause: error instanceof Error ? error.message : String(error) });
       throw new TaskError('TASK_COORDINATION_FAILED', 'SQLite task coordination failed before task persistence; tasks.json was not changed.', { cause: error instanceof Error ? error.message : String(error) });
     } finally {
       try { db?.close(); } catch { /* transaction cleanup is handled by SQLite when the connection closes */ }
@@ -324,9 +332,60 @@ export class TaskLedger {
   }
 
   public create(input: CreateTaskInput): TaskRecord {
-    const record = keys(input, CREATE_KEYS);
-    const now = this.clock().toISOString();
-    const task: TaskRecord = {
+    const task = this.buildTask(keys(input, CREATE_KEYS), this.clock().toISOString());
+    this.validate(task);
+    return this.mutate((state) => { state.tasks.push(task); return task; });
+  }
+
+  public claim(input: ClaimTaskInput): TaskRecord {
+    const record = keys(input, ['taskId', 'agentId', 'action', 'leaseMinutes', 'leaseGeneration']);
+    const agentId = text(record.agentId, 'agentId', true, 128);
+    const action = record.action ?? 'acquire';
+    if (!['acquire', 'renew', 'release'].includes(action as string)) throw new TaskError('INVALID_INPUT', 'Invalid claim action.');
+    const leaseMinutes = leaseDuration(record.leaseMinutes);
+    return this.mutate((state) => {
+      const task = this.find(state, record.taskId);
+      const now = this.clock();
+      if (task.state === 'reported_complete') throw new TaskError('TASK_COMPLETE', 'Reported-complete tasks cannot be claimed again.');
+      if (action === 'release' || action === 'renew') {
+        this.requireOwner(task, agentId, now);
+        if (record.leaseGeneration !== task.leaseGeneration) throw new TaskError('OWNERSHIP_CONFLICT', 'Lease generation changed; reacquire ownership.');
+      }
+      else if (task.owner && task.owner !== agentId && Date.parse(task.leaseExpiresAt!) > now.getTime()) {
+        throw new TaskError('CLAIM_CONFLICT', 'Task is already claimed.', { owner: task.owner, leaseExpiresAt: task.leaseExpiresAt });
+      }
+      if (action === 'release') {
+        clearTaskLease(task);
+      } else {
+        if (action === 'acquire') task.leaseGeneration++;
+        task.owner = agentId;
+        task.leaseExpiresAt = new Date(now.getTime() + leaseMinutes * 60_000).toISOString();
+        task.state = 'claimed';
+      }
+      task.revision++;
+      task.updatedAt = now.toISOString();
+      return task;
+    });
+  }
+
+  public createAndClaim(input: CreateAndClaimTaskInput): TaskRecord {
+    const record = keys(input, [...CREATE_KEYS, 'agentId', 'leaseMinutes']);
+    const agentId = text(record.agentId, 'agentId', true, 128);
+    const minutes = leaseDuration(record.leaseMinutes);
+    return this.mutate((state) => {
+      const now = this.clock();
+      const task = this.buildTask(record, now.toISOString());
+      task.state = 'claimed';
+      task.owner = agentId;
+      task.leaseGeneration = 1;
+      task.leaseExpiresAt = new Date(now.getTime() + minutes * 60_000).toISOString();
+      state.tasks.push(task);
+      return task;
+    });
+  }
+
+  private buildTask(record: Record<string, unknown>, now: string): TaskRecord {
+    return {
       id: `task_${randomUUID()}`,
       schemaVersion: 1,
       goal: text(record.goal, 'goal', true),
@@ -347,45 +406,17 @@ export class TaskLedger {
       createdAt: now,
       updatedAt: now
     };
-    this.validate(task);
-    return this.mutate((state) => { state.tasks.push(task); return task; });
-  }
-
-  public claim(input: ClaimTaskInput): TaskRecord {
-    const record = keys(input, ['taskId', 'agentId', 'action', 'leaseMinutes', 'leaseGeneration']);
-    const agentId = text(record.agentId, 'agentId', true, 128);
-    const action = record.action ?? 'acquire';
-    if (!['acquire', 'renew', 'release'].includes(action as string)) throw new TaskError('INVALID_INPUT', 'Invalid claim action.');
-    const leaseMinutes = record.leaseMinutes ?? 10;
-    if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) throw new TaskError('INVALID_INPUT', 'leaseMinutes must be positive and no greater than 1440.');
-    return this.mutate((state) => {
-      const task = this.find(state, record.taskId);
-      const now = this.clock();
-      if (task.state === 'reported_complete') throw new TaskError('TASK_COMPLETE', 'Reported-complete tasks cannot be claimed again.');
-      if (action === 'release' || action === 'renew') {
-        this.requireOwner(task, agentId, now);
-        if (record.leaseGeneration !== task.leaseGeneration) throw new TaskError('OWNERSHIP_CONFLICT', 'Lease generation changed; reacquire ownership.');
-      }
-      else if (task.owner && task.owner !== agentId && Date.parse(task.leaseExpiresAt!) > now.getTime()) {
-        throw new TaskError('CLAIM_CONFLICT', 'Task is already claimed.', { owner: task.owner, leaseExpiresAt: task.leaseExpiresAt });
-      }
-      if (action === 'release') {
-        delete task.owner;
-        delete task.leaseExpiresAt;
-        if (task.state === 'claimed') task.state = 'ready';
-      } else {
-        if (action === 'acquire') task.leaseGeneration++;
-        task.owner = agentId;
-        task.leaseExpiresAt = new Date(now.getTime() + leaseMinutes * 60_000).toISOString();
-        task.state = 'claimed';
-      }
-      task.revision++;
-      task.updatedAt = now.toISOString();
-      return task;
-    });
   }
 
   public checkpoint(input: CheckpointTaskInput): TaskRecord {
+    return this.applyCheckpoint(input, false);
+  }
+
+  public checkpointAndRelease(input: CheckpointAndReleaseTaskInput): TaskRecord {
+    return this.applyCheckpoint(input, true);
+  }
+
+  private applyCheckpoint(input: CheckpointTaskInput, release: boolean): TaskRecord {
     const record = keys(input, CHECKPOINT_KEYS);
     const agentId = text(record.agentId, 'agentId', true, 128);
     if (!Number.isSafeInteger(record.expectedRevision) || (record.expectedRevision as number) < 1) throw new TaskError('INVALID_INPUT', 'expectedRevision must be a positive integer.');
@@ -408,9 +439,8 @@ export class TaskLedger {
       task.state = (record.state as TaskState | undefined) ?? task.state;
       if (task.state === 'reported_complete') {
         if (!task.evidenceRefs.some((ref) => ref.sha256) || !task.checks.length) throw new TaskError('EVIDENCE_REQUIRED', 'Reported completion requires a readable evidence file and a reported check.');
-        delete task.owner;
-        delete task.leaseExpiresAt;
       }
+      if (release || task.state === 'reported_complete') clearTaskLease(task);
       task.revision++;
       task.updatedAt = now.toISOString();
       return task;
@@ -424,4 +454,18 @@ export class TaskLedger {
   public list(): TaskRecord[] {
     return structuredClone(this.load().tasks);
   }
+}
+
+function leaseDuration(input: unknown): number {
+  const leaseMinutes = input ?? 10;
+  if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) {
+    throw new TaskError('INVALID_INPUT', 'leaseMinutes must be positive and no greater than 1440.');
+  }
+  return leaseMinutes;
+}
+
+function clearTaskLease(task: TaskRecord): void {
+  delete task.owner;
+  delete task.leaseExpiresAt;
+  if (task.state === 'claimed') task.state = 'ready';
 }
