@@ -28,11 +28,19 @@ export interface MemoryRecord extends StructuredMemory {
   source?: 'seed' | 'auto' | 'user';
 }
 
+interface DurableTombstone {
+  id: string;
+  status: 'forgotten' | 'superseded';
+  invalidAt: string;
+  supersededBy?: string;
+}
+
 export class SqliteStore {
   private storagePath: string;
   private memoryMap: Map<string, MemoryRecord> = new Map();
   private loadedFile?: string;
   private loadedBuffer?: Buffer;
+  private loadedTombstonesBuffer?: Buffer;
   private cachedActive?: MemoryRecord[];
   private failedTemporaryContents?: string;
   private initialized = false;
@@ -51,6 +59,84 @@ export class SqliteStore {
 
   private get lockPath(): string {
     return `${this.storagePath}.lock`;
+  }
+
+  private get tombstonePath(): string {
+    return `${this.storagePath}.tombstones.ndjson`;
+  }
+
+  private readTombstonesRaw(): Buffer | undefined {
+    try {
+      return fs.readFileSync(this.tombstonePath);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private parseTombstones(rawBuf: Buffer | undefined): Map<string, DurableTombstone> {
+    const tombstones = new Map<string, DurableTombstone>();
+    if (!rawBuf) return tombstones;
+    for (const line of rawBuf.toString('utf-8').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<DurableTombstone> | null;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          typeof parsed.id !== 'string' ||
+          parsed.id.length === 0 ||
+          (parsed.status !== 'forgotten' && parsed.status !== 'superseded') ||
+          typeof parsed.invalidAt !== 'string'
+        ) {
+          continue;
+        }
+        const existing = tombstones.get(parsed.id);
+        if (existing?.status === 'forgotten' && parsed.status !== 'forgotten') {
+          continue;
+        }
+        tombstones.set(parsed.id, {
+          id: parsed.id,
+          status: parsed.status,
+          invalidAt: parsed.invalidAt,
+          ...(typeof parsed.supersededBy === 'string' && parsed.supersededBy.length > 0
+            ? { supersededBy: parsed.supersededBy }
+            : {})
+        });
+      } catch {
+        // Ignore truncated/corrupt trailing journal lines without discarding prior tombstones.
+      }
+    }
+    return tombstones;
+  }
+
+  private applyTombstones(tombstoneBuf?: Buffer): void {
+    const tombstones = this.parseTombstones(tombstoneBuf ?? this.readTombstonesRaw());
+    for (const [id, tomb] of tombstones) {
+      const rec = this.memoryMap.get(id);
+      if (!rec) continue;
+      if (rec.status === 'forgotten') continue;
+      if (rec.status !== tomb.status) {
+        const tags = tomb.supersededBy && !(rec.tags ?? []).includes(`superseded-by:${tomb.supersededBy}`)
+          ? [...(rec.tags ?? []), `superseded-by:${tomb.supersededBy}`]
+          : rec.tags;
+        this.memoryMap.set(id, {
+          ...rec,
+          status: tomb.status,
+          invalidAt: rec.invalidAt ?? tomb.invalidAt,
+          ...(tags !== undefined ? { tags } : {})
+        });
+      }
+    }
+    this.cachedActive = Array.from(this.memoryMap.values()).filter(
+      (record) => (record.status ?? 'active') === 'active'
+    );
+  }
+
+  private appendTombstones(entries: DurableTombstone[]): void {
+    if (entries.length === 0) return;
+    const lines = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+    fs.appendFileSync(this.tombstonePath, lines, 'utf-8');
   }
 
   private loadStore(warnWhenMissing: boolean = true): void {
@@ -78,6 +164,7 @@ export class SqliteStore {
     this.memoryMap.clear();
     this.loadedFile = undefined;
     this.loadedBuffer = undefined;
+    this.loadedTombstonesBuffer = undefined;
     this.cachedActive = [];
     if (warnWhenMissing) {
       console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
@@ -88,19 +175,26 @@ export class SqliteStore {
     try {
       const rawBuf = fs.readFileSync(file);
       if (file === `${this.storagePath}.tmp` && rawBuf.toString('utf-8') === this.failedTemporaryContents) return false;
-      if (file === this.loadedFile && this.loadedBuffer && rawBuf.equals(this.loadedBuffer)) return true;
+      const tombstoneBuf = this.readTombstonesRaw();
+      const tombstonesSame =
+        (tombstoneBuf === undefined && this.loadedTombstonesBuffer === undefined) ||
+        (tombstoneBuf !== undefined &&
+          this.loadedTombstonesBuffer !== undefined &&
+          tombstoneBuf.equals(this.loadedTombstonesBuffer));
+      if (file === this.loadedFile && this.loadedBuffer && rawBuf.equals(this.loadedBuffer) && tombstonesSame) {
+        return true;
+      }
       const raw = rawBuf.toString('utf-8');
       const data: MemoryRecord[] = JSON.parse(raw);
       if (!Array.isArray(data)) return false;
       this.memoryMap.clear();
-      const active: MemoryRecord[] = [];
       for (const record of data) {
         this.memoryMap.set(record.id, record);
-        if ((record.status ?? 'active') === 'active') active.push(record);
       }
       this.loadedFile = file;
       this.loadedBuffer = rawBuf;
-      this.cachedActive = active;
+      this.loadedTombstonesBuffer = tombstoneBuf;
+      this.applyTombstones(tombstoneBuf);
       return true;
     } catch {
       return false;
@@ -116,12 +210,18 @@ export class SqliteStore {
       this.failedTemporaryContents = undefined;
       this.loadedFile = undefined;
       this.loadedBuffer = undefined;
+      this.loadedTombstonesBuffer = undefined;
       this.cachedActive = undefined;
 
       try {
         fs.copyFileSync(this.storagePath, `${this.storagePath}.bak`);
       } catch {
-        // Mirror failure is non-fatal.
+        // Mirror failure is non-fatal, but remove any stale .bak so it cannot resurrect old state.
+        try {
+          fs.rmSync(`${this.storagePath}.bak`, { force: true });
+        } catch {
+          // Best-effort stale mirror cleanup.
+        }
       }
     } catch (err) {
       this.failedTemporaryContents = payload;
@@ -172,6 +272,7 @@ export class SqliteStore {
       const nextRecords = new Map(this.memoryMap);
       nextRecords.set(incoming.id, incoming);
       const invalidAt = new Date().toISOString();
+      const supersededEntries: DurableTombstone[] = [];
 
       for (const existing of this.memoryMap.values()) {
         if (
@@ -186,9 +287,16 @@ export class SqliteStore {
           invalidAt,
           tags: [...(existing.tags ?? []), `superseded-by:${incoming.id}`]
         });
+        supersededEntries.push({
+          id: existing.id,
+          status: 'superseded',
+          invalidAt,
+          supersededBy: incoming.id
+        });
       }
 
       this.writeRecords(nextRecords.values());
+      this.appendTombstones(supersededEntries);
       this.memoryMap = nextRecords;
       return incoming;
     });
@@ -226,10 +334,13 @@ export class SqliteStore {
       this.loadStore(false);
       const existing = this.memoryMap.get(id);
       if (!existing) return undefined;
+      const invalidAt = new Date().toISOString();
+      // Append durable tombstone before rewriting primary/.bak so forgetting fails closed on mirror or write errors.
+      this.appendTombstones([{ id: existing.id, status: 'forgotten', invalidAt }]);
       return this.applySetUnderLock({
         ...existing,
         status: 'forgotten',
-        invalidAt: new Date().toISOString()
+        invalidAt
       });
     });
   }
@@ -239,12 +350,17 @@ export class SqliteStore {
       this.loadStore(false);
       const existing = this.memoryMap.get(id);
       if (!existing) return undefined;
-      return this.applySetUnderLock({
+      const invalidAt = new Date().toISOString();
+      const updated = this.applySetUnderLock({
         ...existing,
         status: 'superseded',
-        invalidAt: new Date().toISOString(),
+        invalidAt,
         tags: [...(existing.tags ?? []), `superseded-by:${successorId}`]
       });
+      this.appendTombstones([
+        { id: existing.id, status: 'superseded', invalidAt, supersededBy: successorId }
+      ]);
+      return updated;
     });
   }
 
