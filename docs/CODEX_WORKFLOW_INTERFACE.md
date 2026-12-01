@@ -1,8 +1,8 @@
 # HyperSABMemory — Codex Adaptive Context & Failure-Memory Interface Contract
 
-Status: **Integrated Contract (`integration/adaptive-engineering` — Workflows + Atomic Helpers + Opt-in Adaptive Context)**
+Status: **Frictionless Workflow Integration Candidate (`feature/frictionless-agent-workflows` @ `03f1b89a0f685c7713c74066064c5dc12e7c6562`)**
 
-This integration composes `v1.6.0-dev` workflow ergonomics (`04e48f4`) with Codex's single-mutation task lifecycle helpers (`80b575d`) and opt-in adaptive context / experience sidecar (`d305ef5`, `fc1faa4`) while keeping `TaskRecord` strictly at `schemaVersion: 1` (`TASK_KEYS` unchanged) and `src/mcp/server.ts` at `17` tools.
+This integration composes `v1.6.0-dev` workflow ergonomics (`04e48f4`) with Codex's single-mutation task lifecycle helpers (`80b575d`), opt-in adaptive context / experience sidecar (`d305ef5`, `fc1faa4`), and frictionless MCP-first lifecycle options (`03f1b89`) while keeping `TaskRecord` strictly at `schemaVersion: 1` (`TASK_KEYS` unchanged) and `src/mcp/server.ts` at `17` tools (`6` task tools).
 
 ## 1. Strict `TASK_KEYS` Allowlist & Schema Compatibility Constraint
 
@@ -70,3 +70,44 @@ Any adaptive retrieval, failure memory, or experience store integrated alongside
 - **Anti-stale silent refresh guard**: `STALE_REF_REFRESH_BLOCKED` prevents `--source` / `--evidence` appends from silently re-hashing modified files without explicit re-acknowledgment.
 - **Honest agent-reported provenance**: `checks`, `evidenceRefs`, capsule `decisionsStatus` (`reported_unverified` / `historical_unverified` — never `verified`), and explicit `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) never represent agent-reported observations as independently verified engineering facts merely because source SHA-256 hashes match disk.
 - **Localhost dashboard hardening**: `/api/tasks` enforces loopback `Host` validation (`403` on rebinding), `GET`-only (`405`), bounded/truncated read-only fields without raw summaries or absolute paths, and TTL snapshot caching.
+
+## 5. Frictionless Workflow Handoff (`03f1b89a0f685c7713c74066064c5dc12e7c6562`)
+
+Handoff reference for Codex's upcoming intent-aware context intelligence changes on top of `feature/frictionless-agent-workflows` (`C:/Users/singa/Desktop/hypermemory-frictionless-workflows`).
+
+### Existing CLI and MCP Context Interfaces
+- **MCP**: `hypersabmemory_task_context({ taskId?, compact?, adaptive?, includeExperience?, focus? })` in `src/mcp/taskTools.ts`, backed by `restoreTaskContext(workspaceDir, task, options?)` in `src/harness/taskContext.ts`.
+- **CLI**:
+  - `hypersabmemory task show [id] [--capsule] [--adaptive] [--focus <text>] [--include-experience] [--json]`
+  - `hypersabmemory task resume [id] [--agent <id>] [--lease <minutes>] [--capsule] [--adaptive] [--focus <text>] [--include-experience] [--json]`
+  - Both CLI commands in `src/cli/taskCommands.ts` + `src/cli/taskWorkflow.ts` route through `loadAdaptiveTaskView` -> `executeTaskTool(..., 'hypersabmemory_task_context', ...)` rather than duplicating adaptive/experience logic.
+
+### Supported `adaptive`, `focus`, and `includeExperience` Parameters
+- `adaptive` / `--adaptive`: opt-in boolean (`false` default; default `v1.5.0` compact behavior unchanged).
+- `focus` / `--focus <text>`: optional string `<= 512` chars; fails closed unless `adaptive` / `--adaptive` is `true`.
+- `includeExperience` / `--include-experience`: opt-in boolean; fails closed unless `adaptive` / `--adaptive` is `true`; independently opts into bounded v2 `.hypersabmemory/experience/<taskId>.json` (`<= 4 KiB`, `agent_reported_unverified`).
+
+### Atomic Lifecycle Options & Backward Compatibility
+- `hypersabmemory_task_create`: optional `agentId` invokes `ledger.createAndClaim` (`revision: 1`, `leaseGeneration: 1`); omitting `agentId` preserves `ledger.create`. Optional `leaseMinutes` (`(0, 1440]`, requires `agentId`) and `rejectDuplicateGoal` (boolean, default `false`).
+- `hypersabmemory_task_checkpoint`: optional `release` (boolean; `true` invokes `ledger.checkpointAndRelease`, preserving `expectedRevision`, `leaseGeneration`, `NOT_TASK_OWNER`, `EVIDENCE_REQUIRED`, and `TASK_COMMIT_UNCERTAIN` recovery).
+- Surface & budget invariants remain unchanged: `17` MCP tools (`6` task tools), `TaskRecord` strictly `schemaVersion: 1` (`TASK_KEYS` unchanged), `600`-token capsule / `1500`-token project header budgets.
+
+### Shared Files Requiring Integration Coordination
+- `src/mcp/taskTools.ts`
+- `src/harness/taskContext.ts`
+- `src/harness/adaptiveTaskContext.ts`
+- `src/harness/tokenCompressor.ts`
+- `src/cli/taskWorkflow.ts`
+- `src/cli/taskCommands.ts`
+- `src/memory/taskLedger.ts`
+
+### Actual Client Verification vs. Direct Stdio Smoke Results
+- **Client verification**: `codex mcp list` verified Codex CLI MCP configuration support (`hypersabmemory` is not globally registered by default); Antigravity supports `.agents/skills/hypersabmemory/SKILL.md` and workspace MCP config via `setup --mcp-only` / `connect`. Host client approval policies are preserved and not bypassed.
+- **Direct stdio MCP smoke** (`node examples/workflows/mcp-atomic-smoke.mjs`): executed `5` real JSON-RPC stdio tool calls (`hypersabmemory_task_create` with `agentId` + `rejectDuplicateGoal: true`, `hypersabmemory_task_checkpoint` with `release: true`, `hypersabmemory_task_context` with `adaptive: true`, `hypersabmemory_task_claim`, `hypersabmemory_task_checkpoint` with `state: 'reported_complete'`), `0` approval prompts in direct stdio transport, ending at `reported_complete` (`revision: 4`).
+
+### Testing the Development Candidate vs. Published `v1.5.0`
+- **Do NOT use `npx hypersabmemory` / `npx -y hypersabmemory mcp`** when testing this development candidate—those pull published `v1.5.0` from npm.
+- **Local development candidate launch**:
+  - Direct stdio: `node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js mcp`
+  - Codex CLI: `codex mcp add hypersabmemory-dev -- node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js mcp`
+  - Workspace MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`): `"command": "node"`, `"args": ["C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js", "mcp"]` (or `node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js setup --mcp-only` after `npm run build`).

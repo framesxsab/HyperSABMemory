@@ -23,9 +23,12 @@ When your agent client has HyperSABMemory MCP wired (Antigravity, Codex CLI, Cur
 3. **Checkpoint + release / complete atomically**: `hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", evidencePaths, checks, ... })`.
 
 Setup for supported clients (non-destructive, workspace-local):
-- **IDE / MCP clients**: `npx hypersabmemory setup --mcp-only` (or `npx hypersabmemory connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
-- **Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
-- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`).
+- **Published `v1.5.0` IDE / MCP clients**: `npx hypersabmemory setup --mcp-only` (or `npx hypersabmemory connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+- **Published `v1.5.0` Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
+- **Testing this local development candidate (do NOT use `npx hypersabmemory`, which pulls published `v1.5.0`)**:
+  - **Codex CLI**: `codex mcp add hypersabmemory-dev -- node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js mcp`
+  - **IDE / MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: point `"command": "node"` and `"args": ["C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js", "mcp"]` (or run `node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js setup --mcp-only` after `npm run build`).
+- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`), or point the MCP entry to the local `dist/cli/index.js mcp` path when testing this candidate.
 
 ---
 
