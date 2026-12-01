@@ -5,6 +5,7 @@
 
 import { Command, Option } from 'commander';
 import picocolors from 'picocolors';
+import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
 import { TaskError, type TaskState } from '../memory/taskLedger.js';
 import {
   checkpointTask,
@@ -99,11 +100,29 @@ function printAdaptiveView(adaptive: Record<string, unknown> | undefined): void 
   console.log(picocolors.cyan('\n  --- Adaptive Context (opt-in) ---'));
   if (typeof adaptive.status === 'string') {
     console.log(picocolors.yellow(`  Status: ${adaptive.status}`));
+    if (typeof adaptive.selection === 'string') {
+      console.log(`  Selection: ${adaptive.selection}`);
+    }
+    if (typeof adaptive.warningCount === 'number' || typeof adaptive.uncheckedSources === 'number') {
+      const warningCount = typeof adaptive.warningCount === 'number' ? adaptive.warningCount : 0;
+      const unchecked = typeof adaptive.uncheckedSources === 'number' ? adaptive.uncheckedSources : 0;
+      console.log(picocolors.yellow(`  Uncertainty: warnings=${warningCount}, uncheckedSources=${unchecked}`));
+    }
+    if (typeof adaptive.followUp === 'string') {
+      console.log(picocolors.gray(`  Recommended follow-up (advisory): ${adaptive.followUp}`));
+    }
     return;
+  }
+  if (typeof adaptive.selection === 'string') {
+    console.log(`  Selection: ${adaptive.selection}`);
   }
   const git = adaptive.git as { branch?: string | null; status?: string } | undefined;
   if (git) {
     console.log(`  Git: ${git.status ?? 'unknown'}${git.branch ? ` (branch: ${git.branch})` : ''}`);
+  }
+  const sourceRoot = typeof adaptive.sourceRoot === 'string' ? adaptive.sourceRoot : undefined;
+  if (sourceRoot) {
+    console.log(picocolors.gray(`  Source root: ${sourceRoot}`));
   }
   const sources = Array.isArray(adaptive.sources)
     ? adaptive.sources as Array<{ path?: string; role?: string; freshness?: string; reasons?: string[] }>
@@ -111,12 +130,32 @@ function printAdaptiveView(adaptive: Record<string, unknown> | undefined): void 
   if (sources.length > 0) {
     console.log(picocolors.cyan('  Ranked sources:'));
     for (const s of sources) {
+      const rawPath = typeof s.path === 'string' ? s.path : '';
+      const resolvedPath = sourceRoot && rawPath.startsWith('./')
+        ? `${sourceRoot}${rawPath.slice(2)}`
+        : rawPath;
+      const aliasNote = resolvedPath !== rawPath ? ` (alias: ${rawPath})` : '';
       const reasons = Array.isArray(s.reasons) ? s.reasons.join(', ') : '';
-      console.log(`    - ${s.path} [${s.role ?? 'other'} | ${s.freshness ?? 'unknown'}]${reasons ? ` (${reasons})` : ''}`);
+      console.log(`    - ${resolvedPath}${aliasNote} [${s.role ?? 'other'} | ${s.freshness ?? 'unknown'}]${reasons ? ` (${reasons})` : ''}`);
     }
   }
   if (typeof adaptive.omittedSources === 'number' && adaptive.omittedSources > 0) {
     console.log(picocolors.gray(`  (+${adaptive.omittedSources} lower-ranked/omitted source(s))`));
+  }
+  const warnings = Array.isArray(adaptive.warnings)
+    ? adaptive.warnings as Array<{ path?: string; freshness?: string }>
+    : [];
+  if (warnings.length > 0) {
+    console.log(picocolors.yellow('  Adaptive freshness warnings:'));
+    for (const w of warnings) {
+      console.log(picocolors.yellow(`    ! ${w.path ?? 'unknown'} [${w.freshness ?? 'unknown'}]`));
+    }
+  }
+  if (typeof adaptive.uncheckedSources === 'number' && adaptive.uncheckedSources > 0) {
+    console.log(picocolors.yellow(`  Unchecked sources: ${adaptive.uncheckedSources} (beyond check limit)`));
+  }
+  if (typeof adaptive.followUp === 'string') {
+    console.log(picocolors.gray(`  Recommended follow-up (advisory): ${adaptive.followUp}`));
   }
   const exp = adaptive.experience as Record<string, unknown> | undefined;
   if (exp) {
@@ -248,12 +287,14 @@ export function registerTaskCommands(program: Command): void {
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
     .option('--capsule', 'Include full compact task capsule text', false)
     .option('--adaptive', 'Include opt-in adaptive ranked context projection (read-only)', false)
+    .option('--selection <mode>', 'Context selection mode with --adaptive: lightweight | git')
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
     .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       capsule?: boolean;
       adaptive?: boolean;
+      selection?: string;
       focus?: string;
       includeExperience?: boolean;
       json?: boolean;
@@ -261,6 +302,7 @@ export function registerTaskCommands(program: Command): void {
       try {
         const result = showTask(process.cwd(), id, {
           adaptive: options.adaptive === true,
+          selection: options.selection as TaskContextSelection | undefined,
           focus: options.focus,
           includeExperience: options.includeExperience === true
         });
@@ -404,6 +446,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--capsule', 'Print compact capsule text on resume', false)
     .option('--adaptive', 'Include opt-in adaptive ranked context projection', false)
+    .option('--selection <mode>', 'Context selection mode with --adaptive: lightweight | git')
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
     .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
@@ -412,6 +455,7 @@ export function registerTaskCommands(program: Command): void {
       lease: string;
       capsule?: boolean;
       adaptive?: boolean;
+      selection?: string;
       focus?: string;
       includeExperience?: boolean;
       json?: boolean;
@@ -422,6 +466,7 @@ export function registerTaskCommands(program: Command): void {
           agent: options.agent,
           leaseMinutes,
           adaptive: options.adaptive === true,
+          selection: options.selection as TaskContextSelection | undefined,
           focus: options.focus,
           includeExperience: options.includeExperience === true
         });

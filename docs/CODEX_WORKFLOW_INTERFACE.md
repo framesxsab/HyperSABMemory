@@ -111,3 +111,11 @@ Handoff reference for Codex's upcoming intent-aware context intelligence changes
   - Direct stdio: `node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js mcp`
   - Codex CLI: `codex mcp add hypersabmemory-dev -- node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js mcp`
   - Workspace MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`): `"command": "node"`, `"args": ["C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js", "mcp"]` (or `node C:/Users/singa/Desktop/hypermemory-frictionless-workflows/dist/cli/index.js setup --mcp-only` after `npm run build`).
+
+## 6. Combined Frictionless Intelligence Integration (`integration/frictionless-intelligence`)
+
+Combines workflow candidate `4395705` with Codex's intent-aware context intelligence (`8c57392`, `92628e2`) in `C:/Users/singa/Desktop/hypermemory-frictionless-intelligence`:
+- **Unified MCP + CLI selection**: `hypersabmemory_task_context` (`selection?: 'lightweight' | 'git'`) and CLI `task show` / `task resume` (`--adaptive --selection lightweight|git`) share `loadAdaptiveTaskView` -> `executeTaskTool(..., 'hypersabmemory_task_context', ...)` with zero duplicated ranking logic.
+- **Preserved defaults**: `compact: true` / non-adaptive `task show` & `task resume` remain default; omitting `selection` when `adaptive: true` preserves legacy Git-aware behavior.
+- **Fail-closed validation**: Invalid `--selection` or `--selection` without `--adaptive` throws `INVALID_INPUT` in `validateAdaptiveOptions` before `resumeTask` acquires or renews any lease.
+- **Local candidate launch**: `node C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js mcp` (never `npx hypersabmemory`).

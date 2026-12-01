@@ -17,6 +17,7 @@ import {
   restoreTaskContext,
   type RestoredTaskContext
 } from '../harness/taskContext.js';
+import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
 import { executeTaskTool } from '../mcp/taskTools.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 
@@ -72,6 +73,7 @@ export interface StartTaskResult {
 
 export interface AdaptiveContextOptions {
   adaptive?: boolean;
+  selection?: TaskContextSelection;
   focus?: string;
   includeExperience?: boolean;
 }
@@ -395,6 +397,14 @@ export function listTasks(workspaceDir: string, options: { all?: boolean; state?
 }
 
 function validateAdaptiveOptions(options: AdaptiveContextOptions): void {
+  if (options.selection !== undefined) {
+    if (!options.adaptive) {
+      throw new TaskWorkflowError('INVALID_INPUT', '--selection requires --adaptive.');
+    }
+    if (options.selection !== 'lightweight' && options.selection !== 'git') {
+      throw new TaskWorkflowError('INVALID_INPUT', '--selection must be "lightweight" or "git".');
+    }
+  }
   if (options.focus !== undefined) {
     if (!options.adaptive) {
       throw new TaskWorkflowError('INVALID_INPUT', '--focus requires --adaptive.');
@@ -419,6 +429,7 @@ function loadAdaptiveTaskView(
   const res = executeTaskTool(workspaceDir, ledger, 'hypersabmemory_task_context', {
     taskId: task.id,
     adaptive: true,
+    ...(options.selection ? { selection: options.selection } : {}),
     ...(focus ? { focus } : {}),
     ...(options.includeExperience ? { includeExperience: true } : {})
   });

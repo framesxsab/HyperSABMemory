@@ -13,7 +13,7 @@ description: Discover existing project scope, coordinate local agent tasks throu
 
 Prefer structured MCP tool calls over shell CLI commands to avoid shell-quoting errors and command-approval friction:
 
-1. **Recover context**: Call `hypersabmemory_task_context({ "compact": true })` (omitting `taskId` auto-restores the sole active task). Pass `{ "adaptive": true, "focus": "...", "includeExperience": true }` only when ranked source prioritization or a bounded attempt report is needed.
+1. **Recover context**: Call `hypersabmemory_task_context({ "compact": true })` (omitting `taskId` auto-restores the sole active task). Pass `{ "adaptive": true, "selection": "lightweight", "focus": "...", "includeExperience": true }` for ordinary adaptive source prioritization, or `"selection": "git"` when tracked changes matter (both are compatible with `focus` and `includeExperience`).
 2. **Start + claim atomically (1 call)**: Call `hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, nextAction, agentId, rejectDuplicateGoal: true })` to create and claim at `revision: 1`, `leaseGeneration: 1` without a second claim call.
 3. **Checkpoint / release / complete atomically (1 call)**: Call `hypersabmemory_task_checkpoint` with `taskId`, `agentId`, `expectedRevision`, `leaseGeneration`, and updates. Set `release: true` to checkpoint and hand off in one call, or `state: "reported_complete"` with `evidencePaths` and `checks` to finish.
 4. **Claim / renew / release existing tasks**: Call `hypersabmemory_task_claim({ taskId, agentId, action: "acquire" | "renew" | "release", leaseGeneration })` with a stable `agentId`.
@@ -22,8 +22,8 @@ Prefer structured MCP tool calls over shell CLI commands to avoid shell-quoting 
 ## Terminal CLI Fallback (When MCP Is Unavailable)
 
 - `hypersabmemory task start "<goal>" --accept "<criterion>" --source <path> --agent <id>`
-- `hypersabmemory task show --adaptive [--focus "<text>"] [--include-experience]` (read-only)
-- `hypersabmemory task resume --agent <id> [--capsule] [--adaptive]`
+- `hypersabmemory task show --adaptive --selection lightweight [--focus "<text>"] [--include-experience]` (read-only; use `--selection git` when tracked changes matter)
+- `hypersabmemory task resume --agent <id> [--capsule] [--adaptive --selection lightweight]`
 - `hypersabmemory task checkpoint --input <workspace-file|-> --agent <id>` (supports `"release": true` or `"complete": true` in one JSON document)
 
 ## Context Budgets & Honest Evidence

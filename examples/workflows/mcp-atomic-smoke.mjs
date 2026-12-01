@@ -73,9 +73,11 @@ try {
     const ctx = await call('hypersabmemory_task_context', {
       taskId: created.taskId,
       adaptive: true,
+      selection: 'lightweight',
       focus: 'verify index.ts'
     });
     assert.equal(ctx.adaptive, true);
+    assert.equal(ctx.selection, 'lightweight');
     assert.equal(ctx.sources[0].path, 'src/index.ts');
 
     // 4. Reviewer acquires lease

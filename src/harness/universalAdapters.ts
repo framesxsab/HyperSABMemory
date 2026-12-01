@@ -72,10 +72,10 @@ const PROTOCOL = `# HyperSABMemory AI Agent Harness Protocol
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`hypersabmemory watch\` to enable them or \`hypersabmemory checkpoint\` for manual checkpoints.
 - **MCP-First Task Lifecycle** (preferred when MCP tools are available):
-  1. Restore: \`hypersabmemory_task_context({ compact: true })\` (or \`{ adaptive: true, focus, includeExperience }\`).
+  1. Restore: \`hypersabmemory_task_context({ compact: true })\` (or \`{ adaptive: true, selection: "lightweight", focus, includeExperience }\`; use \`selection: "git"\` when tracked changes matter).
   2. Start+claim atomically: \`hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })\`.
   3. Checkpoint/handoff/complete atomically: \`hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", ... })\`.
-- **CLI Fallback** (terminal-only agents): \`task start "<goal>" --source <path> --agent <id>\`, \`task show --adaptive [--focus "..."] [--include-experience]\`, \`task resume --adaptive --agent <id>\`, \`task checkpoint --input <file|-> --agent <id>\`.
+- **CLI Fallback** (terminal-only agents): \`task start "<goal>" --source <path> --agent <id>\`, \`task show --adaptive --selection lightweight [--focus "..."] [--include-experience]\`, \`task resume --adaptive --selection lightweight --agent <id>\`, \`task checkpoint --input <file|-> --agent <id>\`.
 `;
 
 const DEFAULT_CURSOR_MDC_HEADER = `---
