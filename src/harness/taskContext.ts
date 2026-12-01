@@ -1,6 +1,6 @@
 import type { TaskRecord } from '../memory/taskLedger.js';
 import { TASK_CAPSULE_TOKEN_BUDGET, TokenCompressor } from './tokenCompressor.js';
-import { adaptiveTaskContext } from './adaptiveTaskContext.js';
+import { adaptiveTaskContext, type TaskContextSelection } from './adaptiveTaskContext.js';
 import { sourceKey } from '../memory/groundedSearch.js';
 import { inspectTaskSources, inspectTaskSourceContents, type TaskSource, type TaskSourceInspection, type TaskSourceContentInspection } from './taskSources.js';
 
@@ -12,6 +12,8 @@ export interface RestoreTaskContextOptions {
   focusPaths?: string[];
   mode?: 'resume' | 'show' | 'review';
   adaptiveContext?: boolean;
+  focus?: string;
+  selection?: TaskContextSelection;
 }
 
 export class TaskContextError extends Error {
@@ -110,8 +112,9 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   if (typeof options === 'object' && options.adaptiveContext) {
     const requested = new Set((options.focusPaths ?? []).map(sourceKey));
     const paths = [...task.sourceRefs, ...task.evidenceRefs].map(ref => ref.path).filter(item => requested.has(sourceKey(item)));
-    const focus = [options.mode, options.agentRole, ...paths, task.goal].filter(Boolean).join(' ').slice(0, 512);
-    return adaptiveTaskContext(workspaceDir, task, focus, () => [], false, onContent);
+    const focus = [options.focus, options.mode, options.agentRole].filter(Boolean).join(' ').slice(0, 512);
+    return adaptiveTaskContext(workspaceDir, task, focus, () => [], false, onContent,
+      { selection: options.selection, focusPaths: paths });
   }
   const capsule = renderTaskCapsule(task);
   const estimatedTokens = TokenCompressor.estimateTokens(capsule);
