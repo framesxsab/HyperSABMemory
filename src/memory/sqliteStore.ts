@@ -35,6 +35,33 @@ interface DurableTombstone {
   supersededBy?: string;
 }
 
+export type MemoryStoreIntegrityErrorCode =
+  | 'TOMBSTONE_JOURNAL_UNREADABLE'
+  | 'TOMBSTONE_JOURNAL_CORRUPT'
+  | 'TOMBSTONE_JOURNAL_WRITE_FAILED';
+
+export class MemoryStoreIntegrityError extends Error {
+  public readonly code: MemoryStoreIntegrityErrorCode;
+
+  constructor(code: MemoryStoreIntegrityErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'MemoryStoreIntegrityError';
+    this.code = code;
+  }
+}
+
+function isValidDurableTombstone(parsed: unknown): parsed is DurableTombstone {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const candidate = parsed as Partial<DurableTombstone>;
+  return (
+    typeof candidate.id === 'string' &&
+    candidate.id.length > 0 &&
+    (candidate.status === 'forgotten' || candidate.status === 'superseded') &&
+    typeof candidate.invalidAt === 'string' &&
+    candidate.invalidAt.length > 0
+  );
+}
+
 export class SqliteStore {
   private storagePath: string;
   private memoryMap: Map<string, MemoryRecord> = new Map();
@@ -68,44 +95,66 @@ export class SqliteStore {
   private readTombstonesRaw(): Buffer | undefined {
     try {
       return fs.readFileSync(this.tombstonePath);
-    } catch {
-      return undefined;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw new MemoryStoreIntegrityError(
+        'TOMBSTONE_JOURNAL_UNREADABLE',
+        `Unable to read tombstone journal "${this.tombstonePath}": ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
+      );
     }
   }
 
   private parseTombstones(rawBuf: Buffer | undefined): Map<string, DurableTombstone> {
     const tombstones = new Map<string, DurableTombstone>();
     if (!rawBuf) return tombstones;
-    for (const line of rawBuf.toString('utf-8').split(/\r?\n/)) {
-      const trimmed = line.trim();
+    const lines = rawBuf.toString('utf-8').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].replace(/\r$/, '').trim();
       if (!trimmed) continue;
+      const isFinalUnterminatedLine = i === lines.length - 1;
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(trimmed) as Partial<DurableTombstone> | null;
-        if (
-          !parsed ||
-          typeof parsed !== 'object' ||
-          typeof parsed.id !== 'string' ||
-          parsed.id.length === 0 ||
-          (parsed.status !== 'forgotten' && parsed.status !== 'superseded') ||
-          typeof parsed.invalidAt !== 'string'
-        ) {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        if (isFinalUnterminatedLine) {
+          console.warn(
+            `[HyperSABMemory :: SqliteStore] Ignoring incomplete trailing tombstone line in ${this.tombstonePath}.`
+          );
           continue;
         }
-        const existing = tombstones.get(parsed.id);
-        if (existing?.status === 'forgotten' && parsed.status !== 'forgotten') {
-          continue;
-        }
-        tombstones.set(parsed.id, {
-          id: parsed.id,
-          status: parsed.status,
-          invalidAt: parsed.invalidAt,
-          ...(typeof parsed.supersededBy === 'string' && parsed.supersededBy.length > 0
-            ? { supersededBy: parsed.supersededBy }
-            : {})
-        });
-      } catch {
-        // Ignore truncated/corrupt trailing journal lines without discarding prior tombstones.
+        throw new MemoryStoreIntegrityError(
+          'TOMBSTONE_JOURNAL_CORRUPT',
+          `Corrupt interior tombstone entry at line ${i + 1} in "${this.tombstonePath}".`,
+          { cause: err }
+        );
       }
+      if (!isValidDurableTombstone(parsed)) {
+        if (isFinalUnterminatedLine) {
+          console.warn(
+            `[HyperSABMemory :: SqliteStore] Ignoring invalid trailing tombstone entry in ${this.tombstonePath}.`
+          );
+          continue;
+        }
+        throw new MemoryStoreIntegrityError(
+          'TOMBSTONE_JOURNAL_CORRUPT',
+          `Malformed interior tombstone entry at line ${i + 1} in "${this.tombstonePath}".`
+        );
+      }
+      const existing = tombstones.get(parsed.id);
+      if (existing?.status === 'forgotten' && parsed.status !== 'forgotten') {
+        continue;
+      }
+      tombstones.set(parsed.id, {
+        id: parsed.id,
+        status: parsed.status,
+        invalidAt: parsed.invalidAt,
+        ...(typeof parsed.supersededBy === 'string' && parsed.supersededBy.length > 0
+          ? { supersededBy: parsed.supersededBy }
+          : {})
+      });
     }
     return tombstones;
   }
@@ -135,8 +184,70 @@ export class SqliteStore {
 
   private appendTombstones(entries: DurableTombstone[]): void {
     if (entries.length === 0) return;
-    const lines = entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
-    fs.appendFileSync(this.tombstonePath, lines, 'utf-8');
+    let prefix = '';
+    const existingBuf = this.readTombstonesRaw();
+    if (existingBuf && existingBuf.length > 0 && existingBuf[existingBuf.length - 1] !== 0x0a) {
+      const lastNl = existingBuf.lastIndexOf(0x0a);
+      const tail = existingBuf.subarray(lastNl + 1).toString('utf-8').trim();
+      if (tail.length > 0) {
+        let validTail = false;
+        try {
+          validTail = isValidDurableTombstone(JSON.parse(tail));
+        } catch {
+          validTail = false;
+        }
+        if (validTail) {
+          prefix = '\n';
+        } else {
+          // Discard only the uncommitted truncated trailing fragment before appending.
+          fs.truncateSync(this.tombstonePath, lastNl + 1);
+        }
+      }
+    }
+    const lines = prefix + entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n';
+    const fd = fs.openSync(this.tombstonePath, 'a');
+    try {
+      fs.writeSync(fd, lines, undefined, 'utf-8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private appendTombstonesSafely(entries: DurableTombstone[], removeBackupOnFail: boolean): void {
+    try {
+      this.appendTombstones(entries);
+    } catch (err) {
+      if (removeBackupOnFail) {
+        this.removeStaleBackup();
+      }
+      throw new MemoryStoreIntegrityError(
+        'TOMBSTONE_JOURNAL_WRITE_FAILED',
+        `Failed to append durable invalidation journal "${this.tombstonePath}": ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
+      );
+    }
+  }
+
+  private reconcileTombstonesUnderLock(): void {
+    const tombstones = this.parseTombstones(this.readTombstonesRaw());
+    const missing: DurableTombstone[] = [];
+    for (const rec of this.memoryMap.values()) {
+      if (rec.status !== 'forgotten' && rec.status !== 'superseded') continue;
+      const recorded = tombstones.get(rec.id);
+      if (recorded?.status === 'forgotten') continue;
+      if (recorded?.status === 'superseded' && rec.status === 'superseded') continue;
+      const supersededByTag = rec.tags?.find((t) => t.startsWith('superseded-by:'));
+      missing.push({
+        id: rec.id,
+        status: rec.status,
+        invalidAt: rec.invalidAt ?? rec.timestamp,
+        ...(supersededByTag ? { supersededBy: supersededByTag.slice('superseded-by:'.length) } : {})
+      });
+    }
+    if (missing.length > 0) {
+      this.appendTombstonesSafely(missing, false);
+    }
   }
 
   private loadStore(warnWhenMissing: boolean = true): void {
@@ -191,17 +302,20 @@ export class SqliteStore {
       for (const record of data) {
         this.memoryMap.set(record.id, record);
       }
+      this.applyTombstones(tombstoneBuf);
       this.loadedFile = file;
       this.loadedBuffer = rawBuf;
       this.loadedTombstonesBuffer = tombstoneBuf;
-      this.applyTombstones(tombstoneBuf);
       return true;
-    } catch {
+    } catch (err) {
+      if (err instanceof MemoryStoreIntegrityError) {
+        throw err;
+      }
       return false;
     }
   }
 
-  private writeRecords(records: Iterable<MemoryRecord>): void {
+  private writePrimary(records: Iterable<MemoryRecord>): void {
     let payload: string | undefined;
     try {
       const arrayData = Array.from(records);
@@ -212,22 +326,33 @@ export class SqliteStore {
       this.loadedBuffer = undefined;
       this.loadedTombstonesBuffer = undefined;
       this.cachedActive = undefined;
-
-      try {
-        fs.copyFileSync(this.storagePath, `${this.storagePath}.bak`);
-      } catch {
-        // Mirror failure is non-fatal, but remove any stale .bak so it cannot resurrect old state.
-        try {
-          fs.rmSync(`${this.storagePath}.bak`, { force: true });
-        } catch {
-          // Best-effort stale mirror cleanup.
-        }
-      }
     } catch (err) {
       this.failedTemporaryContents = payload;
       console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
       throw err;
     }
+  }
+
+  private removeStaleBackup(): void {
+    try {
+      fs.rmSync(`${this.storagePath}.bak`, { force: true });
+    } catch {
+      // Best-effort stale mirror cleanup.
+    }
+  }
+
+  private updateBackup(): void {
+    try {
+      fs.copyFileSync(this.storagePath, `${this.storagePath}.bak`);
+    } catch {
+      // Mirror failure is non-fatal, but remove any stale .bak so it cannot resurrect old state.
+      this.removeStaleBackup();
+    }
+  }
+
+  private writeRecords(records: Iterable<MemoryRecord>): void {
+    this.writePrimary(records);
+    this.updateBackup();
   }
 
   public saveStore(): void {
@@ -240,6 +365,9 @@ export class SqliteStore {
   public set(record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string }): MemoryRecord {
     return withFileLock(this.lockPath, () => {
       this.loadStore(false);
+      if (fs.existsSync(this.tombstonePath)) {
+        this.reconcileTombstonesUnderLock();
+      }
       return this.applySetUnderLock(record);
     });
   }
@@ -295,8 +423,10 @@ export class SqliteStore {
         });
       }
 
-      this.writeRecords(nextRecords.values());
-      this.appendTombstones(supersededEntries);
+      this.reconcileTombstonesUnderLock();
+      this.writePrimary(nextRecords.values());
+      this.appendTombstonesSafely(supersededEntries, true);
+      this.updateBackup();
       this.memoryMap = nextRecords;
       return incoming;
     });
@@ -334,9 +464,10 @@ export class SqliteStore {
       this.loadStore(false);
       const existing = this.memoryMap.get(id);
       if (!existing) return undefined;
+      this.reconcileTombstonesUnderLock();
       const invalidAt = new Date().toISOString();
       // Append durable tombstone before rewriting primary/.bak so forgetting fails closed on mirror or write errors.
-      this.appendTombstones([{ id: existing.id, status: 'forgotten', invalidAt }]);
+      this.appendTombstonesSafely([{ id: existing.id, status: 'forgotten', invalidAt }], false);
       return this.applySetUnderLock({
         ...existing,
         status: 'forgotten',
@@ -350,16 +481,23 @@ export class SqliteStore {
       this.loadStore(false);
       const existing = this.memoryMap.get(id);
       if (!existing) return undefined;
+      this.reconcileTombstonesUnderLock();
       const invalidAt = new Date().toISOString();
-      const updated = this.applySetUnderLock({
+      const nextRecords = new Map(this.memoryMap);
+      const updated: MemoryRecord = {
         ...existing,
         status: 'superseded',
         invalidAt,
         tags: [...(existing.tags ?? []), `superseded-by:${successorId}`]
-      });
-      this.appendTombstones([
-        { id: existing.id, status: 'superseded', invalidAt, supersededBy: successorId }
-      ]);
+      };
+      nextRecords.set(existing.id, updated);
+      this.writePrimary(nextRecords.values());
+      this.appendTombstonesSafely(
+        [{ id: existing.id, status: 'superseded', invalidAt, supersededBy: successorId }],
+        true
+      );
+      this.updateBackup();
+      this.memoryMap = nextRecords;
       return updated;
     });
   }
