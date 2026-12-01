@@ -113,7 +113,7 @@ describe('frictionless intelligence integration', () => {
     })).toThrow(/--selection must be/);
     const afterInvalid = ledger.get(created.id)!;
     expect(afterInvalid.state).toBe('ready');
-    expect(afterInvalid.owner).toBeNull();
+    expect(afterInvalid.owner).toBeUndefined();
     expect(afterInvalid.revision).toBe(2);
 
     // 5. Valid resumeTask with --adaptive --selection git acquires lease and returns ranked view
@@ -138,7 +138,7 @@ describe('frictionless intelligence integration', () => {
       release: true
     }, { selector: created.id, agent: 'agent-b', revision: 3 });
     expect(structured.task.state).toBe('ready');
-    expect(structured.task.owner).toBeNull();
+    expect(structured.task.owner).toBeUndefined();
     expect(structured.task.revision).toBe(4);
   });
 
