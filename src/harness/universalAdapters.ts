@@ -66,11 +66,16 @@ const START = '<!-- HYPERSABMEMORY:START -->';
 const END = '<!-- HYPERSABMEMORY:END -->';
 
 const PROTOCOL = `# HyperSABMemory AI Agent Harness Protocol
-- **State Harness**: Keep context headers under 1500 tokens. Read Memory.md on session start.
+- **Selective Use**: Only create tasks for interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches — skip task creation for trivial single-turn edits.
+- **State Harness**: Keep context headers under 1500 tokens. Read Memory.md only when starting multi-session work.
 - **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`hypersabmemory watch\` to enable them or \`hypersabmemory checkpoint\` for manual checkpoints.
-- **Task Workflows**: Use \`hypersabmemory task list|start|show|resume|checkpoint|release\` (or \`hypersabmemory_task_context\`) for multi-step handoffs cleanly.
+- **MCP-First Task Lifecycle** (preferred when MCP tools are available):
+  1. Restore: \`hypersabmemory_task_context({ compact: true })\` (or \`{ adaptive: true, focus, includeExperience }\`).
+  2. Start+claim atomically: \`hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })\`.
+  3. Checkpoint/handoff/complete atomically: \`hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", ... })\`.
+- **CLI Fallback** (terminal-only agents): \`task start "<goal>" --source <path> --agent <id>\`, \`task show --adaptive [--focus "..."] [--include-experience]\`, \`task resume --adaptive --agent <id>\`, \`task checkpoint --input <file|-> --agent <id>\`.
 `;
 
 const DEFAULT_CURSOR_MDC_HEADER = `---

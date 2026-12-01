@@ -385,7 +385,7 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_create',
-    description: 'Create a durable task capsule from an explicit goal, constraints, acceptance criteria, and existing project source paths. No transcripts are stored.',
+    description: 'Create a durable task capsule from an explicit goal, constraints, acceptance criteria, and existing project source paths. Supply optional agentId (and optional leaseMinutes) to create and claim atomically in one operation, and optional rejectDuplicateGoal: true to fail closed on an unfinished duplicate goal. No transcripts are stored.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -393,7 +393,10 @@ export const TASK_TOOLS: Tool[] = [
         constraints: textList,
         acceptanceCriteria: { ...textList, minItems: 1 },
         sourceRefs: textList,
-        nextAction: text
+        nextAction: text,
+        agentId: nonemptyText,
+        leaseMinutes: { type: 'number', exclusiveMinimum: 0, maximum: 1440 },
+        rejectDuplicateGoal: { type: 'boolean' }
       },
       required: ['goal', 'acceptanceCriteria'],
       additionalProperties: false
@@ -417,7 +420,7 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_checkpoint',
-    description: 'Checkpoint owned work using the expected task revision. Stale revisions fail visibly. reported_complete requires local evidence paths and agent-reported check results; it is not independent verification. sourcePaths explicitly rebaselines sources after rereading them.',
+    description: 'Checkpoint owned work using the expected task revision. Stale revisions fail visibly. Set release: true to checkpoint and release the lease atomically in one operation. reported_complete requires local evidence paths and agent-reported check results; it is not independent verification. sourcePaths explicitly rebaselines sources after rereading them.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -426,6 +429,7 @@ export const TASK_TOOLS: Tool[] = [
         expectedRevision: { type: 'integer', minimum: 0 },
         leaseGeneration: { type: 'integer', minimum: 1 },
         state: { type: 'string', enum: ['claimed', 'blocked', 'reported_complete'] },
+        release: { type: 'boolean' },
         ...progressProperties
       },
       required: ['taskId', 'agentId', 'expectedRevision', 'leaseGeneration'],
@@ -574,13 +578,30 @@ export function executeTaskTool(
       return result({ sources: discoverProjectSources(workspaceDir) });
     }
     if (name === 'hypersabmemory_task_create') {
-      return result(taskMetadata(ledger.create({
+      const createAgentId = stringArg(args, 'agentId');
+      const leaseMinutes = args.leaseMinutes;
+      if (leaseMinutes !== undefined) {
+        if (!createAgentId) throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes requires agentId');
+        if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) {
+          throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes must be a positive finite number no greater than 1440');
+        }
+      }
+      const rejectDuplicateGoal = args.rejectDuplicateGoal;
+      if (rejectDuplicateGoal !== undefined && typeof rejectDuplicateGoal !== 'boolean') {
+        throw new TaskError('INVALID_ARGUMENT', 'rejectDuplicateGoal must be a boolean');
+      }
+      const baseCreate = {
         goal: stringArg(args, 'goal', true)!,
         acceptanceCriteria: listArg(args, 'acceptanceCriteria', true)!,
         constraints: listArg(args, 'constraints'),
         sourceRefs: listArg(args, 'sourceRefs'),
-        nextAction: stringArg(args, 'nextAction')
-      })));
+        nextAction: stringArg(args, 'nextAction'),
+        ...(rejectDuplicateGoal !== undefined ? { rejectDuplicateGoal } : {})
+      };
+      const created = createAgentId
+        ? ledger.createAndClaim({ ...baseCreate, agentId: createAgentId, leaseMinutes })
+        : ledger.create(baseCreate);
+      return result(taskMetadata(created));
     }
     if (name === 'hypersabmemory_task_context') {
       const requestedTaskId = stringArg(args, 'taskId', false);
@@ -671,7 +692,11 @@ export function executeTaskTool(
     if (state !== undefined && !['claimed', 'blocked', 'reported_complete'].includes(state)) {
       throw new TaskError('INVALID_ARGUMENT', 'invalid checkpoint state');
     }
-    return result(taskMetadata(ledger.checkpoint({
+    const release = args.release;
+    if (release !== undefined && typeof release !== 'boolean') {
+      throw new TaskError('INVALID_ARGUMENT', 'release must be a boolean');
+    }
+    const checkpointInput = {
       taskId,
       agentId,
       expectedRevision,
@@ -686,7 +711,11 @@ export function executeTaskTool(
       nextAction: stringArg(args, 'nextAction'),
       checks: listArg(args, 'checks'),
       sourcePaths: listArg(args, 'sourcePaths')
-    })));
+    };
+    const updated = release === true
+      ? ledger.checkpointAndRelease(checkpointInput)
+      : ledger.checkpoint(checkpointInput);
+    return result(taskMetadata(updated));
   } catch (error) {
     if (error instanceof TaskError) {
       const { currentTask: _currentTask, ...details } = error.details;

@@ -17,6 +17,7 @@ import {
   restoreTaskContext,
   type RestoredTaskContext
 } from '../harness/taskContext.js';
+import { executeTaskTool } from '../mcp/taskTools.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 
 export class TaskWorkflowError extends Error {
@@ -69,10 +70,17 @@ export interface StartTaskResult {
   usedDefaultAcceptance: boolean;
 }
 
+export interface AdaptiveContextOptions {
+  adaptive?: boolean;
+  focus?: string;
+  includeExperience?: boolean;
+}
+
 export interface ShowTaskResult {
   task: TaskRecord;
   shortId: string;
   context: RestoredTaskContext;
+  adaptive?: Record<string, unknown>;
 }
 
 export interface CheckpointTaskWorkflowInput {
@@ -105,7 +113,7 @@ export interface CheckpointTaskWorkflowResult {
   rememberedDecisions: string[];
 }
 
-export interface ResumeTaskInput {
+export interface ResumeTaskInput extends AdaptiveContextOptions {
   agent?: string;
   leaseMinutes?: number;
 }
@@ -114,6 +122,7 @@ export interface ResumeTaskResult {
   task: TaskRecord;
   shortId: string;
   context: RestoredTaskContext;
+  adaptive?: Record<string, unknown>;
   agentId: string;
   agentIdGenerated: boolean;
   action: 'acquired' | 'renewed';
@@ -385,13 +394,58 @@ export function listTasks(workspaceDir: string, options: { all?: boolean; state?
   });
 }
 
-export function showTask(workspaceDir: string, selector?: string): ShowTaskResult {
+function validateAdaptiveOptions(options: AdaptiveContextOptions): void {
+  if (options.focus !== undefined) {
+    if (!options.adaptive) {
+      throw new TaskWorkflowError('INVALID_INPUT', '--focus requires --adaptive.');
+    }
+    if (options.focus.length > 512) {
+      throw new TaskWorkflowError('INVALID_INPUT', '--focus must be at most 512 characters.');
+    }
+  }
+  if (options.includeExperience && !options.adaptive) {
+    throw new TaskWorkflowError('INVALID_INPUT', '--include-experience requires --adaptive.');
+  }
+}
+
+function loadAdaptiveTaskView(
+  workspaceDir: string,
+  ledger: TaskLedger,
+  task: TaskRecord,
+  options: AdaptiveContextOptions
+): Record<string, unknown> | undefined {
+  if (!options.adaptive) return undefined;
+  const focus = options.focus?.trim();
+  const res = executeTaskTool(workspaceDir, ledger, 'hypersabmemory_task_context', {
+    taskId: task.id,
+    adaptive: true,
+    ...(focus ? { focus } : {}),
+    ...(options.includeExperience ? { includeExperience: true } : {})
+  });
+  if (!res || res.isError) {
+    const errPayload = res?.structuredContent?.error as { code?: string; message?: string } | undefined;
+    throw new TaskWorkflowError(
+      errPayload?.code || 'ADAPTIVE_CONTEXT_FAILED',
+      errPayload?.message || 'Failed to build adaptive task context.'
+    );
+  }
+  return res.structuredContent;
+}
+
+export function showTask(
+  workspaceDir: string,
+  selector?: string,
+  options: AdaptiveContextOptions = {}
+): ShowTaskResult {
+  validateAdaptiveOptions(options);
   const ledger = new TaskLedger(workspaceDir);
   const task = resolveTask(ledger, selector);
+  const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, task, options);
   return {
     task,
     shortId: shortTaskId(task.id),
-    context: restoreTaskContext(workspaceDir, task)
+    context: restoreTaskContext(workspaceDir, task),
+    ...(adaptive ? { adaptive } : {})
   };
 }
 
@@ -586,6 +640,7 @@ export function checkpointTask(
 
 export function resumeTask(workspaceDir: string, selector?: string, input: ResumeTaskInput = {}): ResumeTaskResult {
   validateLeaseMinutes(input.leaseMinutes);
+  validateAdaptiveOptions(input);
   const ledger = new TaskLedger(workspaceDir);
   const current = resolveTask(ledger, selector);
   const identity = resolveAgentIdentity(input.agent);
@@ -608,10 +663,13 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
         leaseMinutes: input.leaseMinutes
       });
 
+  const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, updated, input);
+
   return {
     task: updated,
     shortId: shortTaskId(updated.id),
     context: restoreTaskContext(workspaceDir, updated),
+    ...(adaptive ? { adaptive } : {}),
     agentId,
     agentIdGenerated: identity.generated,
     action: isSameOwnerActive ? 'renewed' : 'acquired',

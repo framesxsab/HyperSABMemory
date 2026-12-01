@@ -94,6 +94,46 @@ function printFreshnessAndWarnings(
   }
 }
 
+function printAdaptiveView(adaptive: Record<string, unknown> | undefined): void {
+  if (!adaptive) return;
+  console.log(picocolors.cyan('\n  --- Adaptive Context (opt-in) ---'));
+  if (typeof adaptive.status === 'string') {
+    console.log(picocolors.yellow(`  Status: ${adaptive.status}`));
+    return;
+  }
+  const git = adaptive.git as { branch?: string | null; status?: string } | undefined;
+  if (git) {
+    console.log(`  Git: ${git.status ?? 'unknown'}${git.branch ? ` (branch: ${git.branch})` : ''}`);
+  }
+  const sources = Array.isArray(adaptive.sources)
+    ? adaptive.sources as Array<{ path?: string; role?: string; freshness?: string; reasons?: string[] }>
+    : [];
+  if (sources.length > 0) {
+    console.log(picocolors.cyan('  Ranked sources:'));
+    for (const s of sources) {
+      const reasons = Array.isArray(s.reasons) ? s.reasons.join(', ') : '';
+      console.log(`    - ${s.path} [${s.role ?? 'other'} | ${s.freshness ?? 'unknown'}]${reasons ? ` (${reasons})` : ''}`);
+    }
+  }
+  if (typeof adaptive.omittedSources === 'number' && adaptive.omittedSources > 0) {
+    console.log(picocolors.gray(`  (+${adaptive.omittedSources} lower-ranked/omitted source(s))`));
+  }
+  const exp = adaptive.experience as Record<string, unknown> | undefined;
+  if (exp) {
+    console.log(picocolors.cyan(`  Experience (${exp.status ?? 'unknown'}):`));
+    if (exp.status === 'current') {
+      console.log(`    ${exp.intent} / ${exp.approach} -> ${exp.outcome} (next: ${exp.nextAction}; ${exp.attribution})`);
+    } else {
+      console.log(`    ${exp.path ?? '(experience sidecar)'}`);
+    }
+  }
+  const mem = adaptive.relatedMemory as { category?: string; statement?: string; freshness?: string } | undefined;
+  if (mem?.statement) {
+    console.log(picocolors.cyan(`  Related memory [${mem.category ?? 'note'}, ${mem.freshness ?? 'statement_unverified'}]:`));
+    console.log(`    ${mem.statement}`);
+  }
+}
+
 export function registerTaskCommands(program: Command): void {
   const taskCmd = program
     .command('task')
@@ -207,10 +247,23 @@ export function registerTaskCommands(program: Command): void {
     .description('Inspect task details, lease status, source freshness, and warnings (read-only)')
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
     .option('--capsule', 'Include full compact task capsule text', false)
+    .option('--adaptive', 'Include opt-in adaptive ranked context projection (read-only)', false)
+    .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
+    .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
-    .action((id: string | undefined, options: { capsule?: boolean; json?: boolean }) => {
+    .action((id: string | undefined, options: {
+      capsule?: boolean;
+      adaptive?: boolean;
+      focus?: string;
+      includeExperience?: boolean;
+      json?: boolean;
+    }) => {
       try {
-        const result = showTask(process.cwd(), id);
+        const result = showTask(process.cwd(), id, {
+          adaptive: options.adaptive === true,
+          focus: options.focus,
+          includeExperience: options.includeExperience === true
+        });
         if (options.json) {
           console.log(JSON.stringify({ ok: true, ...result }, null, 2));
           return;
@@ -233,6 +286,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.cyan('\n  --- Capsule ---'));
           console.log(c.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
         }
+        printAdaptiveView(result.adaptive);
         console.log('');
       } catch (err) {
         handleFailure(err, id, options.json);
@@ -349,18 +403,27 @@ export function registerTaskCommands(program: Command): void {
     .option('--agent <id>', 'Agent ID claiming/renewing the task (defaults to HYPERSABMEMORY_AGENT or a unique session ID)')
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--capsule', 'Print compact capsule text on resume', false)
+    .option('--adaptive', 'Include opt-in adaptive ranked context projection', false)
+    .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
+    .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       agent?: string;
       lease: string;
       capsule?: boolean;
+      adaptive?: boolean;
+      focus?: string;
+      includeExperience?: boolean;
       json?: boolean;
     }) => {
       try {
         const leaseMinutes = parseLeaseMinutes(options.lease);
         const result = resumeTask(process.cwd(), id, {
           agent: options.agent,
-          leaseMinutes
+          leaseMinutes,
+          adaptive: options.adaptive === true,
+          focus: options.focus,
+          includeExperience: options.includeExperience === true
         });
         if (options.json) {
           console.log(JSON.stringify({ ok: true, ...result }, null, 2));
@@ -379,6 +442,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.cyan('\n  --- Capsule ---'));
           console.log(result.context.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
         }
+        printAdaptiveView(result.adaptive);
       } catch (err) {
         handleFailure(err, id, options.json);
       }

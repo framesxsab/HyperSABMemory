@@ -2,11 +2,34 @@
 
 HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
 
-Periodic Git auto-commits are **off by default**. No cloud service, telemetry, or mandatory IDE hooks are required.
+Periodic Git auto-commits are **off by default**. No cloud service, telemetry, mandatory global configuration, automatic conversation capture, or background processes are required.
+
+## When to Use vs. Skip Tasks
+
+Use HyperSABMemory task workflows when work genuinely benefits from persistent engineering context:
+- Interrupted multi-step engineering work or multi-session migrations.
+- Cross-agent handoffs (e.g., Codex -> Antigravity / Cursor / Claude Code).
+- Non-obvious architectural decisions, constraints, or prior unsuccessful approaches.
+
+**Skip task creation** for trivial single-turn edits where ordinary git diff and test output are sufficient.
 
 ---
 
-## 1. Six Daily Task Commands
+## 0. MCP-First Lifecycle (Recommended for MCP-Capable Agents)
+
+When your agent client has HyperSABMemory MCP wired (Antigravity, Codex CLI, Cursor, Claude Code, VS Code), prefer structured MCP tools over shell commands to avoid shell quoting issues and per-command approval friction:
+1. **Recover**: `hypersabmemory_task_context({ compact: true })` (or `{ adaptive: true, focus, includeExperience }`).
+2. **Start + claim atomically**: `hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })`.
+3. **Checkpoint + release / complete atomically**: `hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", evidencePaths, checks, ... })`.
+
+Setup for supported clients (non-destructive, workspace-local):
+- **IDE / MCP clients**: `npx hypersabmemory setup --mcp-only` (or `npx hypersabmemory connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+- **Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
+- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`).
+
+---
+
+## 1. Six Daily Task Commands (Terminal CLI Fallback)
 
 Every `task` command operates directly on `.hypersabmemory/tasks.json` via `TaskLedger` and `restoreTaskContext` — never creating a second ledger and never bypassing lease ownership or revision checks.
 
@@ -14,9 +37,9 @@ Every `task` command operates directly on `.hypersabmemory/tasks.json` via `Task
 |---|---|---|
 | `hypersabmemory task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step (`--acceptance` also accepted; duplicate unfinished goals fail closed unless `--allow-duplicate`) | Combines `create` + `claim`, supplies safe default acceptance criteria if omitted, prints PowerShell + bash `HYPERSABMEMORY_AGENT` reuse hint |
 | `hypersabmemory task list [--all]` | List active tasks, owners, lease state, and stale file alerts | Replaces raw `.hypersabmemory/tasks.json` inspection |
-| `hypersabmemory task show [id]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, and capsule | Auto-resolves when 1 active task exists or by short prefix (`task_xxxxxxxx`) |
+| `hypersabmemory task show [id] [--adaptive] [--focus "..."] [--include-experience]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, capsule, or opt-in adaptive ranking (read-only) | Auto-resolves when 1 active task exists or by short prefix (`task_xxxxxxxx`); no custom bridge script needed |
 | `hypersabmemory task checkpoint [id] --input <file\|->` (or individual flags) | Record progress, decisions, checks, source/evidence hashes, and optionally `release: true` or `complete: true` | Replaces lengthy multi-flag shell commands with one bounded (`<= 64 KiB`) workspace-local JSON file or stdin document; rejects unknown fields and preserves revision/lease fencing |
-| `hypersabmemory task resume [id] [--agent <name>]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts with the exact release command (never takes over active leases implicitly) |
+| `hypersabmemory task resume [id] [--agent <name>] [--adaptive]` | Acquire an unclaimed/expired task or renew your own active lease (optionally printing adaptive context) | Fails closed on active lease conflicts with the exact release command (never takes over active leases implicitly) |
 | `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release with `--revision <n>` fencing and actionable `PARTIAL_RELEASE_FAILURE` recovery |
 
 ### Structured Checkpoint Input (`--input <file|->`)

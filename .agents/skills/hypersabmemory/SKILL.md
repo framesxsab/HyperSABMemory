@@ -1,28 +1,33 @@
 ---
 name: hypersabmemory
-description: Discover existing project scope, coordinate local agent tasks through MCP, and checkpoint evidence-backed state before handoff or context compaction.
+description: Discover existing project scope, coordinate local agent tasks through MCP (or CLI fallback), and checkpoint evidence-backed state for interrupted, cross-agent, or constraint-heavy engineering work.
 ---
 # HyperSABMemory AI Agent Harness Protocol
-- **State Harness**: Keep context headers under 1500 tokens. Read Memory.md on session start.
-- **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
+- **Selective Use**: Use task tracking when work genuinely benefits from durable context — interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches. Do **not** create tasks for trivial single-turn edits.
+- **State Harness**: Keep context headers under 1500 tokens and task capsules under 600 tokens.
+- **Structural Knowledge**: Query the structural knowledge graph (`graph.json`) before writing new modules; re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
-- **Auto-Commit Safety**: Work is auto-checkpointed every 3-5m under configured git author.
+- **Checkpoint Safety**: Periodic auto-checkpoints are off by default (no mandatory global hooks, background daemons, or automatic conversation capture).
 
-## Scope and task workflow
+## MCP-First Task Lifecycle (Preferred for MCP-Capable Agents)
 
-1. When resuming unfinished work or checking prior session decisions, call `hypersabmemory_task_context({ "compact": true })` (or `hypersabmemory_task_context({})`) first. Omitting `taskId` automatically restores the sole active task, its next action, verified source decisions/rationales, linked constraints, task-linked active memories, and source SHA-256 freshness in one call without reading `.hypersabmemory/tasks.json`. Only call `hypersabmemory_query_evidence` if you need an additional repository-wide search outside the restored task sources. When starting a brand-new project scope with no active task, discover scope with `hypersabmemory_scope_sources`; read relevant current instructions, PRD, architecture, rules, README, and source files. Keep those documents authoritative. Do not create a duplicate scope document. Record conflicts, missing information, and assumptions explicitly rather than resolving them by guesswork.
-2. Create a task with `hypersabmemory_task_create`: capture the user goal, explicit constraints, acceptance criteria, and relevant workspace-relative `sourceRefs` paths. Source hashes are captured locally. A missing source is unverified evidence, never a known fact.
-3. Choose one stable `agentId` for this worker and reuse it across claims, checkpoints, and handoffs. Claim with `hypersabmemory_task_claim` before working. Renew the ten-minute lease while active. Use the existing `hypersabmemory_claim_task` separately for file locks; its file-lock meaning is unchanged.
-4. Checkpoint meaningful milestones with `hypersabmemory_task_checkpoint`, supplying the expected task revision and lease generation from the claim, concise decisions, completed work, evidence paths, reported checks, blockers, and the next action. Supply the same generation when renewing or releasing. A conflict requires reading the current task and reconciling; never silently overwrite another worker's checkpoint.
-5. Before handing off or expected context compaction, checkpoint the latest task state and keep its task ID available. Store compact task state and references only; do not save conversations or full tool transcripts.
-6. Restore with `hypersabmemory_task_context({ "compact": true })` (or pass `taskId` / an >= 8-character prefix when multiple tasks are active). Inspect source/evidence freshness metadata. Re-read changed or implementation-target sources, locate missing files, and treat recorded decisions as historical/unverified until supported by current evidence. Refresh recorded source paths only in an explicit checkpoint after re-reading them.
-7. Validate the acceptance criteria using real commands. Supply workspace-relative `evidencePaths` and concise `checks` when reporting completion. `reported_complete` means the agent reported completion; HyperSABMemory does not independently verify those claims. Resolve recorded contradictions and unsupported assumptions before relying on them.
-8. Release a claim for controlled handoff, or let an abandoned lease expire. Another worker claims and restores the same durable task instead of recreating its scope from memory.
+Prefer structured MCP tool calls over shell CLI commands to avoid shell-quoting errors and command-approval friction:
 
-## Context budgets and evidence
+1. **Recover context**: Call `hypersabmemory_task_context({ "compact": true })` (omitting `taskId` auto-restores the sole active task). Pass `{ "adaptive": true, "focus": "...", "includeExperience": true }` only when ranked source prioritization or a bounded attempt report is needed.
+2. **Start + claim atomically (1 call)**: Call `hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, nextAction, agentId, rejectDuplicateGoal: true })` to create and claim at `revision: 1`, `leaseGeneration: 1` without a second claim call.
+3. **Checkpoint / release / complete atomically (1 call)**: Call `hypersabmemory_task_checkpoint` with `taskId`, `agentId`, `expectedRevision`, `leaseGeneration`, and updates. Set `release: true` to checkpoint and hand off in one call, or `state: "reported_complete"` with `evidencePaths` and `checks` to finish.
+4. **Claim / renew / release existing tasks**: Call `hypersabmemory_task_claim({ taskId, agentId, action: "acquire" | "renew" | "release", leaseGeneration })` with a stable `agentId`.
+5. **Deterministic claim verification**: Call `hypersabmemory_task_grounded_query({ taskId, query })` for source-backed cross-file constraints; use `hypersabmemory_scope_sources` when starting in an unfamiliar repo.
 
-- The task capsule is capped at 600 estimated tokens, independently of the existing 1,500-token context-header default. If essential state does not fit, shorten the supplied wording or use compact evidence references; do not discard acceptance criteria or critical constraints.
-- Context recovery returns source paths, hashes, freshness, and unresolved issues. Read the referenced files on demand instead of dumping the codebase into every prompt.
-- Explicit conflicts/assumptions are recorded by agents. Hash checks detect byte changes, including same-size rewrites; they do not prove that prose is semantically correct or that a test result is truthful.
-- Coordination is local to this shared workspace. Existing IDEs run their own agents; HyperSABMemory supplies scope, ownership, and recovery state.
-- Task ledger locks fail closed after a writer crash; confirm that no writer is active before manually recovering an abandoned lock.
+## Terminal CLI Fallback (When MCP Is Unavailable)
+
+- `hypersabmemory task start "<goal>" --accept "<criterion>" --source <path> --agent <id>`
+- `hypersabmemory task show --adaptive [--focus "<text>"] [--include-experience]` (read-only)
+- `hypersabmemory task resume --agent <id> [--capsule] [--adaptive]`
+- `hypersabmemory task checkpoint --input <workspace-file|-> --agent <id>` (supports `"release": true` or `"complete": true` in one JSON document)
+
+## Context Budgets & Honest Evidence
+
+- Task capsules are capped at `600` estimated tokens; context headers at `1500`.
+- `checks` and `reported_complete` are always **agent-reported**, not independent verification. Hash checks detect byte changes (including same-size rewrites), and stale/missing sources must be re-read and explicitly re-pinned via `sourcePaths`.
+- On `TASK_COMMIT_UNCERTAIN`, re-read the authoritative task revision via `hypersabmemory_task_context` (or `task show`) before retrying.
