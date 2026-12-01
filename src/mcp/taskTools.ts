@@ -448,10 +448,10 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_context',
-    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set compact: true for a non-duplicative handoff projection. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. includeExperience also opts into a separate bounded attempt report. Returns the task snapshot, next action, source-verified decision/rationale evidence, cross-file linked constraints, task-linked active memories, source SHA-256 freshness, warnings, and verification limitations.',
+    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set compact: true for a non-duplicative handoff projection. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns the task snapshot, next action, source-verified decision/rationale evidence, cross-file linked constraints, task-linked active memories, source SHA-256 freshness, warnings, and verification limitations.',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
       required: [],
       additionalProperties: false
     }
@@ -610,6 +610,10 @@ export function executeTaskTool(
         throw new TaskError('INVALID_ARGUMENT', 'compact must be a boolean');
       }
       const adaptive = args.adaptive;
+      const selection = args.selection;
+      if (selection !== undefined && (adaptive !== true || (selection !== 'lightweight' && selection !== 'git'))) {
+        throw new TaskError('INVALID_ARGUMENT', 'selection must be lightweight or git and requires adaptive: true');
+      }
       const includeExperience = args.includeExperience;
       if (includeExperience !== undefined && (typeof includeExperience !== 'boolean' || adaptive !== true)) {
         throw new TaskError('INVALID_ARGUMENT', 'includeExperience must be a boolean and requires adaptive: true');
@@ -622,7 +626,8 @@ export function executeTaskTool(
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
         return result(adaptiveTaskContext(workspaceDir, task, focus ?? '',
-          current => collectTaskMemories(workspaceDir, current), includeExperience === true), false, true);
+          current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
+          { selection }), false, true);
       }
       return result(taskAnswerBundle(workspaceDir, task, Boolean(compact)), false, Boolean(compact));
     }
