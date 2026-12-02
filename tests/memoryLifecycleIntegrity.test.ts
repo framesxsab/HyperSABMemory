@@ -486,14 +486,26 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     // Stale lock left by SIGKILL fails closed until explicit operator recovery.
     expect(() => new SqliteStore(dir).forget('old')).toThrowError(LockAcquireError);
 
-    // Even with stale .bak and corrupt primary, earlier acknowledged 'acknowledged' remains suppressed.
+    // With stale .bak and corrupt primary while dead writer's lock is still held, fallback recovery
+    // MUST fail closed instead of reading .bak without exclusive lock ownership.
     fs.writeFileSync(path.join(dir, 'memory_store.json.bak'), staleBak);
     fs.writeFileSync(path.join(dir, 'memory_store.json'), '{unreadable primary', 'utf-8');
+    let fallbackBeforeRecoveryErr: unknown;
+    try {
+      new SqliteStore(dir);
+    } catch (err) {
+      fallbackBeforeRecoveryErr = err;
+    }
+    expect(fallbackBeforeRecoveryErr).toBeInstanceOf(MemoryStoreIntegrityError);
+    expect((fallbackBeforeRecoveryErr as MemoryStoreIntegrityError).code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+    expect((fallbackBeforeRecoveryErr as MemoryStoreIntegrityError).outcome).toBe('uncertain');
+    expect((fallbackBeforeRecoveryErr as MemoryStoreIntegrityError).reason).toBe('stale_dead_owner');
+
+    // Explicitly recover dead lock: now fallback acquires lock, verifies no pending marker, suppresses
+    // earlier acknowledged 'acknowledged', and forget('old') cleanly truncates the 12-byte partial tail.
+    expect(recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered).toBe(true);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     expect(new SqliteStore(dir).getActive().map((r) => r.id)).toEqual(['old']);
-
-    // Explicitly recover dead lock and complete forget('old'): partial 12-byte tail is cleanly truncated while keeping 'acknowledged'.
-    expect(recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered).toBe(true);
     new SqliteStore(dir).forget('old');
     expect(new SqliteStore(dir).getActive()).toEqual([]);
     const durableIds = fs
@@ -1008,6 +1020,374 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         status?: string;
       }>;
       expect(repairedPrimary.find((r) => r.id === secret.id)?.status).toBe('forgotten');
+    },
+    30_000
+  );
+
+  // =========================================================================
+  // R3 Regressions — Fix 1 (Consistent reader recovery),
+  //                  Fix 2 (Journal fsync before marker removal),
+  //                  Fix 3 (Uncertain-commit reporting after primary replace)
+  // =========================================================================
+
+  it(
+    'R3 Fix 1: reproduces Codex paused-reader interleaving and prevents stale .bak recovery (with or without prior lock recovery)',
+    async () => {
+      for (const recoverLockBeforeResume of [false, true] as const) {
+        const dir = tmpDir(`hm-r3-reader-race-${recoverLockBeforeResume ? 'unlocked' : 'locked'}-`);
+        const setup = new SqliteStore(dir);
+        setup.set({ id: 'acknowledged', category: 'decision', content: 'Acknowledged forgotten' });
+        setup.forget('acknowledged');
+        setup.set({ id: 'old', category: 'decision', content: 'Original active fact' });
+
+        const reader = spawnCrashWorker('reader-paused-at-no-marker', dir);
+        let writer: SpawnedWorker | undefined;
+        try {
+          // 1. In-flight reader observes ENOENT on pending.json and pauses.
+          await waitForFile(reader, path.join(dir, 'reader-saw-no-marker'));
+
+          // 2. Writer performs setAndSupersede, replaces primary, and is SIGKILLed before journal sync.
+          writer = spawnCrashWorker('crash-replace-after-primary', dir);
+          await waitForFile(writer, path.join(dir, 'reached'));
+          await killWorker(writer);
+
+          expect(fs.existsSync(path.join(dir, 'memory_store.json.pending.json'))).toBe(true);
+          expect(fs.existsSync(path.join(dir, 'memory_store.json.lock'))).toBe(true);
+
+          if (recoverLockBeforeResume) {
+            expect(
+              recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered
+            ).toBe(true);
+          }
+
+          // 3. Only primary becomes unreadable; stale .bak still has 'old' active.
+          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{unreadable scratch primary', 'utf-8');
+
+          // 4. Resume paused reader: MUST fail closed (never recover 'old' from .bak).
+          fs.writeFileSync(path.join(dir, 'continue-reader'), 'continue', 'utf-8');
+          const readerExit = await reader.done;
+          expect(readerExit.code, readerExit.stderr).toBe(0);
+
+          const observed = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
+            ok: boolean;
+            activeIds?: string[];
+            errorCode?: string;
+            outcome?: string;
+            reason?: string;
+          };
+          expect(observed.ok).toBe(false);
+          expect(observed.activeIds).toBeUndefined();
+          expect(observed.outcome).toBe('uncertain');
+          if (recoverLockBeforeResume) {
+            expect(observed.errorCode).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
+          } else {
+            expect(observed.errorCode).toBe('RECOVERY_LOCK_UNAVAILABLE');
+            expect(observed.reason).toBe('stale_dead_owner');
+          }
+        } finally {
+          await killWorker(reader);
+          if (writer) await killWorker(writer);
+        }
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R3 Fix 1: warm-cache reader (primary cache and .bak fallback cache) never trusts cached marker absence on fallback',
+    async () => {
+      for (const warmFromBackup of [false, true] as const) {
+        const dir = tmpDir(`hm-r3-warm-reader-${warmFromBackup ? 'bak' : 'primary'}-`);
+        const setup = new SqliteStore(dir);
+        setup.set({ id: 'old', category: 'decision', content: 'Original record' });
+        const validPrimary = fs.readFileSync(path.join(dir, 'memory_store.json'));
+        if (warmFromBackup) {
+          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{initially corrupt primary', 'utf-8');
+        }
+
+        const reader = spawnCrashWorker('reader-warm-cache-paused', dir);
+        let writer: SpawnedWorker | undefined;
+        try {
+          await waitForFile(reader, path.join(dir, 'reader-saw-no-marker'));
+          expect(JSON.parse(fs.readFileSync(path.join(dir, 'reader-warm-ids.json'), 'utf-8'))).toEqual(['old']);
+
+          if (warmFromBackup) {
+            fs.writeFileSync(path.join(dir, 'memory_store.json'), validPrimary);
+          }
+
+          writer = spawnCrashWorker('crash-replace-after-primary', dir);
+          await waitForFile(writer, path.join(dir, 'reached'));
+          await killWorker(writer);
+
+          // Recover dead lock so warm reader acquires lock and rechecks pending.json under lock.
+          expect(
+            recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered
+          ).toBe(true);
+
+          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{corrupt after crash', 'utf-8');
+          fs.writeFileSync(path.join(dir, 'continue-reader'), 'continue', 'utf-8');
+          expect((await reader.done).code).toBe(0);
+
+          const observed = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
+            ok: boolean;
+            errorCode?: string;
+            outcome?: string;
+          };
+          expect(observed.ok).toBe(false);
+          expect(observed.errorCode).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
+          expect(observed.outcome).toBe('uncertain');
+        } finally {
+          await killWorker(reader);
+          if (writer) await killWorker(writer);
+        }
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R3 Fix 1: locked writers avoid recursive lock acquisition during .bak fallback, and concurrent live writers block fallback readers safely',
+    async () => {
+      // 1. Locked writers (set, forget, supersede, setAndSupersede, saveStore, clear) must not deadlock on corrupt primary + valid .bak.
+      const dir = tmpDir('hm-r3-no-recursive-lock-');
+      const store = new SqliteStore(dir);
+      store.set({ id: 'keep', category: 'decision', content: 'Retained' });
+      store.set({ id: 'old', category: 'decision', content: 'Old' });
+      store.set({ id: 'to-forget', category: 'decision', content: 'Forget target' });
+
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mainPath = path.join(dir, 'memory_store.json');
+
+      fs.writeFileSync(mainPath, '{corrupt', 'utf-8');
+      store.set({ id: 'added', category: 'general', content: 'Added via locked fallback' });
+      expect(new SqliteStore(dir).get('added')?.content).toBe('Added via locked fallback');
+
+      fs.writeFileSync(mainPath, '{corrupt', 'utf-8');
+      expect(store.forget('to-forget')?.status).toBe('forgotten');
+
+      fs.writeFileSync(mainPath, '{corrupt', 'utf-8');
+      store.setAndSupersede(
+        { id: 'replacement', category: 'decision', content: 'Replacement' },
+        (existing) => existing.id === 'old'
+      );
+      expect(new SqliteStore(dir).get('old')?.status).toBe('superseded');
+      expect(new SqliteStore(dir).get('replacement')?.status).toBe('active');
+
+      fs.writeFileSync(mainPath, '{corrupt', 'utf-8');
+      new SqliteStore(dir, true).saveStore();
+      expect(new SqliteStore(dir).get('replacement')?.status).toBe('active');
+
+      fs.writeFileSync(mainPath, '{corrupt', 'utf-8');
+      store.clear();
+      expect(new SqliteStore(dir).getAll()).toEqual([]);
+
+      // 2. Live holder owning memory_store.json.lock while primary is corrupt causes reader fallback to fail closed.
+      const dirLive = tmpDir('hm-r3-live-lock-fallback-');
+      const liveSetup = new SqliteStore(dirLive);
+      liveSetup.set({ id: 'active-fact', category: 'decision', content: 'Active fact' });
+      fs.writeFileSync(path.join(dirLive, 'memory_store.json'), '{corrupt while live writer holds lock', 'utf-8');
+
+      const holder = spawnCrashWorker('lock-holder', dirLive, 'store');
+      try {
+        await waitForFile(holder, path.join(dirLive, 'holder-inside'));
+        let fallbackErr: unknown;
+        try {
+          new SqliteStore(dirLive);
+        } catch (err) {
+          fallbackErr = err;
+        }
+        expect(fallbackErr).toBeInstanceOf(MemoryStoreIntegrityError);
+        expect((fallbackErr as MemoryStoreIntegrityError).code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+        expect((fallbackErr as MemoryStoreIntegrityError).reason).toBe('held');
+
+        fs.writeFileSync(path.join(dirLive, 'release-holder'), 'go', 'utf-8');
+        expect((await holder.done).code).toBe(0);
+        // Once live writer releases lock with no pending marker, fallback succeeds cleanly.
+        expect(new SqliteStore(dirLive).getActive().map((r) => r.id)).toEqual(['active-fact']);
+      } finally {
+        await killWorker(holder);
+      }
+    },
+    25_000
+  );
+
+  it(
+    'R3 Fix 2: recovery after real SIGKILL before journal fsync explicitly synchronizes verified journal before clearing marker and retains marker on sync failure',
+    async () => {
+      for (const op of ['replace', 'supersede'] as const) {
+        const dir = tmpDir(`hm-r3-before-sync-${op}-`);
+        const setup = new SqliteStore(dir);
+        setup.set({ id: 'already-gone', category: 'decision', content: 'Acknowledged forgotten' });
+        setup.forget('already-gone');
+        setup.set({ id: 'old', category: 'decision', content: 'Original record' });
+        if (op === 'supersede') {
+          setup.set({ id: 'replacement', category: 'decision', content: 'Replacement record' });
+        }
+
+        const pendingPath = path.join(dir, 'memory_store.json.pending.json');
+        const journalPath = path.join(dir, 'memory_store.json.tombstones.ndjson');
+        const lockPath = path.join(dir, 'memory_store.json.lock');
+
+        // 1. Real SIGKILL AFTER complete journal write but BEFORE fsyncSync().
+        const writer = spawnCrashWorker(`crash-${op}-before-journal-sync`, dir);
+        try {
+          await waitForFile(writer, path.join(dir, 'reached'));
+        } finally {
+          await killWorker(writer);
+        }
+
+        expect(fs.existsSync(pendingPath)).toBe(true);
+        const markerBeforeRecovery = JSON.parse(fs.readFileSync(pendingPath, 'utf-8')) as {
+          txId: string;
+          operation: string;
+        };
+        const journalBeforeRecovery = fs.readFileSync(journalPath, 'utf-8');
+        expect(journalBeforeRecovery).toContain('"id":"old"');
+        expect(journalBeforeRecovery).toContain('"id":"already-gone"');
+
+        // Explicitly recover dead lock left by SIGKILL.
+        expect(recoverStaleFileLock(lockPath, { allWritersStopped: true }).recovered).toBe(true);
+
+        // 2. Injected fsyncSync EIO failure during recovery MUST retain pending marker and report uncertain outcome.
+        const failedRecovery = spawnCrashWorker('recover-counting-journal-syncs', dir, 'fail-sync');
+        expect((await failedRecovery.done).code).toBe(0);
+        const failRes = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
+          acknowledged: boolean;
+          errorCode?: string;
+          outcome?: string;
+          operation?: string;
+          txId?: string;
+          causeCode?: string;
+          recoveryGuidance?: string;
+        };
+        expect(failRes.acknowledged).toBe(false);
+        expect(failRes.errorCode).toBe('TOMBSTONE_JOURNAL_SYNC_UNCERTAIN');
+        expect(failRes.outcome).toBe('uncertain');
+        expect(failRes.operation).toBe(markerBeforeRecovery.operation);
+        expect(failRes.txId).toBe(markerBeforeRecovery.txId);
+        expect(failRes.causeCode).toBe('EIO');
+        expect(failRes.recoveryGuidance).toContain('pending.json');
+        expect(fs.existsSync(pendingPath)).toBe(true);
+        expect(fs.existsSync(path.join(dir, 'journal-syncs-at-clear.json'))).toBe(false);
+
+        // 3. Subsequent clean recovery MUST issue >= 1 fsyncSync on journal before clearing marker,
+        //    with ZERO duplicate journal entries (idempotent) and preserving earlier acknowledged forgetting.
+        const okRecovery = spawnCrashWorker('recover-counting-journal-syncs', dir, 'ok');
+        expect((await okRecovery.done).code).toBe(0);
+        const okRes = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
+          acknowledged: boolean;
+          journalSyncCount: number;
+        };
+        expect(okRes.acknowledged).toBe(true);
+        expect(fs.existsSync(pendingPath)).toBe(false);
+        const syncsAtClear = JSON.parse(fs.readFileSync(path.join(dir, 'journal-syncs-at-clear.json'), 'utf-8')) as number;
+        expect(syncsAtClear).toBeGreaterThanOrEqual(1);
+
+        const journalAfterRecovery = fs.readFileSync(journalPath, 'utf-8');
+        expect(journalAfterRecovery).toBe(journalBeforeRecovery);
+        expect(journalAfterRecovery.split('\n').filter((line) => line.includes('"id":"old"'))).toHaveLength(1);
+        expect(journalAfterRecovery.split('\n').filter((line) => line.includes('"id":"already-gone"'))).toHaveLength(1);
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R3 Fix 3: classifies post-primary journal-open and marker-clear failures as uncertain outcomes for both supersede() and setAndSupersede()',
+    async () => {
+      for (const op of ['replace', 'supersede'] as const) {
+        const expectedOpName = op === 'replace' ? 'setAndSupersede' : 'supersede';
+
+        // 1. Journal openSync('a') EPERM after primary replacement -> outcome: 'uncertain', cause: EPERM, marker retained.
+        const dirOpen = tmpDir(`hm-r3-open-fail-${op}-`);
+        const setupOpen = new SqliteStore(dirOpen);
+        setupOpen.set({ id: 'old', category: 'decision', content: 'Old record' });
+        if (op === 'supersede') {
+          setupOpen.set({ id: 'replacement', category: 'decision', content: 'Replacement record' });
+        }
+
+        const openWorker = spawnCrashWorker('supersession-journal-open-fail', dirOpen, op);
+        expect((await openWorker.done).code).toBe(0);
+        const openRes = JSON.parse(fs.readFileSync(path.join(dirOpen, 'result.json'), 'utf-8')) as {
+          acknowledged: boolean;
+          errorName?: string;
+          errorCode?: string;
+          outcome?: string;
+          operation?: string;
+          txId?: string;
+          causeCode?: string;
+          recoveryGuidance?: string;
+        };
+        const pendingOpenPath = path.join(dirOpen, 'memory_store.json.pending.json');
+        expect(fs.existsSync(pendingOpenPath)).toBe(true);
+        const pendingOpen = JSON.parse(fs.readFileSync(pendingOpenPath, 'utf-8')) as { txId: string; operation: string };
+
+        expect(openRes.acknowledged).toBe(false);
+        expect(openRes.errorName).toBe('MemoryStoreIntegrityError');
+        expect(openRes.errorCode).toBe('TOMBSTONE_JOURNAL_WRITE_FAILED');
+        expect(openRes.outcome).toBe('uncertain');
+        expect(openRes.operation).toBe(expectedOpName);
+        expect(openRes.txId).toBe(pendingOpen.txId);
+        expect(openRes.causeCode).toBe('EPERM');
+        expect(openRes.recoveryGuidance).toContain(pendingOpen.txId);
+        // Primary already reflects the replacement (proving definite_failure would have been false).
+        expect(new SqliteStore(dirOpen).getActive().map((r) => r.id)).toEqual(['replacement']);
+
+        // 2. Marker unlinkSync EPERM after journal sync -> PENDING_TRANSACTION_CLEAR_UNCERTAIN + outcome: 'uncertain'.
+        const dirClear = tmpDir(`hm-r3-clear-fail-${op}-`);
+        const setupClear = new SqliteStore(dirClear);
+        setupClear.set({ id: 'old', category: 'decision', content: 'Old record' });
+        if (op === 'supersede') {
+          setupClear.set({ id: 'replacement', category: 'decision', content: 'Replacement record' });
+        }
+
+        const clearWorker = spawnCrashWorker('supersession-marker-clear-fail', dirClear, op);
+        expect((await clearWorker.done).code).toBe(0);
+        const clearRes = JSON.parse(fs.readFileSync(path.join(dirClear, 'result.json'), 'utf-8')) as {
+          acknowledged: boolean;
+          errorCode?: string;
+          outcome?: string;
+          operation?: string;
+          txId?: string;
+          causeCode?: string;
+          recoveryGuidance?: string;
+        };
+        const pendingClearPath = path.join(dirClear, 'memory_store.json.pending.json');
+        expect(fs.existsSync(pendingClearPath)).toBe(true);
+        const pendingClear = JSON.parse(fs.readFileSync(pendingClearPath, 'utf-8')) as { txId: string };
+
+        expect(clearRes.acknowledged).toBe(false);
+        expect(clearRes.errorCode).toBe('PENDING_TRANSACTION_CLEAR_UNCERTAIN');
+        expect(clearRes.outcome).toBe('uncertain');
+        expect(clearRes.operation).toBe(expectedOpName);
+        expect(clearRes.txId).toBe(pendingClear.txId);
+        expect(clearRes.causeCode).toBe('EPERM');
+        expect(clearRes.recoveryGuidance).toContain(pendingClear.txId);
+
+        // Next ordinary locked write recovers idempotently and clears marker.
+        new SqliteStore(dirClear).set({ id: 'follow-up', category: 'general', content: 'Follow-up' });
+        expect(fs.existsSync(pendingClearPath)).toBe(false);
+      }
+
+      // 3. Post-journal forget() primary-write failure -> FORGET_PRIMARY_WRITE_UNCERTAIN + outcome: 'uncertain' + cause preserved.
+      const dirForget = tmpDir('hm-r3-forget-primary-fail-');
+      const storeForget = new SqliteStore(dirForget);
+      storeForget.set({ id: 'secret', category: 'decision', content: 'Must stay forgotten' });
+      fs.mkdirSync(path.join(dirForget, 'memory_store.json.tmp'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      let forgetErr: unknown;
+      try {
+        storeForget.forget('secret');
+      } catch (err) {
+        forgetErr = err;
+      }
+      fs.rmSync(path.join(dirForget, 'memory_store.json.tmp'), { recursive: true, force: true });
+      expect(forgetErr).toBeInstanceOf(MemoryStoreIntegrityError);
+      expect((forgetErr as MemoryStoreIntegrityError).code).toBe('FORGET_PRIMARY_WRITE_UNCERTAIN');
+      expect((forgetErr as MemoryStoreIntegrityError).outcome).toBe('uncertain');
+      expect((forgetErr as MemoryStoreIntegrityError).operation).toBe('forget');
+      expect((forgetErr as MemoryStoreIntegrityError).cause).toBeDefined();
+      expect(new SqliteStore(dirForget).get('secret')?.status).toBe('forgotten');
     },
     30_000
   );
