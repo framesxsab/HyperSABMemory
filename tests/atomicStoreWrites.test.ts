@@ -97,7 +97,9 @@ it.each([
     (existing) => existing.id === 'seed'
   );
 
-  expect(fs.renameSync).toHaveBeenCalledTimes(transientFailures + 1);
+  // Recoverable supersession performs two atomic renames: pending transaction marker + primary store.
+  expect(fs.renameSync).toHaveBeenCalledTimes(transientFailures + 2);
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.pending.json'))).toBe(false);
   const persisted = JSON.parse(fs.readFileSync(path.join(memoryDir, 'memory_store.json'), 'utf8')) as Array<{
     id: string;
     content: string;

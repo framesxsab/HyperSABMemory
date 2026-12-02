@@ -257,8 +257,14 @@ describe('HyperSABMemory — Concurrent store access (C2/C3)', () => {
     expect(diagnostics.length).toBeLessThan(MAX_CHILD_DIAGNOSTIC_CHARS * 2);
   });
 
-  it('(c) evicts a lock sentinel held by a dead pid within the 2s budget', async () => {
+  it('(c) fails closed on a dead-pid lock sentinel until explicit recovery with allWritersStopped', async () => {
     const lockModule = (await import(FILE_LOCK_SPECIFIER)) as {
+      LockAcquireError: new (...args: never[]) => Error & { reason?: string; observedSentinel?: { pid: number } };
+      acquireFileLock: (lockPath: string, budgetMs?: number) => unknown;
+      recoverStaleFileLock: (
+        lockPath: string,
+        options: { allWritersStopped: true; expectedPid?: number }
+      ) => { recovered: boolean; status: string };
       withFileLock: <T>(lockPath: string, fn: () => T) => T;
     };
 
@@ -269,11 +275,27 @@ describe('HyperSABMemory — Concurrent store access (C2/C3)', () => {
     const lockPath = path.join(dir, 'memory_store.json.lock');
     fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, acquiredAt: Date.now() }), 'utf-8');
 
-    const started = Date.now();
+    let caught: (Error & { reason?: string; observedSentinel?: { pid: number } }) | undefined;
+    try {
+      lockModule.acquireFileLock(lockPath, 100);
+    } catch (err) {
+      caught = err as Error & { reason?: string; observedSentinel?: { pid: number } };
+    }
+    expect(caught).toBeInstanceOf(lockModule.LockAcquireError);
+    expect(caught?.reason).toBe('stale_dead_owner');
+    expect(caught?.observedSentinel?.pid).toBe(deadPid);
+    expect(fs.existsSync(lockPath)).toBe(true);
+
+    const recovered = lockModule.recoverStaleFileLock(lockPath, {
+      allWritersStopped: true,
+      expectedPid: deadPid
+    });
+    expect(recovered.recovered).toBe(true);
+    expect(recovered.status).toBe('dead');
+
     let ranInside = false;
     expect(() => lockModule.withFileLock(lockPath, () => { ranInside = true; })).not.toThrow();
     expect(ranInside).toBe(true);
-    expect(Date.now() - started).toBeLessThan(2000);
   }, 10_000);
 
   it('(d) golden: memory_store.json stays an array of MemoryRecord-shaped records after forget', () => {
