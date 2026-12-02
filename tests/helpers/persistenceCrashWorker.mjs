@@ -60,6 +60,8 @@ let injectedShortOnce = false;
 let injectedEintrOnce = false;
 let readerPauseArmed = mode === 'reader-paused-at-no-marker';
 let readerPausedOnce = false;
+let primaryReadPauseArmed = mode === 'reader-pause-after-primary';
+let primaryReadPausedOnce = false;
 
 const epermError = (op) => Object.assign(new Error(`scope-local injected ${op} failure`), { code: 'EPERM' });
 const eioError = (op) => Object.assign(new Error(`scope-local injected ${op} failure`), { code: 'EIO' });
@@ -67,6 +69,9 @@ const enospcError = () => Object.assign(new Error('scope-local injected ENOSPC w
 const eintrError = () => Object.assign(new Error('scope-local injected EINTR write interruption'), { code: 'EINTR' });
 
 fs.openSync = (...args) => {
+  if (mode === 'read-permission-denied' && args[0] === `${mainPath}.lock` && args[1] === 'wx') {
+    throw Object.assign(new Error('scope-local injected EACCES on lock sentinel'), { code: 'EACCES' });
+  }
   if (mode === 'supersession-journal-open-fail' && args[0] === journalPath && args[1] === 'a') {
     throw epermError('journal open');
   }
@@ -102,7 +107,17 @@ fs.closeSync = (...args) => {
 
 fs.readFileSync = (...args) => {
   try {
-    return realReadFile(...args);
+    const data = realReadFile(...args);
+    if (
+      primaryReadPauseArmed &&
+      !primaryReadPausedOnce &&
+      args[0] === mainPath
+    ) {
+      primaryReadPausedOnce = true;
+      fs.writeFileSync(path.join(dir, 'reader-read-primary'), 'ready', 'utf-8');
+      waitUntilFile(path.join(dir, 'continue-reader'));
+    }
+    return data;
   } catch (err) {
     if (
       readerPauseArmed &&
@@ -125,6 +140,10 @@ fs.renameSync = (...args) => {
     pauseForever(reachedMarker);
   }
   const result = realRename(...args);
+  if (mode === 'writer-pause-at-pending' && target === pendingPath) {
+    fs.writeFileSync(path.join(dir, 'writer-at-pending'), 'ready', 'utf-8');
+    waitUntilFile(path.join(dir, 'continue-writer'));
+  }
   if ((mode === 'crash-replace-pending' || mode === 'crash-supersede-pending') && target === pendingPath) {
     pauseForever(reachedMarker);
   }
@@ -319,24 +338,47 @@ if (mode === 'lock-racer' || mode === 'lock-racer-delayed') {
 
 const { SqliteStore } = await import(storeUrl);
 
-if (mode === 'reader-paused-at-no-marker' || mode === 'reader-warm-cache-paused') {
+if (
+  mode === 'reader-paused-at-no-marker' ||
+  mode === 'reader-warm-cache-paused' ||
+  mode === 'reader-pause-after-primary' ||
+  mode === 'warm-reader-pause-after-primary' ||
+  mode === 'reader-plain' ||
+  mode === 'read-permission-denied'
+) {
   try {
-    const store = new SqliteStore(dir, mode === 'reader-paused-at-no-marker');
-    if (mode === 'reader-warm-cache-paused') {
-      // Warm cache on initial load before arming the pause for the subsequent read.
+    const defer =
+      mode === 'reader-paused-at-no-marker' ||
+      mode === 'reader-pause-after-primary' ||
+      mode === 'reader-plain' ||
+      mode === 'read-permission-denied';
+    const store = new SqliteStore(dir, defer);
+    if (mode === 'reader-warm-cache-paused' || mode === 'warm-reader-pause-after-primary') {
       const warmIds = store.getActive().map((r) => r.id);
       fs.writeFileSync(path.join(dir, 'reader-warm-ids.json'), JSON.stringify(warmIds), 'utf-8');
-      readerPauseArmed = true;
+      if (mode === 'reader-warm-cache-paused') readerPauseArmed = true;
+      if (mode === 'warm-reader-pause-after-primary') primaryReadPauseArmed = true;
     }
-    const activeIds = store.getActive().map((r) => r.id);
+    const records = store.getAll();
+    const activeIds = records.filter((r) => (r.status ?? 'active') === 'active').map((r) => r.id);
+    const outFile = extraArg ? path.join(dir, extraArg) : resultFile;
     fs.writeFileSync(
-      resultFile,
-      JSON.stringify({ ok: true, activeIds }, null, 2),
+      outFile,
+      JSON.stringify(
+        {
+          ok: true,
+          activeIds,
+          records: records.map((r) => ({ id: r.id, status: r.status ?? 'active', tags: r.tags ?? [] }))
+        },
+        null,
+        2
+      ),
       'utf-8'
     );
   } catch (err) {
+    const outFile = extraArg ? path.join(dir, extraArg) : resultFile;
     fs.writeFileSync(
-      resultFile,
+      outFile,
       JSON.stringify(
         {
           ok: false,
@@ -359,14 +401,17 @@ if (mode === 'reader-paused-at-no-marker' || mode === 'reader-warm-cache-paused'
   process.exit(0);
 }
 
-const store = new SqliteStore(dir, mode === 'recover-counting-journal-syncs');
+const store = new SqliteStore(dir, true);
 
 try {
-  if (mode.startsWith('crash-replace-')) {
+  if (mode.startsWith('crash-replace-') || mode === 'writer-pause-at-pending' || mode === 'writer-replace') {
     store.setAndSupersede(
       { id: 'replacement', category: 'decision', content: 'Replacement' },
       (old) => old.id === 'old'
     );
+  } else if (mode === 'writer-set-and-forget') {
+    store.set({ id: 'y', category: 'decision', content: 'Y replacement' });
+    store.forget('x');
   } else if (mode.startsWith('crash-supersede-')) {
     store.supersede('old', 'replacement');
   } else if (mode === 'supersession-journal-open-fail' || mode === 'supersession-marker-clear-fail') {

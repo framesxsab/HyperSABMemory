@@ -193,6 +193,15 @@ export class HybridSearchEngine {
   }
 
   /**
+   * Searches structural AST graph nodes only without acquiring the memory store lock.
+   */
+  public searchGraph(query: string, limit: number = 10): HybridSearchResult[] {
+    const qLower = query.toLowerCase().trim();
+    if (!qLower) return [];
+    return this.fuseRRF([this.scoreGraphLeg(qLower)], clampLimit(limit));
+  }
+
+  /**
    * Ranked active memory records (BM25 over the full corpus) for MCP query compatibility.
    */
   public searchRecords(query: string, limit: number = 10): MemoryRecord[] {

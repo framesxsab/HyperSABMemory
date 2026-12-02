@@ -7,7 +7,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { buildContextBlock } from './contextBlock.js';
-import { SqliteStore, MemoryRecord, StructuredMemory } from './sqliteStore.js';
+import { LockAcquireError } from './fileLock.js';
+import { MemoryStoreIntegrityError, SqliteStore, MemoryRecord, StructuredMemory } from './sqliteStore.js';
 import { SEED_TAG } from './seeding.js';
 
 export class TemporalMemoryEngine {
@@ -79,15 +80,17 @@ export class TemporalMemoryEngine {
     return this.store.getActive();
   }
 
+  private formatSummary(active: MemoryRecord[]): string {
+    if (active.length === 0) return 'No stored memories yet.';
+    const latest = active.slice(-3).map(m => `[${m.category}] ${m.content}`).join(' | ');
+    return `${active.length} items recorded. Latest: ${latest}`;
+  }
+
   /**
    * Returns a concise summary of persistent memory for agent context headers.
    */
   public getSummary(): string {
-    const all = this.store.getActive();
-    if (all.length === 0) return 'No stored memories yet.';
-
-    const latest = all.slice(-3).map(m => `[${m.category}] ${m.content}`).join(' | ');
-    return `${all.length} items recorded. Latest: ${latest}`;
+    return this.formatSummary(this.store.getActive());
   }
 
   /** Newest-first ledger rows for the dashboard memory pane. */
@@ -108,8 +111,41 @@ export class TemporalMemoryEngine {
     };
   }
 
+  /** Capture one coherent active snapshot under lock before computing summary and context block. */
+  public getContextSnapshot(): { active: MemoryRecord[]; summary: string; contextBlock: string } {
+    const active = this.store.getActive();
+    const summary = this.formatSummary(active);
+    return {
+      active,
+      summary,
+      contextBlock: buildContextBlock(active, summary)
+    };
+  }
+
+  /** Capture one coherent snapshot under lock for dashboard status rendering. */
+  public getDashboardSnapshot(limit = 24): {
+    summary: string;
+    records: Array<{ date: string; tag: string; text: string }>;
+    counts: { recorded: number; active: number };
+  } {
+    const all = this.store.getAll();
+    const active = all.filter(r => (r.status ?? 'active') === 'active');
+    return {
+      summary: this.formatSummary(active),
+      records: active.slice(-50).reverse().slice(0, limit).map(r => ({
+        date: r.timestamp.slice(0, 10),
+        tag: r.category,
+        text: r.content
+      })),
+      counts: {
+        recorded: all.length,
+        active: active.length
+      }
+    };
+  }
+
   public getContextBlock(): string {
-    return buildContextBlock(this.store.getActive(), this.getSummary());
+    return this.getContextSnapshot().contextBlock;
   }
 
   private isDuplicateOrContradiction(existing: string, incoming: string): boolean {
@@ -156,6 +192,9 @@ export class TemporalMemoryEngine {
 
       fs.writeFileSync(this.memoryFilePath, content, 'utf-8');
     } catch (err) {
+      if (err instanceof MemoryStoreIntegrityError || err instanceof LockAcquireError) {
+        throw err;
+      }
       console.error('[HyperSABMemory :: TemporalMemoryEngine] Failed to sync Memory.md:', err);
     }
   }

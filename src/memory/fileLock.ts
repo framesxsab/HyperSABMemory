@@ -30,7 +30,7 @@ export interface FileLockLease {
   acquiredAt: number;
 }
 
-export type LockFailureReason = 'held' | 'stale_dead_owner' | 'stale_corrupt_sentinel';
+export type LockFailureReason = 'held' | 'stale_dead_owner' | 'stale_corrupt_sentinel' | 'permission_denied';
 
 export type FileLockInspection =
   | { exists: false; status: 'absent' }
@@ -278,17 +278,21 @@ export function inspectFileLock(lockPath: string): FileLockInspection {
   };
 }
 
-function buildLockAcquireError(lockPath: string, budgetMs: number): LockAcquireError {
+function buildLockAcquireError(lockPath: string, budgetMs: number, lastErrorCode?: string): LockAcquireError {
   const inspection = inspectFileLock(lockPath);
   if (inspection.status === 'dead') {
     const tokenInfo = inspection.sentinel.token ? `, token=${inspection.sentinel.token}` : '';
+    const tokenFlag = inspection.sentinel.token ? ` --expected-token ${inspection.sentinel.token}` : '';
     return new LockAcquireError(lockPath, budgetMs, {
       reason: 'stale_dead_owner',
       observedSentinel: inspection.sentinel,
       recoveryGuidance:
         `Observed stale lock owned by dead PID ${inspection.sentinel.pid}${tokenInfo}. ` +
-        `Automatic eviction is disabled to preserve exclusive writer ownership. ` +
-        `Stop all HyperSABMemory writers/MCP servers and run recoverStaleFileLock("${lockPath}", { allWritersStopped: true, expectedPid: ${inspection.sentinel.pid} }) before retrying.`
+        `Automatic eviction is disabled to preserve exclusive ownership. ` +
+        `Stop all HyperSABMemory writers, readers, CLI processes, and MCP servers, then run ` +
+        `"hypersabmemory recover-lock --all-writers-and-readers-stopped --expected-pid ${inspection.sentinel.pid}${tokenFlag}" ` +
+        `(or recoverStaleFileLock("${lockPath}", { allWritersStopped: true, expectedPid: ${inspection.sentinel.pid} })). ` +
+        `Do not delete memory_store.json, .tombstones.ndjson, or .pending.json.`
     });
   }
   if (inspection.status === 'corrupt') {
@@ -296,8 +300,11 @@ function buildLockAcquireError(lockPath: string, budgetMs: number): LockAcquireE
       reason: 'stale_corrupt_sentinel',
       recoveryGuidance:
         `Observed unreadable or corrupt lock sentinel at "${lockPath}". ` +
-        `Automatic eviction is disabled to preserve exclusive writer ownership. ` +
-        `Stop all HyperSABMemory writers/MCP servers and run recoverStaleFileLock("${lockPath}", { allWritersStopped: true, allowCorrupt: true }) before retrying.`
+        `Automatic eviction is disabled to preserve exclusive ownership. ` +
+        `Stop all HyperSABMemory writers, readers, CLI processes, and MCP servers, then run ` +
+        `"hypersabmemory recover-lock --all-writers-and-readers-stopped --allow-corrupt" ` +
+        `(or recoverStaleFileLock("${lockPath}", { allWritersStopped: true, allowCorrupt: true })). ` +
+        `Do not delete memory_store.json, .tombstones.ndjson, or .pending.json.`
     });
   }
   if (inspection.status === 'live') {
@@ -306,10 +313,23 @@ function buildLockAcquireError(lockPath: string, budgetMs: number): LockAcquireE
       observedSentinel: inspection.sentinel
     });
   }
+  if (lastErrorCode === 'EPERM' || lastErrorCode === 'EACCES' || lastErrorCode === 'EROFS') {
+    return new LockAcquireError(lockPath, budgetMs, {
+      reason: 'permission_denied',
+      recoveryGuidance:
+        `Unable to create lock sentinel "${lockPath}" (${lastErrorCode}). ` +
+        `Memory reads and writes require write permission to create the lock sentinel in the store directory.`
+    });
+  }
   return new LockAcquireError(lockPath, budgetMs, { reason: 'held' });
 }
 
-function tryAcquire(lockPath: string): FileLockLease | undefined {
+interface TryAcquireResult {
+  lease?: FileLockLease;
+  errorCode?: string;
+}
+
+function tryAcquire(lockPath: string): TryAcquireResult {
   const resolvedPath = path.resolve(lockPath);
   const lease: FileLockLease = {
     lockPath: resolvedPath,
@@ -331,7 +351,7 @@ function tryAcquire(lockPath: string): FileLockLease | undefined {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'EEXIST' || code === 'EPERM' || code === 'EBUSY') {
-      return undefined;
+      return { errorCode: code };
     }
     throw err;
   }
@@ -356,7 +376,7 @@ function tryAcquire(lockPath: string): FileLockLease | undefined {
   }
 
   activeLeases.set(resolvedPath, lease);
-  return lease;
+  return { lease };
 }
 
 export function acquireFileLock(
@@ -368,17 +388,19 @@ export function acquireFileLock(
     throw new LockRecoveryError(
       'LOCK_UNSAFE_EVICTION_DISABLED',
       lockPath,
-      'Automatic stale-lock eviction is disabled because uncoordinated unlink races with live contenders. Stop all writers and use recoverStaleFileLock().'
+      'Automatic stale-lock eviction is disabled because uncoordinated unlink races with live contenders. Stop all writers and readers and use recoverStaleFileLock().'
     );
   }
 
   const deadline = Date.now() + budgetMs;
   let backoffMs = START_BACKOFF_MS;
+  let lastErrorCode: string | undefined;
 
   while (true) {
-    const lease = tryAcquire(lockPath);
-    if (lease) return lease;
-    if (Date.now() >= deadline) throw buildLockAcquireError(lockPath, budgetMs);
+    const attempt = tryAcquire(lockPath);
+    if (attempt.lease) return attempt.lease;
+    lastErrorCode = attempt.errorCode;
+    if (Date.now() >= deadline) throw buildLockAcquireError(lockPath, budgetMs, lastErrorCode);
     sleepSync(Math.min(backoffMs, MAX_BACKOFF_MS));
     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
   }
@@ -507,10 +529,12 @@ export function recoverStaleFileLock(lockPath: string, options: RecoverStaleLock
 /** Wait without blocking the event loop while an asynchronous operation owns the lock. */
 export async function acquireFileLockAsync(lockPath: string, budgetMs: number = BUDGET_MS): Promise<FileLockLease> {
   const deadline = Date.now() + budgetMs;
+  let lastErrorCode: string | undefined;
   while (true) {
-    const lease = tryAcquire(lockPath);
-    if (lease) return lease;
-    if (Date.now() >= deadline) throw buildLockAcquireError(lockPath, budgetMs);
+    const attempt = tryAcquire(lockPath);
+    if (attempt.lease) return attempt.lease;
+    lastErrorCode = attempt.errorCode;
+    if (Date.now() >= deadline) throw buildLockAcquireError(lockPath, budgetMs, lastErrorCode);
     await new Promise<void>((resolve) => setTimeout(resolve, MAX_BACKOFF_MS));
   }
 }

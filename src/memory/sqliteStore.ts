@@ -3,11 +3,11 @@
  * Fast, lightweight key-value & document memory storage for AI agent state persistence.
  *
  * Crash-consistent persistence invariants:
- * - Exclusive writer serialization via fail-closed fileLock.ts.
- * - Consistent reader recovery: healthy authoritative primary reads stay unlocked on the fast path;
- *   any fallback to .tmp or .bak acquires the exclusive writer lock (unless caller already holds it),
- *   rechecks pending marker, authoritative primary, and journal under the lock, and fails closed
- *   if lock ownership cannot safely be acquired.
+ * - Unified exclusive lock serialization: ALL authoritative reads and writes acquire
+ *   memory_store.json.lock via fail-closed fileLock.ts (with sentinel fsyncSync); locked
+ *   writers pass holdingLock=true to avoid recursive acquisition.
+ * - Read-only semantics: locked reads never promote, mutate, truncate, or delete records,
+ *   pending markers, or tombstones; only the transient lock sentinel is created and released.
  * - Journal-first terminal forgetting (memory_store.json.tombstones.ndjson) with complete
  *   byte-counted writes, post-write size validation, and fsyncSync before acknowledging.
  * - Recoverable supersession protocol for supersede() and setAndSupersede():
@@ -73,7 +73,7 @@ export interface PendingSupersessionMarker {
 
 export type PersistenceOutcome = 'definite_failure' | 'uncertain';
 
-export type MemoryOperationKind = 'forget' | 'supersede' | 'setAndSupersede' | 'recovery';
+export type MemoryOperationKind = 'read' | 'forget' | 'supersede' | 'setAndSupersede' | 'recovery';
 
 export type MemoryStoreIntegrityErrorCode =
   | 'TOMBSTONE_JOURNAL_UNREADABLE'
@@ -999,90 +999,49 @@ export class SqliteStore {
     this.loadedPendingBuffer = pendingBuf;
   }
 
-  private loadFallbackUnderLock(warnWhenMissing: boolean, holdingLock: boolean): void {
-    const runLockedRecovery = (): void => {
-      // Never rely on any previously cached absence of pending marker or prior fallback state.
-      this.invalidateCache();
-
-      // 1) Recheck pending transaction marker under the exclusive writer lock.
-      const lockedPendingBuf = this.readPendingMarkerRaw();
-      if (lockedPendingBuf !== undefined) {
-        this.loadFromPendingState(lockedPendingBuf);
-        return;
-      }
-
-      // 2) Recheck authoritative primary under lock (a concurrent writer may have finished).
-      if (this.tryLoadFrom(this.storagePath, false)) {
-        return;
-      }
-
-      const tmpPath = `${this.storagePath}.tmp`;
-      const bakPath = `${this.storagePath}.bak`;
-
-      // 3) Interrupted atomic write (.tmp) — only reachable while holding exclusive writer lock
-      //    with confirmed absence of pending transaction marker and unreadable primary.
-      if (this.tryLoadFrom(tmpPath, false)) {
-        console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
-        return;
-      }
-
-      // 4) Post-save mirror (.bak) — protected by lock + verified marker absence + journal.
-      if (this.tryLoadFrom(bakPath, false)) {
-        console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
-        return;
-      }
-
-      // 5) Fail-closed validation of tombstone journal even when no store file is readable.
-      const tombstoneBuf = this.readTombstonesRaw();
-      this.parseTombstones(tombstoneBuf);
-
-      this.memoryMap.clear();
-      this.loadedFile = undefined;
-      this.loadedBuffer = undefined;
-      this.loadedTombstonesBuffer = tombstoneBuf;
-      this.loadedPendingBuffer = undefined;
-      this.cachedActive = [];
-      if (warnWhenMissing) {
-        console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
-      }
-    };
-
-    if (holdingLock) {
-      runLockedRecovery();
+  private loadStoreLocked(warnWhenMissing: boolean): void {
+    // 1) Check pending transaction marker under the exclusive lock.
+    const pendingBuf = this.readPendingMarkerRaw();
+    if (pendingBuf !== undefined) {
+      this.loadFromPendingState(pendingBuf);
       return;
     }
 
-    try {
-      withFileLock(this.lockPath, runLockedRecovery);
-    } catch (err) {
-      if (err instanceof MemoryStoreIntegrityError) {
-        throw err;
-      }
-      if (err instanceof LockAcquireError) {
-        throw new MemoryStoreIntegrityError(
-          'RECOVERY_LOCK_UNAVAILABLE',
-          `Authoritative primary "${this.storagePath}" is unreadable and exclusive writer lock "${this.lockPath}" could not be acquired before fallback recovery: ${err.message}`,
-          {
-            cause: err,
-            outcome: 'uncertain',
-            operation: 'recovery',
-            reason: err.reason,
-            recoveryGuidance:
-              err.recoveryGuidance ??
-              `Wait for active writers to release "${this.lockPath}", or stop all writers and run recoverStaleFileLock() if the lock is stale, before retrying fallback recovery.`
-          }
-        );
-      }
-      throw new MemoryStoreIntegrityError(
-        'RECOVERY_LOCK_UNAVAILABLE',
-        `Authoritative primary "${this.storagePath}" is unreadable and fallback lock acquisition failed: ${err instanceof Error ? err.message : String(err)}`,
-        {
-          cause: err,
-          outcome: 'uncertain',
-          operation: 'recovery',
-          recoveryGuidance: `Inspect "${this.lockPath}" and ensure no writer is mid-transaction before retrying.`
-        }
-      );
+    // 2) Authoritative primary store (warm-cache reuse only under exclusive lock after
+    //    verifying pending-marker absence and identical primary + tombstone bytes).
+    if (this.tryLoadFrom(this.storagePath, true)) {
+      return;
+    }
+
+    const tmpPath = `${this.storagePath}.tmp`;
+    const bakPath = `${this.storagePath}.bak`;
+
+    // 3) Interrupted atomic write (.tmp) — read-only recovery under exclusive lock with
+    //    confirmed absence of pending transaction marker and unreadable primary.
+    if (this.tryLoadFrom(tmpPath, false)) {
+      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
+      return;
+    }
+
+    // 4) Post-save mirror (.bak) — protected by exclusive lock + marker absence + journal.
+    if (this.tryLoadFrom(bakPath, false)) {
+      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
+      return;
+    }
+
+    // 5) Fail-closed validation of tombstone journal even when no store file is readable
+    //    (covers concurrent first-store initialization consistently under the same lock).
+    const tombstoneBuf = this.readTombstonesRaw();
+    this.parseTombstones(tombstoneBuf);
+
+    this.memoryMap.clear();
+    this.loadedFile = undefined;
+    this.loadedBuffer = undefined;
+    this.loadedTombstonesBuffer = tombstoneBuf;
+    this.loadedPendingBuffer = undefined;
+    this.cachedActive = [];
+    if (warnWhenMissing) {
+      console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
     }
   }
 
@@ -1090,44 +1049,50 @@ export class SqliteStore {
     warnWhenMissing ||= !this.initialized;
     this.initialized = true;
 
-    const pendingBuf = this.readPendingMarkerRaw();
-    if (pendingBuf !== undefined) {
-      this.loadFromPendingState(pendingBuf);
+    if (holdingLock) {
+      this.loadStoreLocked(warnWhenMissing);
       return;
     }
 
-    // Fast unlocked path: authoritative primary is readable and valid JSON array.
-    if (this.tryLoadFrom(this.storagePath, true)) return;
-
-    const tmpPath = `${this.storagePath}.tmp`;
-    const bakPath = `${this.storagePath}.bak`;
-
-    // Completely uninitialized store directory: no primary, no fallback files, no marker, no lock.
-    if (
-      !holdingLock &&
-      !fs.existsSync(this.storagePath) &&
-      !fs.existsSync(tmpPath) &&
-      !fs.existsSync(bakPath) &&
-      !fs.existsSync(this.pendingPath) &&
-      !fs.existsSync(this.lockPath)
-    ) {
-      const tombstoneBuf = this.readTombstonesRaw();
-      this.parseTombstones(tombstoneBuf);
-      this.memoryMap.clear();
-      this.loadedFile = undefined;
-      this.loadedBuffer = undefined;
-      this.loadedTombstonesBuffer = tombstoneBuf;
-      this.loadedPendingBuffer = undefined;
-      this.cachedActive = [];
-      if (warnWhenMissing) {
-        console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
+    try {
+      withFileLock(this.lockPath, () => {
+        this.loadStoreLocked(warnWhenMissing);
+      });
+    } catch (err) {
+      if (err instanceof MemoryStoreIntegrityError) {
+        throw err;
       }
-      return;
+      if (err instanceof LockAcquireError) {
+        throw new MemoryStoreIntegrityError(
+          'RECOVERY_LOCK_UNAVAILABLE',
+          `Exclusive store lock "${this.lockPath}" could not be acquired for consistent read of "${this.storagePath}": ${err.message}`,
+          {
+            cause: err,
+            outcome: 'uncertain',
+            operation: 'read',
+            reason: err.reason,
+            recoveryGuidance:
+              err.recoveryGuidance ??
+              `Memory reads require permission to create "${this.lockPath}". Wait for active processes to finish, or stop all writers and readers and run "hypersabmemory recover-lock --all-writers-and-readers-stopped" if the lock is stale.`
+          }
+        );
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const isPerm = code === 'EACCES' || code === 'EROFS' || code === 'EPERM';
+      throw new MemoryStoreIntegrityError(
+        'RECOVERY_LOCK_UNAVAILABLE',
+        `Exclusive store lock "${this.lockPath}" failed during read of "${this.storagePath}": ${err instanceof Error ? err.message : String(err)}`,
+        {
+          cause: err,
+          outcome: 'uncertain',
+          operation: 'read',
+          ...(isPerm ? { reason: 'permission_denied' as const } : {}),
+          recoveryGuidance: isPerm
+            ? `Memory reads require write permission to create the lock sentinel "${this.lockPath}". Ensure the store directory is writable; do not delete persistence files.`
+            : `Inspect "${this.lockPath}" and ensure no writer or reader is mid-transaction before retrying.`
+        }
+      );
     }
-
-    // Any fallback to .tmp/.bak (or unreadable primary recovery) must acquire the exclusive writer
-    // lock (unless already held) and recheck pending marker, authoritative primary, and journal.
-    this.loadFallbackUnderLock(warnWhenMissing, holdingLock);
   }
 
   private tryLoadFrom(file: string, allowCacheHit: boolean): boolean {
@@ -1413,9 +1378,18 @@ export class SqliteStore {
     });
   }
 
+  private cloneRecord(rec: MemoryRecord): MemoryRecord {
+    return {
+      ...rec,
+      ...(rec.tags !== undefined ? { tags: [...rec.tags] } : {}),
+      ...(rec.artifacts !== undefined ? { artifacts: [...rec.artifacts] } : {})
+    };
+  }
+
   public get(id: string): MemoryRecord | undefined {
     this.loadStore(false, false);
-    return this.memoryMap.get(id);
+    const rec = this.memoryMap.get(id);
+    return rec ? this.cloneRecord(rec) : undefined;
   }
 
   public search(query: string): MemoryRecord[] {
@@ -1429,7 +1403,7 @@ export class SqliteStore {
 
   public getAll(): MemoryRecord[] {
     this.loadStore(false, false);
-    return Array.from(this.memoryMap.values());
+    return Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec));
   }
 
   public getActive(): MemoryRecord[] {
@@ -1437,7 +1411,7 @@ export class SqliteStore {
     if (!this.cachedActive) {
       this.cachedActive = Array.from(this.memoryMap.values()).filter((record) => (record.status ?? 'active') === 'active');
     }
-    return this.cachedActive.slice();
+    return this.cachedActive.map((rec) => this.cloneRecord(rec));
   }
 
   public forget(id: string): MemoryRecord | undefined {

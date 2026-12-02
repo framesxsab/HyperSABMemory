@@ -1,10 +1,13 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireFileLock,
@@ -15,8 +18,10 @@ import {
   releaseFileLock,
   withFileLock
 } from '../src/memory/fileLock.js';
+import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
 import { MemoryStoreIntegrityError, SqliteStore } from '../src/memory/sqliteStore.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { DashboardServer } from '../src/server/dashboardServer.js';
 import { removeTestDirs } from './testUtils.js';
 
 const execFileAsync = promisify(execFile);
@@ -483,8 +488,9 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     }
 
     expect(fs.existsSync(path.join(dir, 'operation-acknowledged'))).toBe(false);
-    // Stale lock left by SIGKILL fails closed until explicit operator recovery.
-    expect(() => new SqliteStore(dir).forget('old')).toThrowError(LockAcquireError);
+    // Stale lock left by SIGKILL fails closed on both reads and writes until explicit operator recovery.
+    expect(() => new SqliteStore(dir)).toThrowError(MemoryStoreIntegrityError);
+    expect(() => new SqliteStore(dir, true).forget('old')).toThrowError(LockAcquireError);
 
     // With stale .bak and corrupt primary while dead writer's lock is still held, fallback recovery
     // MUST fail closed instead of reading .bak without exclusive lock ownership.
@@ -596,7 +602,23 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
           const bakAtKill = fs.readFileSync(bakPath);
 
           // --- Branch A: Only primary made unreadable after crash -> MUST FAIL CLOSED ---
+          // Before dead-lock recovery, unified locked loadStore fails closed on stale dead lock.
           fs.writeFileSync(mainPath, '{unreadable scratch primary', 'utf-8');
+          let preLockReadErr: unknown;
+          try {
+            new SqliteStore(dir);
+          } catch (err) {
+            preLockReadErr = err;
+          }
+          expect(preLockReadErr).toBeInstanceOf(MemoryStoreIntegrityError);
+          expect((preLockReadErr as MemoryStoreIntegrityError).code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+          expect((preLockReadErr as MemoryStoreIntegrityError).outcome).toBe('uncertain');
+          expect((preLockReadErr as MemoryStoreIntegrityError).reason).toBe('stale_dead_owner');
+
+          // Explicitly recover dead lock left by SIGKILL (preserving pending.json & tombstones),
+          // then verify BOTH reader AND writer fail closed on unreadable primary.
+          const lockRec = recoverStaleFileLock(lockPath, { allWritersStopped: true });
+          expect(lockRec.recovered).toBe(true);
           let readErr: unknown;
           try {
             new SqliteStore(dir);
@@ -607,9 +629,6 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
           expect((readErr as MemoryStoreIntegrityError).code).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
           expect((readErr as MemoryStoreIntegrityError).outcome).toBe('uncertain');
 
-          // Explicitly recover dead lock left by SIGKILL, then verify writer ALSO fails closed on unreadable primary.
-          const lockRec = recoverStaleFileLock(lockPath, { allWritersStopped: true });
-          expect(lockRec.recovered).toBe(true);
           let writeErr: unknown;
           try {
             new SqliteStore(dir, true).setAndSupersede(
@@ -1031,62 +1050,90 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
   // =========================================================================
 
   it(
-    'R3 Fix 1: reproduces Codex paused-reader interleaving and prevents stale .bak recovery (with or without prior lock recovery)',
+    'R3/R4 Fix 1: unified locked loadStore blocks concurrent supersession while a reader is in flight and fails closed after crashed supersession',
     async () => {
-      for (const recoverLockBeforeResume of [false, true] as const) {
-        const dir = tmpDir(`hm-r3-reader-race-${recoverLockBeforeResume ? 'unlocked' : 'locked'}-`);
+      // Part A: In-flight reader holds exclusive lock across pending.json -> primary -> journal;
+      // concurrent writer cannot interleave mid-read.
+      const dirLive = tmpDir('hm-r4-reader-holds-lock-');
+      const setupLive = new SqliteStore(dirLive);
+      setupLive.set({ id: 'acknowledged', category: 'decision', content: 'Acknowledged forgotten' });
+      setupLive.forget('acknowledged');
+      setupLive.set({ id: 'old', category: 'decision', content: 'Original active fact' });
+
+      const reader = spawnCrashWorker('reader-paused-at-no-marker', dirLive, 'reader-out.json');
+      let writer: SpawnedWorker | undefined;
+      try {
+        await waitForFile(reader, path.join(dirLive, 'reader-saw-no-marker'));
+        // Reader holds the exclusive store lock while inspecting pending.json.
+        expect(fs.existsSync(path.join(dirLive, 'memory_store.json.lock'))).toBe(true);
+        writer = spawnCrashWorker('writer-replace', dirLive);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        // Writer is serialized behind reader: no pending marker or ack yet.
+        expect(fs.existsSync(path.join(dirLive, 'memory_store.json.pending.json'))).toBe(false);
+        expect(fs.existsSync(path.join(dirLive, 'operation-acknowledged'))).toBe(false);
+
+        // Release reader: reader completes coherent pre-op snapshot ['old'], then writer completes ['replacement'].
+        fs.writeFileSync(path.join(dirLive, 'continue-reader'), 'continue', 'utf-8');
+        expect((await reader.done).code).toBe(0);
+        expect((await writer.done).code).toBe(0);
+
+        const readerSnap = JSON.parse(fs.readFileSync(path.join(dirLive, 'reader-out.json'), 'utf-8')) as {
+          ok: boolean;
+          activeIds: string[];
+        };
+        expect(readerSnap.ok).toBe(true);
+        expect(readerSnap.activeIds).toEqual(['old']);
+
+        const writerRes = JSON.parse(fs.readFileSync(path.join(dirLive, 'result.json'), 'utf-8')) as {
+          acknowledged?: boolean;
+        };
+        expect(writerRes.acknowledged).toBe(true);
+        expect(new SqliteStore(dirLive).getActive().map((r) => r.id)).toEqual(['replacement']);
+      } finally {
+        await killWorker(reader);
+        if (writer) await killWorker(writer);
+      }
+
+      // Part B: Crashed supersession + unreadable primary fails closed for both cold and warm readers
+      // (RECOVERY_LOCK_UNAVAILABLE before lock recovery, PENDING_TRANSACTION_PRIMARY_UNREADABLE after).
+      for (const recoverLockBeforeRead of [false, true] as const) {
+        const dir = tmpDir(`hm-r4-crashed-read-${recoverLockBeforeRead ? 'unlocked' : 'locked'}-`);
         const setup = new SqliteStore(dir);
         setup.set({ id: 'acknowledged', category: 'decision', content: 'Acknowledged forgotten' });
         setup.forget('acknowledged');
         setup.set({ id: 'old', category: 'decision', content: 'Original active fact' });
+        const warmReader = new SqliteStore(dir);
+        expect(warmReader.getActive().map((r) => r.id)).toEqual(['old']);
 
-        const reader = spawnCrashWorker('reader-paused-at-no-marker', dir);
-        let writer: SpawnedWorker | undefined;
+        const crashWriter = spawnCrashWorker('crash-replace-after-primary', dir);
         try {
-          // 1. In-flight reader observes ENOENT on pending.json and pauses.
-          await waitForFile(reader, path.join(dir, 'reader-saw-no-marker'));
-
-          // 2. Writer performs setAndSupersede, replaces primary, and is SIGKILLed before journal sync.
-          writer = spawnCrashWorker('crash-replace-after-primary', dir);
-          await waitForFile(writer, path.join(dir, 'reached'));
-          await killWorker(writer);
-
-          expect(fs.existsSync(path.join(dir, 'memory_store.json.pending.json'))).toBe(true);
-          expect(fs.existsSync(path.join(dir, 'memory_store.json.lock'))).toBe(true);
-
-          if (recoverLockBeforeResume) {
-            expect(
-              recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered
-            ).toBe(true);
-          }
-
-          // 3. Only primary becomes unreadable; stale .bak still has 'old' active.
-          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{unreadable scratch primary', 'utf-8');
-
-          // 4. Resume paused reader: MUST fail closed (never recover 'old' from .bak).
-          fs.writeFileSync(path.join(dir, 'continue-reader'), 'continue', 'utf-8');
-          const readerExit = await reader.done;
-          expect(readerExit.code, readerExit.stderr).toBe(0);
-
-          const observed = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
-            ok: boolean;
-            activeIds?: string[];
-            errorCode?: string;
-            outcome?: string;
-            reason?: string;
-          };
-          expect(observed.ok).toBe(false);
-          expect(observed.activeIds).toBeUndefined();
-          expect(observed.outcome).toBe('uncertain');
-          if (recoverLockBeforeResume) {
-            expect(observed.errorCode).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
-          } else {
-            expect(observed.errorCode).toBe('RECOVERY_LOCK_UNAVAILABLE');
-            expect(observed.reason).toBe('stale_dead_owner');
-          }
+          await waitForFile(crashWriter, path.join(dir, 'reached'));
         } finally {
-          await killWorker(reader);
-          if (writer) await killWorker(writer);
+          await killWorker(crashWriter);
+        }
+
+        if (recoverLockBeforeRead) {
+          expect(
+            recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered
+          ).toBe(true);
+        }
+        fs.writeFileSync(path.join(dir, 'memory_store.json'), '{unreadable scratch primary', 'utf-8');
+
+        for (const runRead of [() => new SqliteStore(dir).getActive(), () => warmReader.getActive()]) {
+          let err: unknown;
+          try {
+            runRead();
+          } catch (caught) {
+            err = caught;
+          }
+          expect(err).toBeInstanceOf(MemoryStoreIntegrityError);
+          expect((err as MemoryStoreIntegrityError).outcome).toBe('uncertain');
+          if (recoverLockBeforeRead) {
+            expect((err as MemoryStoreIntegrityError).code).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
+          } else {
+            expect((err as MemoryStoreIntegrityError).code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+            expect((err as MemoryStoreIntegrityError).reason).toBe('stale_dead_owner');
+          }
         }
       }
     },
@@ -1094,52 +1141,344 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
   );
 
   it(
-    'R3 Fix 1: warm-cache reader (primary cache and .bak fallback cache) never trusts cached marker absence on fallback',
+    'R4: prevents all three confirmed R3 healthy-primary read anomalies (torn supersession, phantom-empty set+forget, spurious ambiguous pending state)',
     async () => {
-      for (const warmFromBackup of [false, true] as const) {
-        const dir = tmpDir(`hm-r3-warm-reader-${warmFromBackup ? 'bak' : 'primary'}-`);
+      // 1. Cold & warm-cache reader paused after reading primary during concurrent setAndSupersede():
+      //    NEVER returns torn [] with dangling superseded-by:replacement!
+      for (const warm of [false, true] as const) {
+        const dir = tmpDir(`hm-r4-no-torn-supersede-${warm ? 'warm' : 'cold'}-`);
         const setup = new SqliteStore(dir);
-        setup.set({ id: 'old', category: 'decision', content: 'Original record' });
-        const validPrimary = fs.readFileSync(path.join(dir, 'memory_store.json'));
-        if (warmFromBackup) {
-          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{initially corrupt primary', 'utf-8');
-        }
+        setup.set({ id: 'old', category: 'decision', content: 'Original decision' });
 
-        const reader = spawnCrashWorker('reader-warm-cache-paused', dir);
+        const mode = warm ? 'warm-reader-pause-after-primary' : 'reader-pause-after-primary';
+        const reader = spawnCrashWorker(mode, dir, 'reader-out.json');
         let writer: SpawnedWorker | undefined;
         try {
-          await waitForFile(reader, path.join(dir, 'reader-saw-no-marker'));
-          expect(JSON.parse(fs.readFileSync(path.join(dir, 'reader-warm-ids.json'), 'utf-8'))).toEqual(['old']);
-
-          if (warmFromBackup) {
-            fs.writeFileSync(path.join(dir, 'memory_store.json'), validPrimary);
+          await waitForFile(reader, path.join(dir, 'reader-read-primary'));
+          if (warm) {
+            expect(JSON.parse(fs.readFileSync(path.join(dir, 'reader-warm-ids.json'), 'utf-8'))).toEqual(['old']);
           }
+          writer = spawnCrashWorker('writer-replace', dir);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          // Writer is blocked behind reader's exclusive lock; primary has NOT flipped yet.
+          expect(fs.existsSync(path.join(dir, 'operation-acknowledged'))).toBe(false);
 
-          writer = spawnCrashWorker('crash-replace-after-primary', dir);
-          await waitForFile(writer, path.join(dir, 'reached'));
-          await killWorker(writer);
-
-          // Recover dead lock so warm reader acquires lock and rechecks pending.json under lock.
-          expect(
-            recoverStaleFileLock(path.join(dir, 'memory_store.json.lock'), { allWritersStopped: true }).recovered
-          ).toBe(true);
-
-          fs.writeFileSync(path.join(dir, 'memory_store.json'), '{corrupt after crash', 'utf-8');
-          fs.writeFileSync(path.join(dir, 'continue-reader'), 'continue', 'utf-8');
+          fs.writeFileSync(path.join(dir, 'continue-reader'), 'go', 'utf-8');
           expect((await reader.done).code).toBe(0);
+          expect((await writer.done).code).toBe(0);
 
-          const observed = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf-8')) as {
+          const snap = JSON.parse(fs.readFileSync(path.join(dir, 'reader-out.json'), 'utf-8')) as {
             ok: boolean;
-            errorCode?: string;
-            outcome?: string;
+            activeIds: string[];
+            records: Array<{ id: string; status: string; tags: string[] }>;
           };
-          expect(observed.ok).toBe(false);
-          expect(observed.errorCode).toBe('PENDING_TRANSACTION_PRIMARY_UNREADABLE');
-          expect(observed.outcome).toBe('uncertain');
+          expect(snap.ok).toBe(true);
+          expect(snap.activeIds).toEqual(['old']);
+          expect(snap.records).toEqual([{ id: 'old', status: 'active', tags: [] }]);
+          expect(new SqliteStore(dir).getActive().map((r) => r.id)).toEqual(['replacement']);
         } finally {
           await killWorker(reader);
           if (writer) await killWorker(writer);
         }
+      }
+
+      // 2. No phantom-empty snapshot across concurrent set('y') + forget('x'):
+      {
+        const dir = tmpDir('hm-r4-no-phantom-empty-');
+        const setup = new SqliteStore(dir);
+        setup.set({ id: 'x', category: 'decision', content: 'Initial x' });
+
+        const reader = spawnCrashWorker('reader-pause-after-primary', dir, 'reader-out.json');
+        let writer: SpawnedWorker | undefined;
+        try {
+          await waitForFile(reader, path.join(dir, 'reader-read-primary'));
+          writer = spawnCrashWorker('writer-set-and-forget', dir);
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          expect(fs.existsSync(path.join(dir, 'operation-acknowledged'))).toBe(false);
+
+          fs.writeFileSync(path.join(dir, 'continue-reader'), 'go', 'utf-8');
+          expect((await reader.done).code).toBe(0);
+          expect((await writer.done).code).toBe(0);
+
+          const snap = JSON.parse(fs.readFileSync(path.join(dir, 'reader-out.json'), 'utf-8')) as {
+            ok: boolean;
+            activeIds: string[];
+          };
+          expect(snap.ok).toBe(true);
+          expect(snap.activeIds).toEqual(['x']);
+          expect(new SqliteStore(dir).getActive().map((r) => r.id)).toEqual(['y']);
+        } finally {
+          await killWorker(reader);
+          if (writer) await killWorker(writer);
+        }
+      }
+
+      // 3. No spurious PENDING_TRANSACTION_STATE_AMBIGUOUS on a healthy store during
+      //    concurrent setAndSupersede() (tx1) + follow-up set() (tx2):
+      {
+        const dir = tmpDir('hm-r4-no-spurious-ambiguous-');
+        const setup = new SqliteStore(dir);
+        setup.set({ id: 'old', category: 'decision', content: 'Old fact' });
+
+        const writer = spawnCrashWorker('writer-pause-at-pending', dir);
+        let reader: SpawnedWorker | undefined;
+        try {
+          await waitForFile(writer, path.join(dir, 'writer-at-pending'));
+          // Reader starts while tx1's pending.json is live on disk and writer holds the exclusive lock.
+          reader = spawnCrashWorker('reader-plain', dir, 'reader-out.json');
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          expect(fs.existsSync(path.join(dir, 'reader-out.json'))).toBe(false);
+
+          // Let tx1 complete cleanly; reader acquires lock next and sees a valid consistent snapshot.
+          fs.writeFileSync(path.join(dir, 'continue-writer'), 'go', 'utf-8');
+          expect((await writer.done).code).toBe(0);
+          expect((await reader.done).code).toBe(0);
+
+          const snap = JSON.parse(fs.readFileSync(path.join(dir, 'reader-out.json'), 'utf-8')) as {
+            ok: boolean;
+            activeIds?: string[];
+            errorCode?: string;
+          };
+          expect(snap.ok).toBe(true);
+          expect(snap.errorCode).toBeUndefined();
+          expect(snap.activeIds).toEqual(['replacement']);
+        } finally {
+          await killWorker(writer);
+          if (reader) await killWorker(reader);
+        }
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R4: handles concurrent first-store initialization consistently, preserves strict read-only semantics, and enforces lock-permission + recover-lock CLI rules',
+    async () => {
+      // 1. Concurrent first-store initialization (empty dir: simultaneous reader + writer).
+      const initDir = tmpDir('hm-r4-first-init-');
+      const rWorker = spawnCrashWorker('reader-plain', initDir, 'reader-out.json');
+      const wWorker = spawnCrashWorker('writer-replace', initDir);
+      expect((await rWorker.done).code).toBe(0);
+      expect((await wWorker.done).code).toBe(0);
+      const initSnap = JSON.parse(fs.readFileSync(path.join(initDir, 'reader-out.json'), 'utf-8')) as {
+        ok: boolean;
+        activeIds: string[];
+      };
+      expect(initSnap.ok).toBe(true);
+      expect([[], ['replacement']]).toContainEqual(initSnap.activeIds);
+      expect(new SqliteStore(initDir).getActive().map((r) => r.id)).toEqual(['replacement']);
+
+      // 2. Read-only semantics: locked reads NEVER promote, mutate, or delete primary, journal, pending, or .bak.
+      const roDir = tmpDir('hm-r4-readonly-semantics-');
+      const roSetup = new SqliteStore(roDir);
+      roSetup.set({ id: 'old', category: 'decision', content: 'Old fact' });
+      const crashW = spawnCrashWorker('crash-replace-after-primary', roDir);
+      try {
+        await waitForFile(crashW, path.join(roDir, 'reached'));
+      } finally {
+        await killWorker(crashW);
+      }
+      recoverStaleFileLock(path.join(roDir, 'memory_store.json.lock'), { allWritersStopped: true });
+      const trackedFiles = [
+        path.join(roDir, 'memory_store.json'),
+        path.join(roDir, 'memory_store.json.bak'),
+        path.join(roDir, 'memory_store.json.pending.json')
+      ];
+      const beforeHashes = trackedFiles.map((f) => sha256Hex(fs.readFileSync(f)));
+      const readerStore = new SqliteStore(roDir);
+      expect(readerStore.getActive().map((r) => r.id)).toEqual(['replacement']);
+      expect(readerStore.get('old')?.status).toBe('superseded');
+      expect(readerStore.getAll()).toHaveLength(2);
+      expect(readerStore.search('Replacement').filter((r) => r.status === 'active').map((r) => r.id)).toEqual(['replacement']);
+      const afterHashes = trackedFiles.map((f) => sha256Hex(fs.readFileSync(f)));
+      expect(afterHashes).toEqual(beforeHashes);
+      expect(fs.existsSync(path.join(roDir, 'memory_store.json.lock'))).toBe(false);
+
+      // 3. Read-only lock permission failure (EACCES on lock sentinel) -> fails closed, never returns empty [].
+      const permDir = tmpDir('hm-r4-perm-denied-');
+      new SqliteStore(permDir).set({ id: 'keep', category: 'decision', content: 'Existing fact' });
+      const permWorker = spawnCrashWorker('read-permission-denied', permDir, 'perm-out.json');
+      expect((await permWorker.done).code).toBe(0);
+      const permRes = JSON.parse(fs.readFileSync(path.join(permDir, 'perm-out.json'), 'utf-8')) as {
+        ok: boolean;
+        errorCode?: string;
+        outcome?: string;
+        reason?: string;
+        causeCode?: string;
+      };
+      expect(permRes.ok).toBe(false);
+      expect(permRes.errorCode).toBe('RECOVERY_LOCK_UNAVAILABLE');
+      expect(permRes.outcome).toBe('uncertain');
+      expect(permRes.reason).toBe('permission_denied');
+      expect(permRes.causeCode).toBe('EACCES');
+
+      // 4. Supported CLI `recover-lock`: requires --all-writers-and-readers-stopped, refuses live owner,
+      //    and preserves memory_store.json, .tombstones.ndjson, and .pending.json byte-for-byte.
+      const cliWs = tmpDir('hm-r4-recover-lock-cli-');
+      const cliMemDir = path.join(cliWs, '.hypersabmemory');
+      const cliEngine = new TemporalMemoryEngine(cliWs);
+      const s1 = cliEngine.remember('decision', 'Keep forgotten canary');
+      cliEngine.forget(s1.id);
+      new SqliteStore(cliMemDir).set({ id: 'old', category: 'decision', content: 'Active before crash' });
+      const cliCrash = spawnCrashWorker('crash-replace-after-primary', cliMemDir);
+      try {
+        await waitForFile(cliCrash, path.join(cliMemDir, 'reached'));
+      } finally {
+        await killWorker(cliCrash);
+      }
+      const cliLockPath = path.join(cliMemDir, 'memory_store.json.lock');
+      const sentinel = JSON.parse(fs.readFileSync(cliLockPath, 'utf-8')) as { pid: number; token: string };
+      const preservedPaths = [
+        path.join(cliMemDir, 'memory_store.json'),
+        path.join(cliMemDir, 'memory_store.json.tombstones.ndjson'),
+        path.join(cliMemDir, 'memory_store.json.pending.json')
+      ];
+      const preservedBefore = preservedPaths.map((f) => sha256Hex(fs.readFileSync(f)));
+
+      // Missing confirmation flag -> refused (non-zero), lock untouched.
+      await expect(
+        execFileAsync(process.execPath, [LOCAL_CLI, 'recover-lock'], { cwd: cliWs, windowsHide: true })
+      ).rejects.toThrow();
+      expect(fs.existsSync(cliLockPath)).toBe(true);
+
+      // Wrong token pin -> refused (non-zero), lock untouched.
+      await expect(
+        execFileAsync(
+          process.execPath,
+          [LOCAL_CLI, 'recover-lock', '--all-writers-and-readers-stopped', '--expected-token', 'wrong-tok'],
+          { cwd: cliWs, windowsHide: true }
+        )
+      ).rejects.toThrow();
+      expect(fs.existsSync(cliLockPath)).toBe(true);
+
+      // Valid recovery with exact pid + token -> succeeds, removes ONLY lock, preserves all persistence files.
+      const recOut = await execFileAsync(
+        process.execPath,
+        [
+          LOCAL_CLI,
+          'recover-lock',
+          '--all-writers-and-readers-stopped',
+          '--expected-pid',
+          String(sentinel.pid),
+          '--expected-token',
+          sentinel.token
+        ],
+        { cwd: cliWs, windowsHide: true }
+      );
+      expect(recOut.stdout).toContain('Recovered stale lock');
+      expect(fs.existsSync(cliLockPath)).toBe(false);
+      expect(preservedPaths.map((f) => sha256Hex(fs.readFileSync(f)))).toEqual(preservedBefore);
+
+      // Live owner lock -> CLI refuses to recover.
+      const liveLease = acquireFileLock(cliLockPath, 200);
+      try {
+        await expect(
+          execFileAsync(process.execPath, [LOCAL_CLI, 'recover-lock', '--all-writers-and-readers-stopped'], {
+            cwd: cliWs,
+            windowsHide: true
+          })
+        ).rejects.toThrow();
+        expect(fs.existsSync(cliLockPath)).toBe(true);
+      } finally {
+        releaseFileLock(cliLockPath, liveLease);
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R4: CLI, MCP, and Dashboard callers propagate integrity and lock failures instead of returning empty results',
+    async () => {
+      const ws = tmpDir('hm-r4-callers-failclosed-');
+      const memDir = path.join(ws, '.hypersabmemory');
+      const engine = new TemporalMemoryEngine(ws);
+      const saved = engine.remember('decision', 'Caller propagation test decision');
+      const tombPath = path.join(memDir, 'memory_store.json.tombstones.ndjson');
+      const lockPath = path.join(memDir, 'memory_store.json.lock');
+      const deadPid = await spawnDeadPid();
+
+      const httpGet = (port: number, route: string): Promise<{ status: number; body: string }> =>
+        new Promise((resolve, reject) => {
+          http.get(`http://127.0.0.1:${port}${route}`, (res) => {
+            let body = '';
+            res.on('data', (chunk: Buffer) => { body += chunk.toString('utf-8'); });
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+          }).on('error', reject);
+        });
+
+      const dashboard = new DashboardServer(0, ws);
+      const port = await dashboard.start();
+
+      const mcpServer = new HyperSABMemoryMcpServer(ws);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const mcpClient = new Client({ name: 'r4-caller-test', version: '1.0.0' });
+      await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+      try {
+        // Sanity: healthy dashboard endpoints return 200.
+        const healthyStatus = await httpGet(port, '/api/status');
+        expect(healthyStatus.status).toBe(200);
+        expect(JSON.parse(healthyStatus.body).counts.active).toBe(1);
+
+        // Fault 1: Corrupt interior tombstone journal -> TOMBSTONE_JOURNAL_CORRUPT across CLI, MCP, Dashboard.
+        fs.writeFileSync(tombPath, '{"corrupt_interior":true}\n{"id":"x","status":"forgotten","invalidAt":"t"}\n', 'utf-8');
+
+        // CLI list, forget, remember MUST fail with non-zero exit code.
+        for (const args of [
+          [LOCAL_CLI, 'list'],
+          [LOCAL_CLI, 'list', '--query', 'decision'],
+          [LOCAL_CLI, 'forget', saved.id],
+          [LOCAL_CLI, 'remember', '-c', 'general', 'Should fail closed']
+        ]) {
+          await expect(execFileAsync(process.execPath, args, { cwd: ws, windowsHide: true })).rejects.toThrow();
+        }
+
+        // MCP tools MUST return isError: true with TOMBSTONE_JOURNAL_CORRUPT (never empty []).
+        for (const [toolName, toolArgs] of [
+          ['hypersabmemory_query', { query: 'decision', source: 'memory' }],
+          ['hypersabmemory_get_context', {}],
+          ['hypersabmemory_context_block', {}],
+          ['hypersabmemory_query_evidence', { query: 'decision' }],
+          ['hypersabmemory_remember', { category: 'general', content: 'Must fail' }],
+          ['hypersabmemory_forget', { id: saved.id }]
+        ] as const) {
+          const resp = await mcpClient.callTool({ name: toolName, arguments: toolArgs });
+          expect(resp.isError, `MCP tool ${toolName} must fail closed`).toBe(true);
+          const text = (resp.content as Array<{ text?: string }>)[0]?.text ?? '';
+          expect(text).toContain('TOMBSTONE_JOURNAL_CORRUPT');
+        }
+        await expect(mcpClient.readResource({ uri: 'hypersabmemory://context-block' })).rejects.toThrow();
+
+        // Dashboard endpoints MUST return HTTP 503 with TOMBSTONE_JOURNAL_CORRUPT (never HTTP 200 or empty []).
+        for (const route of ['/api/status', '/api/search?q=decision', '/api/context']) {
+          const res = await httpGet(port, route);
+          expect(res.status, `Dashboard ${route} must return 503`).toBe(503);
+          const parsed = JSON.parse(res.body) as { ok: boolean; code?: string };
+          expect(parsed.ok).toBe(false);
+          expect(parsed.code).toBe('TOMBSTONE_JOURNAL_CORRUPT');
+        }
+
+        // Fault 2: Stale dead lock sentinel -> RECOVERY_LOCK_UNAVAILABLE across CLI, MCP, Dashboard.
+        fs.rmSync(tombPath, { force: true });
+        fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, token: 'dead-caller-tok', acquiredAt: Date.now() }), 'utf-8');
+
+        await expect(execFileAsync(process.execPath, [LOCAL_CLI, 'list'], { cwd: ws, windowsHide: true })).rejects.toThrow();
+
+        const mcpLocked = await mcpClient.callTool({ name: 'hypersabmemory_query', arguments: { query: 'decision' } });
+        expect(mcpLocked.isError).toBe(true);
+        expect((mcpLocked.content as Array<{ text?: string }>)[0]?.text).toContain('RECOVERY_LOCK_UNAVAILABLE');
+
+        const dashLocked = await httpGet(port, '/api/status');
+        expect(dashLocked.status).toBe(503);
+        const dashParsed = JSON.parse(dashLocked.body) as { ok: boolean; code?: string; reason?: string };
+        expect(dashParsed.ok).toBe(false);
+        expect(dashParsed.code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+        expect(dashParsed.reason).toBe('stale_dead_owner');
+      } finally {
+        fs.rmSync(lockPath, { force: true });
+        fs.rmSync(tombPath, { force: true });
+        await mcpClient.close();
+        dashboard.stop();
       }
     },
     30_000

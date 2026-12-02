@@ -9,6 +9,8 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { LockAcquireError } from '../memory/fileLock.js';
+import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HybridSearchEngine } from '../memory/hybridSearch.js';
@@ -86,6 +88,7 @@ export class DashboardServer {
    */
   private async buildLiveHeader(): Promise<string> {
     const snapshot = await this.autoCommit.getSnapshot();
+    const memSnapshot = this.memory.getContextSnapshot();
     return this.harness.generateHeader({
       workspaceName: path.basename(this.workspaceDir),
       modifiedFiles: snapshot.modifiedFiles,
@@ -93,8 +96,8 @@ export class DashboardServer {
       lastCommitHash: snapshot.lastCommitHash,
       lastCommitTime: snapshot.lastCommitTime,
       recentDiff: snapshot.recentDiff,
-      memorySummary: this.memory.getSummary(),
-      contextBlock: this.memory.getContextBlock(),
+      memorySummary: memSnapshot.summary,
+      contextBlock: memSnapshot.contextBlock,
       structuralGraphSummary: this.graph.getGraphSummary()
     });
   }
@@ -234,46 +237,63 @@ export class DashboardServer {
           }
         }
 
-        // Endpoint: /api/status
-        if (url.pathname === '/api/status') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+        try {
+          // Endpoint: /api/status
+          if (url.pathname === '/api/status') {
+            const mem = this.memory.getDashboardSnapshot(24);
+            const payload = JSON.stringify({
+              status: 'online',
+              workspace: this.workspaceDir,
+              graph: this.graph.getGraphSummary(),
+              memory: mem.summary,
+              records: mem.records,
+              counts: mem.counts,
+              timestamp: new Date().toISOString()
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(payload);
+            return;
+          }
+
+          // Endpoint: /api/search
+          if (url.pathname === '/api/search') {
+            const q = url.searchParams.get('q') || '';
+            const results = this.hybridSearch.search(q);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(results));
+            return;
+          }
+
+          // Endpoint: /api/history
+          if (url.pathname === '/api/history') {
+            const history = await this.autoCommit.getHistory(15);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(history));
+            return;
+          }
+
+          // Endpoint: /api/context (live context harness header + token meter)
+          if (url.pathname === '/api/context') {
+            const header = await this.buildLiveHeader();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              header,
+              tokens: TokenCompressor.estimateTokens(header),
+              ceiling: TOKEN_CEILING
+            }));
+            return;
+          }
+        } catch (err) {
+          const isIntegrity = err instanceof MemoryStoreIntegrityError || err instanceof LockAcquireError;
+          res.writeHead(isIntegrity ? 503 : 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
-            status: 'online',
-            workspace: this.workspaceDir,
-            graph: this.graph.getGraphSummary(),
-            memory: this.memory.getSummary(),
-            records: this.memory.getLedger(24),
-            counts: this.memory.getCounts(),
-            timestamp: new Date().toISOString()
-          }));
-          return;
-        }
-
-        // Endpoint: /api/search
-        if (url.pathname === '/api/search') {
-          const q = url.searchParams.get('q') || '';
-          const results = this.hybridSearch.search(q);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(results));
-          return;
-        }
-
-        // Endpoint: /api/history
-        if (url.pathname === '/api/history') {
-          const history = await this.autoCommit.getHistory(15);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(history));
-          return;
-        }
-
-        // Endpoint: /api/context (live context harness header + token meter)
-        if (url.pathname === '/api/context') {
-          const header = await this.buildLiveHeader();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            header,
-            tokens: TokenCompressor.estimateTokens(header),
-            ceiling: TOKEN_CEILING
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            ...(err instanceof MemoryStoreIntegrityError
+              ? { code: err.code, outcome: err.outcome, reason: err.reason }
+              : err instanceof LockAcquireError
+                ? { code: 'RECOVERY_LOCK_UNAVAILABLE', reason: err.reason }
+                : {})
           }));
           return;
         }

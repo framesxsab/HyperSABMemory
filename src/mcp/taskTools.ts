@@ -670,7 +670,7 @@ export function executeTaskTool(
         if (indexed.get(key)?.some(terms => excerptTerms.every(term => terms.has(term)))) continue;
         records.push({ id: `source_ref:${source.path}`, category: 'general', content: excerpt, artifacts: [source.path], status: 'active', timestamp: new Date().toISOString() });
       }
-      const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => [...memory.getActive(), ...records] });
+      const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => [...active, ...records] });
       const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts);
       const reported = new Set(grounded.staleSources.map(source => sourceKey(source.path)));
       grounded.staleSources.push(...stale.filter(source => !reported.has(sourceKey(source.path))));

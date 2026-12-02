@@ -29,7 +29,7 @@ import {
   sourceKey
 } from '../memory/groundedSearch.js';
 import { TASK_TOOLS, TASK_LIST_RESOURCE, executeTaskTool, listActiveTasks } from './taskTools.js';
-import { MemoryRecord, StructuredMemory } from '../memory/sqliteStore.js';
+import { MemoryRecord, MemoryStoreIntegrityError, StructuredMemory } from '../memory/sqliteStore.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
@@ -103,7 +103,7 @@ export function selectQueryRecords(
   source: QuerySource
 ): MemoryRecord[] {
   if (source === 'graph') {
-    return mapGraphHitsToRecords(hybrid.search(query, limit));
+    return mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   }
 
   const memoryLeg = hybrid.searchRecords(query, limit);
@@ -111,7 +111,7 @@ export function selectQueryRecords(
 
   const remaining = Math.max(0, limit - memoryLeg.length);
   if (remaining === 0) return memoryLeg;
-  const graphLeg = mapGraphHitsToRecords(hybrid.search(query, limit));
+  const graphLeg = mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   return [...memoryLeg, ...graphLeg.slice(0, remaining)];
 }
 
@@ -387,6 +387,7 @@ export class HyperSABMemoryMcpServer {
           }
 
           const snapshot = await this.autoCommit.getSnapshot();
+          const memSnapshot = this.memory.getContextSnapshot();
           const header = this.harness.generateHeader({
             workspaceName: path.basename(this.workspaceDir),
             activeFile: activeFile || undefined,
@@ -396,8 +397,8 @@ export class HyperSABMemoryMcpServer {
             lastCommitTime: snapshot.lastCommitTime,
             modifiedFiles: snapshot.modifiedFiles,
             recentDiff: snapshot.recentDiff,
-            memorySummary: this.memory.getSummary(),
-            contextBlock: this.memory.getContextBlock(),
+            memorySummary: memSnapshot.summary,
+            contextBlock: memSnapshot.contextBlock,
             structuralGraphSummary: this.graph.getGraphSummary(),
             activeFileContent
           });
@@ -680,6 +681,12 @@ export class HyperSABMemoryMcpServer {
 
         throw new Error(`Unknown tool: ${name}`);
       } catch (err: any) {
+        if (err instanceof MemoryStoreIntegrityError) {
+          return {
+            content: [{ type: 'text', text: `Error [${err.code}]: ${err.message}` }],
+            isError: true
+          };
+        }
         return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
       }
     });
