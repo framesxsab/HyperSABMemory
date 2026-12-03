@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { buildContextBlock } from './contextBlock.js';
 import { LockAcquireError } from './fileLock.js';
-import { MemoryStoreIntegrityError, SqliteStore, MemoryRecord, StructuredMemory } from './sqliteStore.js';
+import { MemoryStoreIntegrityError, SqliteStore, MemoryRecord, StructuredMemory, hasMemoryStoreArtifacts } from './sqliteStore.js';
 import { SEED_TAG } from './seeding.js';
 
 export class TemporalMemoryEngine {
@@ -71,6 +71,33 @@ export class TemporalMemoryEngine {
     return this.store.search(searchTerm)
       .filter((record) => (record.status ?? 'active') === 'active')
       .slice(0, limit);
+  }
+
+  /**
+   * Returns true if `.hypersabmemory/` contains any memory store persistence artifact
+   * (primary, `.bak`, `.tmp`, `.pending.json`, `.tombstones.ndjson`, or `.lock`).
+   */
+  public static hasStoreArtifacts(workspaceDir: string = '.'): boolean {
+    return hasMemoryStoreArtifacts(path.join(workspaceDir, '.hypersabmemory'));
+  }
+
+  /**
+   * Returns all memory records (active, superseded, forgotten) from one locked authoritative snapshot.
+   */
+  public getAll(): MemoryRecord[] {
+    return this.store.getAll();
+  }
+
+  /**
+   * Authoritative read-only store health check under the exclusive lock.
+   */
+  public inspectStoreHealth(): {
+    records: MemoryRecord[];
+    primaryPresent: boolean;
+    primaryValid: boolean;
+    recoveredFrom?: string;
+  } {
+    return this.store.inspectHealth();
   }
 
   /**

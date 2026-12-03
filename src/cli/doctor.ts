@@ -8,7 +8,10 @@ import { resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { estimateNaiveCorpusTokens } from '../eval/tokenEfficiency.js';
 import { buildContextBlock } from '../memory/contextBlock.js';
-import { readActiveTasks, readStoreRecords } from './cliUtils.js';
+import { LockAcquireError } from '../memory/fileLock.js';
+import { MemoryStoreIntegrityError, type MemoryRecord } from '../memory/sqliteStore.js';
+import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { readActiveTasks } from './cliUtils.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -94,17 +97,43 @@ async function checkStoreContainment(cwd: string): Promise<DoctorCheck> {
   return { name: 'store-containment', ok: true, detail: '.hypersabmemory/ excluded in git info/exclude' };
 }
 
-function checkStoreParseable(cwd: string): DoctorCheck {
-  const storePath = path.join(cwd, '.hypersabmemory', 'memory_store.json');
-  if (!fs.existsSync(storePath)) {
-    return { name: 'store', ok: true, detail: 'no store yet (created on first remember)' };
+function inspectStoreHealth(cwd: string): { check: DoctorCheck; records: MemoryRecord[] | null } {
+  if (!TemporalMemoryEngine.hasStoreArtifacts(cwd)) {
+    return {
+      check: { name: 'store', ok: true, detail: 'no store yet (created on first remember)' },
+      records: []
+    };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(storePath, 'utf-8'));
-    if (!Array.isArray(parsed)) throw new Error('not an array');
-    return { name: 'store', ok: true, detail: `${parsed.length} record(s), valid JSON` };
+    const health = new TemporalMemoryEngine(cwd).inspectStoreHealth();
+    if (!health.primaryValid) {
+      const via = health.recoveredFrom ? ` (fallback readable from ${health.recoveredFrom})` : '';
+      return {
+        check: { name: 'store', ok: false, detail: `corrupt store: primary memory_store.json is unreadable or not a valid JSON array${via}` },
+        records: null
+      };
+    }
+    return {
+      check: { name: 'store', ok: true, detail: `${health.records.length} record(s), valid JSON` },
+      records: health.records
+    };
   } catch (err) {
-    return { name: 'store', ok: false, detail: `corrupt store: ${(err as Error).message}` };
+    if (err instanceof MemoryStoreIntegrityError) {
+      return {
+        check: { name: 'store', ok: false, detail: `[${err.code}] ${err.message}` },
+        records: null
+      };
+    }
+    if (err instanceof LockAcquireError) {
+      return {
+        check: { name: 'store', ok: false, detail: `[RECOVERY_LOCK_UNAVAILABLE] ${err.message}` },
+        records: null
+      };
+    }
+    return {
+      check: { name: 'store', ok: false, detail: `corrupt store: ${err instanceof Error ? err.message : String(err)}` },
+      records: null
+    };
   }
 }
 
@@ -239,8 +268,7 @@ export function verifyMcpLaunch(cwd: string, timeoutMs: number = 5000): Promise<
   });
 }
 
-async function collectCounters(cwd: string): Promise<DoctorCounters> {
-  const records = readStoreRecords(cwd);
+async function collectCounters(cwd: string, records: MemoryRecord[]): Promise<DoctorCounters> {
   const active = records.filter((record) => (record.status ?? 'active') === 'active');
   const activeTasks = readActiveTasks(cwd);
   const counters: DoctorCounters = {
@@ -298,6 +326,7 @@ function checkDashboardPort(port: number): Promise<DoctorCheck> {
  * are missing git and an unparseable store.
  */
 export async function runDoctor(cwd: string = process.cwd(), options: DoctorOptions = {}): Promise<DoctorReport> {
+  const storeHealth = inspectStoreHealth(cwd);
   const checks: DoctorCheck[] = [
     await checkGitOnPath(),
     await checkInsideWorkTree(cwd),
@@ -307,12 +336,12 @@ export async function runDoctor(cwd: string = process.cwd(), options: DoctorOpti
       ok: true,
       detail: 'automatic checkpoints stage all trackable changes at the repository root; subdirectory workspaces are blocked'
     },
-    checkStoreParseable(cwd),
+    storeHealth.check,
     checkMcpConfigs(cwd),
     await verifyMcpLaunch(cwd, options.verifyTimeoutMs ?? 5000),
     await checkDashboardPort(4321)
   ];
-  const counters = await collectCounters(cwd);
+  const counters = storeHealth.records !== null ? await collectCounters(cwd, storeHealth.records) : undefined;
   const ok = checks.every((check) => check.ok);
-  return { checks, ok, counters };
+  return { checks, ok, ...(counters ? { counters } : {}) };
 }

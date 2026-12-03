@@ -10,7 +10,7 @@ import { HybridSearchEngine, recordSearchText, tokenizeSearchQuery, tokenizeSear
 import { excerptFor, isExplicitGroundedQuery, searchGrounded, sourceKey, type GroundedResult } from '../memory/groundedSearch.js';
 import { FILE_EVENT_FACT_PATTERN } from '../memory/contextBlock.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
-import type { MemoryRecord } from '../memory/sqliteStore.js';
+import { MemoryStoreIntegrityError, type MemoryRecord } from '../memory/sqliteStore.js';
 import { findDecisionClaims } from '../memory/claimVerification.js';
 
 const text = { type: 'string' };
@@ -76,8 +76,7 @@ function collectTaskMemories(
   matchedSources: string[];
   attribution: 'recorded_memory';
 }> {
-  const storeDir = path.join(workspaceDir, '.hypersabmemory');
-  if (!fs.existsSync(path.join(storeDir, 'memory_store.json')) && !fs.existsSync(path.join(storeDir, 'memory_store.json.bak'))) {
+  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) {
     return [];
   }
   const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
@@ -725,6 +724,9 @@ export function executeTaskTool(
     if (error instanceof TaskError) {
       const { currentTask: _currentTask, ...details } = error.details;
       return result({ error: { code: error.code, message: error.message, details } }, true);
+    }
+    if (error instanceof MemoryStoreIntegrityError) {
+      return result({ error: { code: error.code, message: error.message } }, true);
     }
     return result({ error: { code: 'TASK_OPERATION_FAILED', message: error instanceof Error ? error.message : 'Task operation failed' } }, true);
   }

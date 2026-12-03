@@ -16,6 +16,7 @@ import { FileWatcherHook } from '../hooks/fileWatcher.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HyperSABMemoryMcpServer } from '../mcp/server.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
 import { OneShotSetupEngine, printSetupOutcome } from './oneShotSetup.js';
 import { DashboardServer } from '../server/dashboardServer.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
@@ -97,10 +98,16 @@ program
   .command('init')
   .description('Initialize HyperSABMemory environment and core blueprint docs in current directory')
   .action(() => {
-    console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
-    const engine = new TemporalMemoryEngine(process.cwd());
-    engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
-    console.log(picocolors.green('✔ Initialized .hypersabmemory/ store and Memory.md state log.'));
+    try {
+      console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
+      const engine = new TemporalMemoryEngine(process.cwd());
+      engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
+      console.log(picocolors.green('✔ Initialized .hypersabmemory/ store and Memory.md state log.'));
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Init failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+    }
   });
 
 // Command: watch
@@ -178,8 +185,14 @@ program
   .description('Print a paste-ready forward handoff brief (--story for a ledger-only retrospective)')
   .option('--story', 'Deterministic captain\'s-log retrospective built purely from local ledgers', false)
   .action(async (options) => {
-    const brief = await buildHandoffBrief(process.cwd(), { story: options.story === true });
-    console.log(brief);
+    try {
+      const brief = await buildHandoffBrief(process.cwd(), { story: options.story === true });
+      console.log(brief);
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Handoff failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+    }
   });
 
 // Command: diff
@@ -255,18 +268,24 @@ program
   .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and safely sync HyperSABMemory')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .action((options) => {
-    const engine = new TemporalMemoryEngine(process.cwd());
-    const adapters = new UniversalAdaptersEngine(process.cwd());
-    const result = adapters.syncAllAdapters({
-      contextBlock: engine.getContextBlock(),
-      preserveTrackedFiles: options.injectTracked !== true
-    });
-    console.log(picocolors.green(`✔ Injected ${result.createdFiles.length} adapter files (ingested ${result.ingested.length} native rules).`));
-    for (const file of result.createdFiles) {
-      console.log(picocolors.gray(`  ${file}`));
-    }
-    if (result.skippedTrackedFiles.length > 0) {
-      console.log(picocolors.yellow(`ℹ Preserved tracked files: ${result.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`));
+    try {
+      const engine = new TemporalMemoryEngine(process.cwd());
+      const adapters = new UniversalAdaptersEngine(process.cwd());
+      const result = adapters.syncAllAdapters({
+        contextBlock: engine.getContextBlock(),
+        preserveTrackedFiles: options.injectTracked !== true
+      });
+      console.log(picocolors.green(`✔ Injected ${result.createdFiles.length} adapter files (ingested ${result.ingested.length} native rules).`));
+      for (const file of result.createdFiles) {
+        console.log(picocolors.gray(`  ${file}`));
+      }
+      if (result.skippedTrackedFiles.length > 0) {
+        console.log(picocolors.yellow(`ℹ Preserved tracked files: ${result.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`));
+      }
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Inject failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
     }
   });
 
@@ -290,6 +309,15 @@ program
   .description('Show whether MCP access files exist and which tools agents can call')
   .action(() => {
     const root = process.cwd();
+    let activeRecords: number;
+    try {
+      activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Status failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+      return;
+    }
     let anyUnwired = false;
     console.log(picocolors.cyan('\nHyperSABMemory access status\n'));
     for (const target of MCP_HOST_TARGETS) {
@@ -308,7 +336,6 @@ program
         console.log(`  ${picocolors.yellow('○')} ${target.file} (exists, hypersabmemory not configured)`);
       }
     }
-    const activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
     const activeTasks = readActiveTasks(root).length;
     console.log(picocolors.cyan(`\nLocal store: ${activeRecords} active memory record(s), ${activeTasks} active task(s)`));
     console.log(picocolors.cyan('\nAgent tools:'));

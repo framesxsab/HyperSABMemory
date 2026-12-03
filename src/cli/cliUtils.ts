@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
+import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import type { TaskRecord } from '../memory/taskLedger.js';
 
 /**
@@ -15,18 +16,15 @@ export function parseIntervalMinutes(raw: string): number | null {
 }
 
 /**
- * Read-only peek at the local memory store. Returns [] when the store is
- * absent or unreadable; never creates files or instantiates engines.
+ * Authoritative read-only snapshot of the local memory store for CLI callers.
+ * Returns [] without creating `.hypersabmemory/` when no memory store artifacts
+ * exist; otherwise delegates to the locked TemporalMemoryEngine snapshot API so
+ * exclusive locking, pending transactions, and durable tombstones are enforced
+ * fail-closed.
  */
 export function readStoreRecords(workspaceDir: string): MemoryRecord[] {
-  const storePath = path.join(workspaceDir, '.hypersabmemory', 'memory_store.json');
-  if (!fs.existsSync(storePath)) return [];
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(storePath, 'utf-8'));
-    return Array.isArray(parsed) ? (parsed as MemoryRecord[]) : [];
-  } catch {
-    return [];
-  }
+  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) return [];
+  return new TemporalMemoryEngine(workspaceDir).getAll();
 }
 
 /**

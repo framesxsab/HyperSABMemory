@@ -19,7 +19,10 @@ import {
   withFileLock
 } from '../src/memory/fileLock.js';
 import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
+import { buildHandoffBrief } from '../src/cli/handoffCommand.js';
+import { runDoctor } from '../src/cli/doctor.js';
 import { MemoryStoreIntegrityError, SqliteStore } from '../src/memory/sqliteStore.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { removeTestDirs } from './testUtils.js';
@@ -1399,7 +1402,7 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
 
       const httpGet = (port: number, route: string): Promise<{ status: number; body: string }> =>
         new Promise((resolve, reject) => {
-          http.get(`http://127.0.0.1:${port}${route}`, (res) => {
+          http.get(`http://127.0.0.1:${port}${route}`, { agent: false }, (res) => {
             let body = '';
             res.on('data', (chunk: Buffer) => { body += chunk.toString('utf-8'); });
             res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
@@ -1727,6 +1730,365 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
       expect((forgetErr as MemoryStoreIntegrityError).operation).toBe('forget');
       expect((forgetErr as MemoryStoreIntegrityError).cause).toBeDefined();
       expect(new SqliteStore(dirForget).get('secret')?.status).toBe('forgotten');
+    },
+    30_000
+  );
+
+  // =========================================================================
+  // R5 Regressions — Fix 1 (Stale saveStore overwrite),
+  //                  Fix 2 (CLI handoff bypass),
+  //                  Boundary Audit (status, doctor, taskTools)
+  // =========================================================================
+
+  it(
+    'R5 Fix 1: saveStore() reloads authoritative state under lock so stale instances never drop acknowledged writes or resurrect forgotten/superseded records',
+    () => {
+      // 1. Exact Codex reproduction (both empty initial dir and pre-populated initial dir):
+      for (const seedInitial of [false, true] as const) {
+        const dir = tmpDir(`hm-r5-savestore-${seedInitial ? 'seeded' : 'empty'}-`);
+        if (seedInitial) {
+          new SqliteStore(dir).set({ id: 'initial', category: 'decision', content: 'Initial acknowledged fact' });
+        }
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const storeA = new SqliteStore(dir);
+        const storeB = new SqliteStore(dir);
+        storeB.set({ id: 'from-b', category: 'decision', content: 'Acknowledged write from instance B' });
+        expect(new SqliteStore(dir).get('from-b')?.content).toBe('Acknowledged write from instance B');
+
+        // Stale instance A calls saveStore(): MUST preserve instance B's acknowledged write.
+        storeA.saveStore();
+
+        const fresh = new SqliteStore(dir);
+        expect(fresh.get('from-b')?.content).toBe('Acknowledged write from instance B');
+        expect(storeA.get('from-b')?.content).toBe('Acknowledged write from instance B');
+        if (seedInitial) {
+          expect(fresh.get('initial')?.content).toBe('Initial acknowledged fact');
+        }
+        const rawPrimary = JSON.parse(fs.readFileSync(path.join(dir, 'memory_store.json'), 'utf-8')) as Array<{
+          id: string;
+        }>;
+        expect(rawPrimary.some((r) => r.id === 'from-b')).toBe(true);
+      }
+
+      // 2. Forgetting survives stale-instance saveStore() without resurrection:
+      const dirForget = tmpDir('hm-r5-savestore-forget-');
+      const setupForget = new SqliteStore(dirForget);
+      setupForget.set({ id: 'keep', category: 'decision', content: 'Keep active' });
+      setupForget.set({ id: 'victim', category: 'decision', content: 'FORGOTTEN_SAVESTORE_CANARY' });
+      const staleA = new SqliteStore(dirForget);
+      const writerB = new SqliteStore(dirForget);
+      writerB.forget('victim');
+      staleA.saveStore();
+      expect(new SqliteStore(dirForget).getActive().map((r) => r.id)).toEqual(['keep']);
+      expect(new SqliteStore(dirForget).get('victim')?.status).toBe('forgotten');
+      const rawForget = JSON.parse(fs.readFileSync(path.join(dirForget, 'memory_store.json'), 'utf-8')) as Array<{
+        id: string;
+        status?: string;
+      }>;
+      expect(rawForget.find((r) => r.id === 'victim')?.status).toBe('forgotten');
+
+      // 3. Supersession (setAndSupersede and supersede) survives stale-instance saveStore():
+      for (const mode of ['setAndSupersede', 'supersede'] as const) {
+        const dirSup = tmpDir(`hm-r5-savestore-${mode}-`);
+        const setupSup = new SqliteStore(dirSup);
+        setupSup.set({ id: 'old', category: 'decision', content: 'Old superseded fact' });
+        if (mode === 'supersede') {
+          setupSup.set({ id: 'replacement', category: 'decision', content: 'Replacement active fact' });
+        }
+        const staleSupA = new SqliteStore(dirSup);
+        const writerSupB = new SqliteStore(dirSup);
+        if (mode === 'setAndSupersede') {
+          writerSupB.setAndSupersede(
+            { id: 'replacement', category: 'decision', content: 'Replacement active fact' },
+            (existing) => existing.id === 'old'
+          );
+        } else {
+          writerSupB.supersede('old', 'replacement');
+        }
+        staleSupA.saveStore();
+
+        const verified = new SqliteStore(dirSup);
+        expect(verified.getActive().map((r) => r.id)).toEqual(['replacement']);
+        expect(verified.get('old')?.status).toBe('superseded');
+        expect(verified.get('old')?.tags).toContain('superseded-by:replacement');
+      }
+
+      // 4. Stale saveStore() after journal-synced forget whose primary rewrite failed repairs primary without resurrecting:
+      const dirUncertain = tmpDir('hm-r5-savestore-uncertain-forget-');
+      const initStore = new SqliteStore(dirUncertain);
+      initStore.set({ id: 'secret', category: 'decision', content: 'Uncertain primary forget' });
+      const staleUncertainA = new SqliteStore(dirUncertain);
+      const failingB = new SqliteStore(dirUncertain);
+      fs.mkdirSync(path.join(dirUncertain, 'memory_store.json.tmp'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(() => failingB.forget('secret')).toThrowError(MemoryStoreIntegrityError);
+      fs.rmSync(path.join(dirUncertain, 'memory_store.json.tmp'), { recursive: true, force: true });
+      staleUncertainA.saveStore();
+      expect(new SqliteStore(dirUncertain).getActive()).toEqual([]);
+      expect(new SqliteStore(dirUncertain).get('secret')?.status).toBe('forgotten');
+      const repaired = JSON.parse(fs.readFileSync(path.join(dirUncertain, 'memory_store.json'), 'utf-8')) as Array<{
+        id: string;
+        status?: string;
+      }>;
+      expect(repaired.find((r) => r.id === 'secret')?.status).toBe('forgotten');
+    }
+  );
+
+  it(
+    'R5 Fix 2: CLI handoff routes through authoritative locked snapshots, enforces lifecycle filtering, and fails closed without misleading stdout',
+    async () => {
+      const ws = tmpDir('hm-r5-handoff-');
+      const memDir = path.join(ws, '.hypersabmemory');
+      const engine = new TemporalMemoryEngine(ws);
+      const staleStoreA = new SqliteStore(memDir);
+      engine.remember('decision', 'Healthy active handoff decision', [], { nextSteps: 'Run R5 verification' });
+      const forgotten = engine.remember('decision', 'FORGOTTEN_HANDOFF_CANARY', [], {
+        nextSteps: 'NEVER_SHOW_FORGOTTEN_NEXT_STEP'
+      });
+      engine.forget(forgotten.id);
+      // Stale saveStore() must not expose forgotten record to handoff either.
+      staleStoreA.saveStore();
+
+      // 1. Healthy handoff (forward + --story) via CLI:
+      const healthyFwd = await execFileAsync(process.execPath, [LOCAL_CLI, 'handoff'], { cwd: ws, windowsHide: true });
+      expect(healthyFwd.stdout).toContain('# HyperSABMemory Handoff');
+      expect(healthyFwd.stdout).toContain('Healthy active handoff decision');
+      expect(healthyFwd.stdout).toContain('Run R5 verification');
+      expect(healthyFwd.stdout).not.toContain('FORGOTTEN_HANDOFF_CANARY');
+      expect(healthyFwd.stdout).not.toContain('NEVER_SHOW_FORGOTTEN_NEXT_STEP');
+
+      const healthyStory = await execFileAsync(process.execPath, [LOCAL_CLI, 'handoff', '--story'], {
+        cwd: ws,
+        windowsHide: true
+      });
+      expect(healthyStory.stdout).toContain("Captain's Log");
+      expect(healthyStory.stdout).toContain('Facts forgotten today: 1');
+
+      // 2. Durable tombstone enforcement even if primary still holds stale active entry:
+      const primaryPath = path.join(memDir, 'memory_store.json');
+      const primaryRecords = JSON.parse(fs.readFileSync(primaryPath, 'utf-8')) as Array<{
+        id: string;
+        status?: string;
+        invalidAt?: string;
+      }>;
+      const mutatedPrimary = primaryRecords.map((r) =>
+        r.id === forgotten.id ? { ...r, status: 'active', invalidAt: undefined } : r
+      );
+      fs.writeFileSync(primaryPath, JSON.stringify(mutatedPrimary, null, 2), 'utf-8');
+      const briefFromTombstones = await buildHandoffBrief(ws);
+      expect(briefFromTombstones).not.toContain('FORGOTTEN_HANDOFF_CANARY');
+      expect(briefFromTombstones).not.toContain('NEVER_SHOW_FORGOTTEN_NEXT_STEP');
+      expect(briefFromTombstones).toContain('Healthy active handoff decision');
+      const storyFromTombstones = await buildHandoffBrief(ws, { story: true });
+      expect(storyFromTombstones).toContain('Facts forgotten today: 1');
+
+      // 3. Brief lock contention: handoff waits behind live lock and succeeds once released:
+      const shortHolder = spawnCrashWorker('lock-holder', memDir, 'store');
+      try {
+        await waitForFile(shortHolder, path.join(memDir, 'holder-inside'));
+        const releaseTimer = setTimeout(() => {
+          fs.writeFileSync(path.join(memDir, 'release-holder'), 'go', 'utf-8');
+        }, 180);
+        try {
+          const waited = await execFileAsync(process.execPath, [LOCAL_CLI, 'handoff'], { cwd: ws, windowsHide: true });
+          expect(waited.stdout).toContain('Healthy active handoff decision');
+          expect(waited.stdout).not.toContain('FORGOTTEN_HANDOFF_CANARY');
+        } finally {
+          clearTimeout(releaseTimer);
+        }
+        expect((await shortHolder.done).code).toBe(0);
+      } finally {
+        await killWorker(shortHolder);
+      }
+
+      // Helper to assert CLI command fails closed with expected code on stderr and empty stdout.
+      const expectCliFailClosed = async (args: string[], expectedCode: string): Promise<void> => {
+        let failed: { code?: number; stdout?: string; stderr?: string } | undefined;
+        try {
+          await execFileAsync(process.execPath, [LOCAL_CLI, ...args], { cwd: ws, windowsHide: true });
+        } catch (err) {
+          failed = err as { code?: number; stdout?: string; stderr?: string };
+        }
+        expect(failed).toBeDefined();
+        expect(failed?.code).not.toBe(0);
+        expect((failed?.stdout ?? '').trim()).toBe('');
+        expect(failed?.stderr ?? '').toContain(expectedCode);
+      };
+
+      // 4. Held live writer lock beyond budget -> handoff & handoff --story exit non-zero, empty stdout:
+      fs.rmSync(path.join(memDir, 'holder-inside'), { force: true });
+      fs.rmSync(path.join(memDir, 'release-holder'), { force: true });
+      const longHolder = spawnCrashWorker('lock-holder', memDir, 'store');
+      try {
+        await waitForFile(longHolder, path.join(memDir, 'holder-inside'));
+        await expectCliFailClosed(['handoff'], 'RECOVERY_LOCK_UNAVAILABLE');
+        await expectCliFailClosed(['handoff', '--story'], 'RECOVERY_LOCK_UNAVAILABLE');
+        fs.writeFileSync(path.join(memDir, 'release-holder'), 'go', 'utf-8');
+        expect((await longHolder.done).code).toBe(0);
+      } finally {
+        fs.writeFileSync(path.join(memDir, 'release-holder'), 'go', 'utf-8');
+        await killWorker(longHolder);
+      }
+
+      // 5. Corrupt tombstone journal -> handoff & handoff --story fail closed:
+      const journalPath = path.join(memDir, 'memory_store.json.tombstones.ndjson');
+      const savedJournal = fs.readFileSync(journalPath);
+      fs.writeFileSync(journalPath, '{corrupt interior line\n{"id":"x","status":"forgotten","invalidAt":"2026-01-01T00:00:00.000Z"}\n', 'utf-8');
+      await expectCliFailClosed(['handoff'], 'TOMBSTONE_JOURNAL_CORRUPT');
+      await expectCliFailClosed(['handoff', '--story'], 'TOMBSTONE_JOURNAL_CORRUPT');
+      fs.writeFileSync(journalPath, savedJournal);
+
+      // 6. Unresolved pending transaction (unreadable primary AND ambiguous primary digest) -> handoff fails closed:
+      const savedPrimary = fs.readFileSync(primaryPath);
+      const pendingPath = path.join(memDir, 'memory_store.json.pending.json');
+      fs.writeFileSync(
+        pendingPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          txId: 'tx_handoff_pending',
+          operation: 'setAndSupersede',
+          beforePrimarySha256: 'a'.repeat(64),
+          afterPrimarySha256: 'b'.repeat(64),
+          tombstones: [{ id: 'old', status: 'superseded', invalidAt: '2026-01-01T00:00:00.000Z', supersededBy: 'new' }],
+          createdAt: '2026-01-01T00:00:00.000Z'
+        }),
+        'utf-8'
+      );
+      await expectCliFailClosed(['handoff'], 'PENDING_TRANSACTION_STATE_AMBIGUOUS');
+      await expectCliFailClosed(['handoff', '--story'], 'PENDING_TRANSACTION_STATE_AMBIGUOUS');
+
+      fs.writeFileSync(primaryPath, '{unreadable primary', 'utf-8');
+      await expectCliFailClosed(['handoff'], 'PENDING_TRANSACTION_PRIMARY_UNREADABLE');
+      fs.rmSync(pendingPath, { force: true });
+      fs.writeFileSync(primaryPath, savedPrimary);
+    },
+    45_000
+  );
+
+  it(
+    'R5 Boundary Audit: CLI status, doctor, and MCP task restoration enforce authoritative locked integrity without bypasses',
+    async () => {
+      // 1. CLI status & doctor on corrupt journal and stale dead-owner lock:
+      const ws = tmpDir('hm-r5-boundary-cli-');
+      const memDir = path.join(ws, '.hypersabmemory');
+      const engine = new TemporalMemoryEngine(ws);
+      engine.remember('decision', 'Boundary audit active fact');
+      const victim = engine.remember('decision', 'Boundary audit forgotten fact');
+      engine.forget(victim.id);
+
+      const okStatus = await execFileAsync(process.execPath, [LOCAL_CLI, 'status'], { cwd: ws, windowsHide: true });
+      expect(okStatus.stdout).toContain('1 active memory record(s)');
+
+      const okDoctor = await runDoctor(ws);
+      expect(okDoctor.checks.find((c) => c.name === 'store')?.ok).toBe(true);
+      expect(okDoctor.counters?.activeRecords).toBe(1);
+      expect(okDoctor.counters?.forgottenRecords).toBe(1);
+
+      // Corrupt tombstone journal -> status exits non-zero without misleading 0 count; doctor fails store check cleanly.
+      const journalPath = path.join(memDir, 'memory_store.json.tombstones.ndjson');
+      const savedJournal = fs.readFileSync(journalPath);
+      fs.writeFileSync(journalPath, '{bad journal line\n{"id":"x","status":"forgotten","invalidAt":"2026-01-01T00:00:00.000Z"}\n', 'utf-8');
+
+      let statusFail: { code?: number; stdout?: string; stderr?: string } | undefined;
+      try {
+        await execFileAsync(process.execPath, [LOCAL_CLI, 'status'], { cwd: ws, windowsHide: true });
+      } catch (err) {
+        statusFail = err as { code?: number; stdout?: string; stderr?: string };
+      }
+      expect(statusFail?.code).not.toBe(0);
+      expect((statusFail?.stdout ?? '').trim()).toBe('');
+      expect(statusFail?.stderr ?? '').toContain('TOMBSTONE_JOURNAL_CORRUPT');
+
+      const badJournalDoctor = await runDoctor(ws);
+      const storeCheckJournal = badJournalDoctor.checks.find((c) => c.name === 'store');
+      expect(storeCheckJournal?.ok).toBe(false);
+      expect(storeCheckJournal?.detail).toContain('TOMBSTONE_JOURNAL_CORRUPT');
+      expect(badJournalDoctor.counters).toBeUndefined();
+      fs.writeFileSync(journalPath, savedJournal);
+
+      // Stale dead-owner lock -> status exits non-zero; doctor fails store check cleanly.
+      const deadPid = await spawnDeadPid();
+      const lockPath = path.join(memDir, 'memory_store.json.lock');
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: deadPid, token: 'r5-dead-tok', acquiredAt: Date.now(), hostname: os.hostname() }),
+        'utf-8'
+      );
+      let statusLockFail: { code?: number; stdout?: string; stderr?: string } | undefined;
+      try {
+        await execFileAsync(process.execPath, [LOCAL_CLI, 'status'], { cwd: ws, windowsHide: true });
+      } catch (err) {
+        statusLockFail = err as { code?: number; stdout?: string; stderr?: string };
+      }
+      expect(statusLockFail?.code).not.toBe(0);
+      expect((statusLockFail?.stdout ?? '').trim()).toBe('');
+      expect(statusLockFail?.stderr ?? '').toContain('RECOVERY_LOCK_UNAVAILABLE');
+
+      const staleLockDoctor = await runDoctor(ws);
+      const storeCheckLock = staleLockDoctor.checks.find((c) => c.name === 'store');
+      expect(storeCheckLock?.ok).toBe(false);
+      expect(storeCheckLock?.detail).toContain('RECOVERY_LOCK_UNAVAILABLE');
+      expect(staleLockDoctor.counters).toBeUndefined();
+      fs.rmSync(lockPath, { force: true });
+
+      // 2. MCP hypersabmemory_task_context (taskTools.ts) must NOT short-circuit when primary + .bak are absent
+      //    but .tmp, .tombstones.ndjson, or .lock exists:
+      const taskWs = tmpDir('hm-r5-boundary-tasktools-');
+      fs.writeFileSync(path.join(taskWs, 'spec.md'), '# Auth Spec\nUse signed tokens.\n', 'utf-8');
+      const ledger = new TaskLedger(taskWs);
+      const task = ledger.create({
+        goal: 'Review auth spec',
+        acceptanceCriteria: ['Verify signed token spec'],
+        sourceRefs: ['spec.md']
+      });
+      const taskMemDir = path.join(taskWs, '.hypersabmemory');
+      // Write ONLY memory_store.json.tmp (no primary, no .bak) -> task_context must recover it via authoritative store!
+      fs.writeFileSync(
+        path.join(taskMemDir, 'memory_store.json.tmp'),
+        JSON.stringify([
+          {
+            id: 'mem_tmp_only',
+            category: 'decision',
+            content: 'Tmp-recovered decision linked to spec.md',
+            artifacts: ['spec.md'],
+            status: 'active',
+            timestamp: new Date().toISOString()
+          }
+        ]),
+        'utf-8'
+      );
+
+      const mcp = new HyperSABMemoryMcpServer(taskWs);
+      const client = new Client({ name: 'r5-tasktools-client', version: '0.0.0' });
+      const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+      try {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const recoveredRes = await client.callTool({
+          name: 'hypersabmemory_task_context',
+          arguments: { taskId: task.id }
+        });
+        expect(recoveredRes.isError).not.toBe(true);
+        const recoveredText = ((recoveredRes.content as Array<{ text?: string }>)?.[0]?.text ?? '');
+        expect(recoveredText).toContain('Tmp-recovered decision linked to spec.md');
+
+        // Remove .tmp and write ONLY corrupt .tombstones.ndjson (no primary, no .bak) -> MUST fail closed!
+        fs.rmSync(path.join(taskMemDir, 'memory_store.json.tmp'), { force: true });
+        fs.writeFileSync(
+          path.join(taskMemDir, 'memory_store.json.tombstones.ndjson'),
+          '{corrupt-only-journal\n{"id":"x","status":"forgotten","invalidAt":"2026-01-01T00:00:00.000Z"}\n',
+          'utf-8'
+        );
+        const corruptRes = await client.callTool({
+          name: 'hypersabmemory_task_context',
+          arguments: { taskId: task.id }
+        });
+        expect(corruptRes.isError).toBe(true);
+        const corruptText = ((corruptRes.content as Array<{ text?: string }>)?.[0]?.text ?? '');
+        expect(corruptText).toContain('TOMBSTONE_JOURNAL_CORRUPT');
+      } finally {
+        await client.close();
+      }
     },
     30_000
   );

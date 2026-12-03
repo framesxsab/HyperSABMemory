@@ -1,8 +1,8 @@
 # HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence Protocol
 
-Status: **R4 unified persistence consistency finalized on isolated maintenance branches (`maintenance/v1.5-memory-integrity-r4` and `maintenance/memory-lifecycle-integrity-r4`) building on frozen R3 baselines (`192c0dbfd0d2e6ab56441c23da804f84ebaaf796` / `94c5ea5fc954e528fc788ac3c477ed6a71a5f27f`), R2 baselines (`a3c889f35f2acd219f11f58ea24462c7225114df` / `aeb3d07801ee16ffa5907e0895fce723b7174d81`), and R1 candidates (`83955889ddfdf1b29fbd802ac05cd9cd3956b57e` / `e7abf16929e5d5a02b23b03e7d9301452d444b93`).**
+Status: **R5 targeted persistence closure finalized on isolated maintenance branches (`maintenance/v1.5-memory-integrity-r5` and `maintenance/memory-lifecycle-integrity-r5`) building on frozen R4 baselines (`ed734c08224b89525db62998d81eb83e5a62fee7` / `46a5d8f2041be55e377b2cd33fee436718e4faa2`), R3 baselines (`192c0dbfd0d2e6ab56441c23da804f84ebaaf796` / `94c5ea5fc954e528fc788ac3c477ed6a71a5f27f`), R2 baselines (`a3c889f35f2acd219f11f58ea24462c7225114df` / `aeb3d07801ee16ffa5907e0895fce723b7174d81`), and R1 candidates (`83955889ddfdf1b29fbd802ac05cd9cd3956b57e` / `e7abf16929e5d5a02b23b03e7d9301452d444b93`).**
 
-## 1. Confirmed Defects Remediated (R1 -> R2 -> R3 -> R4)
+## 1. Confirmed Defects Remediated (R1 -> R2 -> R3 -> R4 -> R5)
 
 1. **Forgotten-memory backup-recovery resurrection (`v1.5.0`)**:
    - Unprotected fallback from unreadable `memory_store.json` to `.tmp` or stale `.bak` allowed previously `forget()`-ten or `supersede()`-d records to reappear as `active` and be permanently republished on the next ordinary write.
@@ -26,6 +26,11 @@ Status: **R4 unified persistence consistency finalized on isolated maintenance b
      2. **Phantom-empty snapshots across `set('y')` + `forget('x')`**: reading pre-op primary (`x`) and post-op journal (`x -> forgotten`) produced `active: []` even though `y` was already active before `x` was forgotten.
      3. **False `PENDING_TRANSACTION_STATE_AMBIGUOUS` errors**: reading a newly created `pending.json` after a concurrent supersession finished and rotated primary caused a healthy concurrent reader to fail with an ambiguous transaction error.
    - **R4 Remediation**: Authoritative reads and writes now execute through a single unified locked `loadStore()` path under the existing exclusive file lock (`memory_store.json.lock`), retaining `fsyncSync` on the lock sentinel, with no unlocked double-read or optimistic read bypasses.
+10. **Stale `saveStore()` overwrite (`src/memory/sqliteStore.ts`, R5 Fix 1)**:
+   - An already-initialized `SqliteStore` instance skipped `loadStore()` inside `saveStore()`, overwriting newer acknowledged writes from another instance with stale cached `memoryMap` state. `saveStore()` now unconditionally reloads authoritative state (pending marker, primary/fallback, and durable tombstones) under the exclusive lock before reconciling tombstones and persisting.
+11. **CLI `handoff` & production caller boundary bypasses (`src/cli/cliUtils.ts`, `src/cli/index.ts`, `src/cli/doctor.ts`, `src/mcp/taskTools.ts`, R5 Fix 2 & Boundary Audit)**:
+   - `cliUtils.readStoreRecords()` previously read raw `memory_store.json` directly without locking, ignored `.tombstones.ndjson` and `.pending.json`, and swallowed errors as `[]` for `handoff`, `status`, and `doctor`; `taskTools.ts` also skipped authoritative reads when primary and `.bak` were absent even if `.tmp`, `.tombstones.ndjson`, `.pending.json`, or `.lock` existed.
+   - All production memory callers now route through authoritative locked `TemporalMemoryEngine` / `SqliteStore` APIs (`getAll()`, `getActive()`, `inspectHealth()`, `hasMemoryStoreArtifacts()`), exiting non-zero without misleading stdout on CLI integrity/lock errors (`handoff`, `status`, `init`, `inject`, `doctor`, `list`, `forget`).
 
 ---
 
@@ -41,7 +46,7 @@ Status: **R4 unified persistence consistency finalized on isolated maintenance b
   - Because authoritative reads create and release `.hypersabmemory/memory_store.json.lock`, **memory reads require filesystem write/create permission in `.hypersabmemory/`** (the directory containing `memory_store.json`).
   - In read-only workspaces (`EACCES`, `EROFS`, `EPERM`), reads fail closed with `MemoryStoreIntegrityError('RECOVERY_LOCK_UNAVAILABLE', { outcome: 'uncertain', operation: 'read', reason: 'permission_denied' })` instead of returning an empty store or serving an unverified unlocked read.
   - Callers propagate integrity and lock failures explicitly rather than converting them to empty success:
-    - **CLI** (`hypersabmemory list`, `forget`): logs the error and exits with non-zero exit code (`1`).
+    - **CLI** (`hypersabmemory list`, `forget`, `handoff`, `status`, `init`, `inject`, `doctor`): logs the error (`[CODE]`) to `stderr` (with no misleading success output on `stdout`) and exits with non-zero exit code (`1`).
     - **MCP** (`hypersabmemory_query`, `hypersabmemory_get_context`, `hypersabmemory_context_block`, `hypersabmemory_query_evidence`, etc.): returns `isError: true` containing `[<error.code>]` and recovery details.
     - **Dashboard HTTP API** (`/api/status`, `/api/search`, `/api/history`, `/api/context`): returns HTTP `503 Service Unavailable` JSON `{ ok: false, error, code, outcome, reason }` (and never sends HTTP `200` before snapshot reads succeed).
 - **Ownership-verified release & fail-closed stale locks**:

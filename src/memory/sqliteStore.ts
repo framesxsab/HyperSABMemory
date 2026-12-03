@@ -196,6 +196,27 @@ interface PostPrimaryCommitContext {
   operation: 'supersede' | 'setAndSupersede';
 }
 
+const MEMORY_STORE_ARTIFACT_FILENAMES = [
+  'memory_store.json',
+  'memory_store.json.bak',
+  'memory_store.json.tmp',
+  'memory_store.json.pending.json',
+  'memory_store.json.tombstones.ndjson',
+  'memory_store.json.lock'
+] as const;
+
+/**
+ * Returns true if any authoritative memory persistence artifact (primary, backup,
+ * temp, pending transaction marker, durable tombstone journal, or lock sentinel)
+ * exists in `baseDir`. Used by callers that must avoid creating `.hypersabmemory/`
+ * on uninitialized workspaces while never bypassing integrity/lock checks once any
+ * memory artifact exists.
+ */
+export function hasMemoryStoreArtifacts(baseDir: string): boolean {
+  if (!fs.existsSync(baseDir)) return false;
+  return MEMORY_STORE_ARTIFACT_FILENAMES.some((name) => fs.existsSync(path.join(baseDir, name)));
+}
+
 export class SqliteStore {
   private storagePath: string;
   private memoryMap: Map<string, MemoryRecord> = new Map();
@@ -1271,10 +1292,16 @@ export class SqliteStore {
     this.memoryMap = nextRecords;
   }
 
+  /**
+   * Compatibility persistence/reconciliation checkpoint under the exclusive lock.
+   * Always reloads authoritative on-disk state, pending transactions, and durable
+   * tombstones under lock before rewriting primary and `.bak`, so stale instances
+   * never overwrite newer acknowledged writes or resurrect forgotten/superseded records.
+   */
   public saveStore(): void {
     withFileLock(this.lockPath, () => {
       this.resolvePendingTransactionUnderLock();
-      if (!this.initialized) this.loadStore(true, true);
+      this.loadStore(false, true);
       this.reconcileTombstonesUnderLock();
       this.writeRecords(this.memoryMap.values());
     });
@@ -1404,6 +1431,63 @@ export class SqliteStore {
   public getAll(): MemoryRecord[] {
     this.loadStore(false, false);
     return Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec));
+  }
+
+  /**
+   * Authoritative read-only health inspection under the exclusive store lock.
+   * Validates pending transactions, primary JSON, fallback state, and durable
+   * tombstones in one lock acquisition without mutating any persistence file.
+   */
+  public inspectHealth(): {
+    records: MemoryRecord[];
+    primaryPresent: boolean;
+    primaryValid: boolean;
+    recoveredFrom?: string;
+  } {
+    try {
+      return withFileLock(this.lockPath, () => {
+        this.loadStoreLocked(false);
+        const primaryPresent = fs.existsSync(this.storagePath);
+        const primaryValid = !primaryPresent || this.loadedFile === this.storagePath;
+        const recoveredFrom =
+          this.loadedFile && this.loadedFile !== this.storagePath ? path.basename(this.loadedFile) : undefined;
+        return {
+          records: Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec)),
+          primaryPresent,
+          primaryValid,
+          ...(recoveredFrom ? { recoveredFrom } : {})
+        };
+      });
+    } catch (err) {
+      if (err instanceof MemoryStoreIntegrityError) {
+        throw err;
+      }
+      if (err instanceof LockAcquireError) {
+        throw new MemoryStoreIntegrityError(
+          'RECOVERY_LOCK_UNAVAILABLE',
+          `Exclusive store lock "${this.lockPath}" could not be acquired for store health check of "${this.storagePath}": ${err.message}`,
+          {
+            cause: err,
+            outcome: 'uncertain',
+            operation: 'read',
+            reason: err.reason,
+            recoveryGuidance: err.recoveryGuidance
+          }
+        );
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const isPerm = code === 'EACCES' || code === 'EROFS' || code === 'EPERM';
+      throw new MemoryStoreIntegrityError(
+        'RECOVERY_LOCK_UNAVAILABLE',
+        `Exclusive store lock "${this.lockPath}" failed during store health check of "${this.storagePath}": ${err instanceof Error ? err.message : String(err)}`,
+        {
+          cause: err,
+          outcome: 'uncertain',
+          operation: 'read',
+          ...(isPerm ? { reason: 'permission_denied' as const } : {})
+        }
+      );
+    }
   }
 
   public getActive(): MemoryRecord[] {
