@@ -24,8 +24,9 @@ export function estimateNaiveCorpusTokens(records: MemoryRecord[]): number {
 }
 
 export function computeTokenEfficiency(engine: TemporalMemoryEngine): TokenEfficiency {
-  const deliveredTokens = TokenCompressor.estimateTokens(engine.getContextBlock());
-  const naiveCorpusTokens = estimateNaiveCorpusTokens(engine.getActive());
+  const snapshot = engine.getContextSnapshot();
+  const deliveredTokens = TokenCompressor.estimateTokens(snapshot.contextBlock);
+  const naiveCorpusTokens = estimateNaiveCorpusTokens(snapshot.active);
 
   const savingsPct =
     naiveCorpusTokens === 0 ? 0 : Math.max(0, Math.round((1 - deliveredTokens / naiveCorpusTokens) * 1000) / 10);

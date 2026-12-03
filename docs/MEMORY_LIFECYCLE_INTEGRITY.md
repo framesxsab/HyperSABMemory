@@ -31,6 +31,7 @@ Status: **R5 targeted persistence closure finalized on isolated maintenance bran
 11. **CLI `handoff` & production caller boundary bypasses (`src/cli/cliUtils.ts`, `src/cli/index.ts`, `src/cli/doctor.ts`, `src/mcp/taskTools.ts`, R5 Fix 2 & Boundary Audit)**:
    - `cliUtils.readStoreRecords()` previously read raw `memory_store.json` directly without locking, ignored `.tombstones.ndjson` and `.pending.json`, and swallowed errors as `[]` for `handoff`, `status`, and `doctor`; `taskTools.ts` also skipped authoritative reads when primary and `.bak` were absent even if `.tmp`, `.tombstones.ndjson`, `.pending.json`, or `.lock` existed.
    - All production memory callers now route through authoritative locked `TemporalMemoryEngine` / `SqliteStore` APIs (`getAll()`, `getActive()`, `inspectHealth()`, `hasMemoryStoreArtifacts()`), exiting non-zero without misleading stdout on CLI integrity/lock errors (`handoff`, `status`, `init`, `inject`, `doctor`, `list`, `forget`).
+   - Automated architectural regression guard (`tests/persistenceBoundaryGuard.test.ts`) fails the test suite if any new unauthorized `src/` file directly accesses `memory_store.json*` persistence files or invokes `saveStore()`.
 
 ---
 
