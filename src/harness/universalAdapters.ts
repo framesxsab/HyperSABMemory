@@ -67,7 +67,7 @@ const END = '<!-- HYPERSABMEMORY:END -->';
 
 const PROTOCOL = `# HyperSABMemory AI Agent Harness Protocol
 - **Selective Use**: Only create tasks for interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches — skip task creation for trivial single-turn edits.
-- **State Harness**: Keep context headers under 1500 tokens. Read Memory.md only when starting multi-session work.
+- **State Harness**: Keep context headers under 1500 tokens. Query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` for authoritative current memory (\`Memory.md\` holds workspace notes/authored history; its generated index is non-authoritative).
 - **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`hypersabmemory watch\` to enable them or \`hypersabmemory checkpoint\` for manual checkpoints.
@@ -311,7 +311,9 @@ export class UniversalAdaptersEngine {
 
   private buildInjectBody(contextBlock?: string): string {
     const extra = contextBlock?.trim()
-      ? `\n## Auto-injected Context Block\n${contextBlock.trim()}\n`
+      ? `\n## Auto-injected Context Block (Point-in-Time Snapshot — Non-Authoritative)\n` +
+        `> Point-in-time snapshot captured at ${new Date().toISOString()}. This injected block may become outdated after memory mutations (remember, forget, or supersede); query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` for authoritative current memory.\n\n` +
+        `${contextBlock.trim()}\n`
       : '';
     return `${PROTOCOL}${extra}`;
   }

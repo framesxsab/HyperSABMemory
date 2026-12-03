@@ -75,7 +75,15 @@ export type PersistenceOutcome = 'definite_failure' | 'uncertain';
 
 export type MemoryOperationKind = 'read' | 'forget' | 'supersede' | 'setAndSupersede' | 'recovery';
 
+export type MemoryStoreStateClassification =
+  | 'uninitialized'
+  | 'valid_primary'
+  | 'recoverable_fallback'
+  | 'unreadable_or_corrupt'
+  | 'pending_transaction';
+
 export type MemoryStoreIntegrityErrorCode =
+  | 'MEMORY_STORE_UNREADABLE'
   | 'TOMBSTONE_JOURNAL_UNREADABLE'
   | 'TOMBSTONE_JOURNAL_CORRUPT'
   | 'TOMBSTONE_JOURNAL_WRITE_FAILED'
@@ -179,6 +187,19 @@ function isValidPendingMarker(parsed: unknown): parsed is PendingSupersessionMar
   return true;
 }
 
+function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const candidate = parsed as Partial<MemoryRecord>;
+  return typeof candidate.id === 'string' && candidate.id.length > 0 && typeof candidate.content === 'string';
+}
+
+type StoreCandidateInspection =
+  | { status: 'absent' }
+  | { status: 'ignored_failed_tmp' }
+  | { status: 'cache_hit' }
+  | { status: 'valid'; rawBuf: Buffer; records: MemoryRecord[] }
+  | { status: 'unreadable'; file: string; reason: string; cause?: unknown };
+
 function buffersEqual(a: Buffer | undefined, b: Buffer | undefined): boolean {
   if (a === undefined && b === undefined) return true;
   if (a === undefined || b === undefined) return false;
@@ -226,6 +247,7 @@ export class SqliteStore {
   private loadedPendingBuffer?: Buffer;
   private cachedActive?: MemoryRecord[];
   private failedTemporaryContents?: string;
+  private lastStateClassification?: MemoryStoreStateClassification;
   private initialized = false;
 
   constructor(baseDir: string = '.hypersabmemory', deferLoad = false) {
@@ -267,6 +289,106 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = undefined;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = undefined;
+  }
+
+  private applyLoadedCandidate(
+    filePath: string,
+    rawBuf: Buffer,
+    records: MemoryRecord[],
+    tombstones: Iterable<DurableTombstone>,
+    tombstoneBuf: Buffer | undefined,
+    classification: 'valid_primary' | 'recoverable_fallback'
+  ): void {
+    this.memoryMap.clear();
+    for (const record of records) {
+      this.memoryMap.set(record.id, record);
+    }
+    this.applyTombstonesMap(tombstones);
+    this.loadedFile = filePath;
+    this.loadedBuffer = rawBuf;
+    this.loadedTombstonesBuffer = tombstoneBuf;
+    this.loadedPendingBuffer = undefined;
+    this.cachedActive = undefined;
+    this.lastStateClassification = classification;
+  }
+
+  private inspectStoreCandidate(
+    filePath: string,
+    allowCacheHit: boolean,
+    tombstoneBuf: Buffer | undefined
+  ): StoreCandidateInspection {
+    const isTempCandidate = filePath === `${this.storagePath}.tmp`;
+    let rawBuf: Buffer;
+    try {
+      rawBuf = fs.readFileSync(filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { status: 'absent' };
+      }
+      // Directory fault-injection on `.tmp` without any primary or backup carries no record bytes.
+      if (isTempCandidate && code === 'EISDIR') {
+        return { status: 'ignored_failed_tmp' };
+      }
+      return {
+        status: 'unreadable',
+        file: filePath,
+        reason: err instanceof Error ? err.message : String(err),
+        cause: err
+      };
+    }
+
+    if (
+      isTempCandidate &&
+      this.failedTemporaryContents !== undefined &&
+      rawBuf.toString('utf-8') === this.failedTemporaryContents
+    ) {
+      return { status: 'ignored_failed_tmp' };
+    }
+
+    if (
+      allowCacheHit &&
+      filePath === this.storagePath &&
+      filePath === this.loadedFile &&
+      this.loadedBuffer &&
+      rawBuf.equals(this.loadedBuffer) &&
+      buffersEqual(tombstoneBuf, this.loadedTombstonesBuffer) &&
+      this.loadedPendingBuffer === undefined
+    ) {
+      return { status: 'cache_hit' };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBuf.toString('utf-8'));
+    } catch (err) {
+      return {
+        status: 'unreadable',
+        file: filePath,
+        reason: `invalid JSON (${err instanceof Error ? err.message : String(err)})`,
+        cause: err
+      };
+    }
+
+    if (!Array.isArray(parsed)) {
+      return {
+        status: 'unreadable',
+        file: filePath,
+        reason: 'expected a JSON array of memory records'
+      };
+    }
+
+    for (let i = 0; i < parsed.length; i++) {
+      if (!isValidMemoryRecord(parsed[i])) {
+        return {
+          status: 'unreadable',
+          file: filePath,
+          reason: `malformed memory record entry at index ${i}`
+        };
+      }
+    }
+
+    return { status: 'valid', rawBuf, records: parsed as MemoryRecord[] };
   }
 
   private tryStatSize(filePath: string): number | undefined {
@@ -703,11 +825,6 @@ export class SqliteStore {
     );
   }
 
-  private applyTombstones(tombstoneBuf?: Buffer): void {
-    const tombstones = this.parseTombstones(tombstoneBuf ?? this.readTombstonesRaw());
-    this.applyTombstonesMap(tombstones.values());
-  }
-
   private truncateJournalTailTo(byteLength: number): void {
     const fd = fs.openSync(this.tombstonePath, 'r+');
     try {
@@ -992,6 +1109,7 @@ export class SqliteStore {
   }
 
   private loadFromPendingState(pendingBuf: Buffer): void {
+    this.lastStateClassification = 'pending_transaction';
     const marker = this.parsePendingMarker(pendingBuf);
     const tombstoneBuf = this.readTombstonesRaw();
     const tombstones = this.parseTombstones(tombstoneBuf);
@@ -1018,6 +1136,7 @@ export class SqliteStore {
     this.loadedBuffer = authoritative.rawBuf;
     this.loadedTombstonesBuffer = tombstoneBuf;
     this.loadedPendingBuffer = pendingBuf;
+    this.cachedActive = undefined;
   }
 
   private loadStoreLocked(warnWhenMissing: boolean): void {
@@ -1028,39 +1147,97 @@ export class SqliteStore {
       return;
     }
 
-    // 2) Authoritative primary store (warm-cache reuse only under exclusive lock after
+    // 2) Always validate durable tombstone journal under the exclusive lock
+    //    (covers populated, fallback, and valid journal-only stores uniformly).
+    const tombstoneBuf = this.readTombstonesRaw();
+    const tombstones = this.parseTombstones(tombstoneBuf);
+
+    // 3) Authoritative primary store (warm-cache reuse only under exclusive lock after
     //    verifying pending-marker absence and identical primary + tombstone bytes).
-    if (this.tryLoadFrom(this.storagePath, true)) {
+    const primary = this.inspectStoreCandidate(this.storagePath, true, tombstoneBuf);
+    if (primary.status === 'cache_hit') {
+      this.lastStateClassification = 'valid_primary';
+      return;
+    }
+    if (primary.status === 'valid') {
+      this.applyLoadedCandidate(
+        this.storagePath,
+        primary.rawBuf,
+        primary.records,
+        tombstones.values(),
+        tombstoneBuf,
+        'valid_primary'
+      );
       return;
     }
 
     const tmpPath = `${this.storagePath}.tmp`;
     const bakPath = `${this.storagePath}.bak`;
 
-    // 3) Interrupted atomic write (.tmp) — read-only recovery under exclusive lock with
-    //    confirmed absence of pending transaction marker and unreadable primary.
-    if (this.tryLoadFrom(tmpPath, false)) {
+    // 4) Interrupted atomic write (.tmp) — read-only recovery under exclusive lock with
+    //    confirmed absence of pending transaction marker and unreadable/absent primary.
+    const tmpCandidate = this.inspectStoreCandidate(tmpPath, false, tombstoneBuf);
+    if (tmpCandidate.status === 'valid') {
+      this.applyLoadedCandidate(
+        tmpPath,
+        tmpCandidate.rawBuf,
+        tmpCandidate.records,
+        tombstones.values(),
+        tombstoneBuf,
+        'recoverable_fallback'
+      );
       console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
       return;
     }
 
-    // 4) Post-save mirror (.bak) — protected by exclusive lock + marker absence + journal.
-    if (this.tryLoadFrom(bakPath, false)) {
+    // 5) Post-save mirror (.bak) — protected by exclusive lock + marker absence + journal.
+    const bakCandidate = this.inspectStoreCandidate(bakPath, false, tombstoneBuf);
+    if (bakCandidate.status === 'valid') {
+      this.applyLoadedCandidate(
+        bakPath,
+        bakCandidate.rawBuf,
+        bakCandidate.records,
+        tombstones.values(),
+        tombstoneBuf,
+        'recoverable_fallback'
+      );
       console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
       return;
     }
 
-    // 5) Fail-closed validation of tombstone journal even when no store file is readable
-    //    (covers concurrent first-store initialization consistently under the same lock).
-    const tombstoneBuf = this.readTombstonesRaw();
-    this.parseTombstones(tombstoneBuf);
+    // 6) Unreadable or corrupt record-bearing persistence artifacts with no valid fallback:
+    //    FAIL CLOSED without mutating, initializing, or reporting an empty store.
+    const unreadable = [primary, tmpCandidate, bakCandidate].filter(
+      (candidate): candidate is Extract<StoreCandidateInspection, { status: 'unreadable' }> =>
+        candidate.status === 'unreadable'
+    );
+    if (unreadable.length > 0) {
+      this.invalidateCache();
+      this.lastStateClassification = 'unreadable_or_corrupt';
+      const details = unreadable.map((entry) => `${entry.file} (${entry.reason})`).join('; ');
+      throw new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Memory store is unreadable or corrupt with no valid fallback (${details}).`,
+        {
+          cause: unreadable[0].cause,
+          outcome: 'definite_failure',
+          operation: 'read',
+          recoveryGuidance:
+            `Existing persistence files in "${path.dirname(this.storagePath)}" were preserved unmodified. ` +
+            `Do not overwrite or delete "${this.storagePath}", "${bakPath}", or "${this.tombstonePath}"; inspect and repair or restore from a known-good backup before retrying.`
+        }
+      );
+    }
 
+    // 7) Truly uninitialized storage (or valid journal-only / lock-only state after clean lock acquisition):
+    //    primary absent, .bak absent, .tmp absent (or this instance's ignored failed temp write), no pending tx.
     this.memoryMap.clear();
     this.loadedFile = undefined;
     this.loadedBuffer = undefined;
     this.loadedTombstonesBuffer = tombstoneBuf;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = [];
+    this.lastStateClassification = 'uninitialized';
     if (warnWhenMissing) {
       console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
     }
@@ -1113,45 +1290,6 @@ export class SqliteStore {
             : `Inspect "${this.lockPath}" and ensure no writer or reader is mid-transaction before retrying.`
         }
       );
-    }
-  }
-
-  private tryLoadFrom(file: string, allowCacheHit: boolean): boolean {
-    try {
-      const rawBuf = fs.readFileSync(file);
-      if (file === `${this.storagePath}.tmp` && rawBuf.toString('utf-8') === this.failedTemporaryContents) return false;
-      const tombstoneBuf = this.readTombstonesRaw();
-      const tombstonesSame = buffersEqual(tombstoneBuf, this.loadedTombstonesBuffer);
-      const pendingSame = this.loadedPendingBuffer === undefined;
-      if (
-        allowCacheHit &&
-        file === this.storagePath &&
-        file === this.loadedFile &&
-        this.loadedBuffer &&
-        rawBuf.equals(this.loadedBuffer) &&
-        tombstonesSame &&
-        pendingSame
-      ) {
-        return true;
-      }
-      const raw = rawBuf.toString('utf-8');
-      const data: MemoryRecord[] = JSON.parse(raw);
-      if (!Array.isArray(data)) return false;
-      this.memoryMap.clear();
-      for (const record of data) {
-        this.memoryMap.set(record.id, record);
-      }
-      this.applyTombstones(tombstoneBuf);
-      this.loadedFile = file;
-      this.loadedBuffer = rawBuf;
-      this.loadedTombstonesBuffer = tombstoneBuf;
-      this.loadedPendingBuffer = undefined;
-      return true;
-    } catch (err) {
-      if (err instanceof MemoryStoreIntegrityError) {
-        throw err;
-      }
-      return false;
     }
   }
 
@@ -1442,6 +1580,7 @@ export class SqliteStore {
     records: MemoryRecord[];
     primaryPresent: boolean;
     primaryValid: boolean;
+    storageState: MemoryStoreStateClassification;
     recoveredFrom?: string;
   } {
     try {
@@ -1455,6 +1594,7 @@ export class SqliteStore {
           records: Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec)),
           primaryPresent,
           primaryValid,
+          storageState: this.lastStateClassification ?? 'uninitialized',
           ...(recoveredFrom ? { recoveredFrom } : {})
         };
       });

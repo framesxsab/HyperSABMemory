@@ -13,7 +13,7 @@ import {
   ReadResourceRequestSchema
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { TemporalMemoryEngine, sanitizeMemoryLogProjection } from '../memory/temporalMemory.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
@@ -379,7 +379,14 @@ export class HyperSABMemoryMcpServer {
             const filePath = resolveActiveFilePath(this.workspaceDir, activeFile);
             if (filePath && fs.existsSync(filePath)) {
               try {
-                activeFileContent = fs.readFileSync(filePath, 'utf-8').split('\n').slice(0, 200).join('\n');
+                const rawActiveFile = fs.readFileSync(filePath, 'utf-8');
+                const rootMemoryPath = path.resolve(this.workspaceDir, 'Memory.md');
+                const resolvedActivePath = path.resolve(filePath);
+                const isRootMemoryLog = process.platform === 'win32'
+                  ? resolvedActivePath.toLowerCase() === rootMemoryPath.toLowerCase()
+                  : resolvedActivePath === rootMemoryPath;
+                const sanitized = isRootMemoryLog ? sanitizeMemoryLogProjection(rawActiveFile) : rawActiveFile;
+                activeFileContent = sanitized.split('\n').slice(0, 200).join('\n');
               } catch {
                 activeFileContent = undefined;
               }
@@ -704,7 +711,8 @@ export class HyperSABMemoryMcpServer {
           {
             uri: 'hypersabmemory://memory-log',
             name: 'Memory Log',
-            description: 'Persistent decision log (Memory.md) at the workspace root.',
+            description:
+              'User-authored workspace history from Memory.md (non-authoritative cached generated index omitted; use hypersabmemory://context-block for authoritative current memory).',
             mimeType: 'text/markdown'
           },
           TASK_LIST_RESOURCE
@@ -712,7 +720,8 @@ export class HyperSABMemoryMcpServer {
       };
     });
 
-    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {      const { uri } = request.params;
+    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      const { uri } = request.params;
 
       if (uri === TASK_LIST_RESOURCE.uri) {
         return {
@@ -721,14 +730,21 @@ export class HyperSABMemoryMcpServer {
       }
 
       if (uri === 'hypersabmemory://context-block') {
-        return {
-          contents: [{ uri, mimeType: 'text/plain', text: this.memory.getContextBlock() }]
-        };
+        try {
+          return {
+            contents: [{ uri, mimeType: 'text/plain', text: this.memory.getContextBlock() }]
+          };
+        } catch (err: any) {
+          if (err instanceof MemoryStoreIntegrityError) {
+            throw new Error(`Error [${err.code}]: ${err.message}`, { cause: err });
+          }
+          throw err;
+        }
       }
 
       if (uri === 'hypersabmemory://memory-log') {
         const logPath = path.join(this.workspaceDir, 'Memory.md');
-        const text = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+        const text = fs.existsSync(logPath) ? sanitizeMemoryLogProjection(fs.readFileSync(logPath, 'utf-8')) : '';
         return {
           contents: [{ uri, mimeType: 'text/markdown', text }]
         };

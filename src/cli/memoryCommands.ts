@@ -2,7 +2,14 @@ import * as path from 'path';
 import { Command } from 'commander';
 import picocolors from 'picocolors';
 import { inspectFileLock, recoverStaleFileLock } from '../memory/fileLock.js';
+import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+
+function formatCliMemoryError(err: unknown): string {
+  const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return `✖ Operation failed${code}: ${msg}`;
+}
 
 function collectArtifacts(value: string, previous: string[]): string[] {
   return previous.concat([value]);
@@ -42,7 +49,7 @@ export function registerMemoryCommands(program: Command): void {
         );
         console.log(picocolors.green(`✔ Saved memory [${record.id}]: ${record.content}`));
       } catch (err) {
-        console.log(picocolors.red(`✖ ${(err as Error).message}`));
+        console.error(picocolors.red(formatCliMemoryError(err)));
         process.exitCode = 1;
       }
     });
@@ -68,7 +75,7 @@ export function registerMemoryCommands(program: Command): void {
           console.log(`  ${picocolors.gray(record.id)}  [${record.category}] ${record.content}`);
         }
       } catch (err) {
-        console.error(picocolors.red(`✖ ${(err as Error).message}`));
+        console.error(picocolors.red(formatCliMemoryError(err)));
         process.exitCode = 1;
       }
     });
@@ -88,7 +95,7 @@ export function registerMemoryCommands(program: Command): void {
           process.exitCode = 1;
         }
       } catch (err) {
-        console.error(picocolors.red(`✖ ${(err as Error).message}`));
+        console.error(picocolors.red(formatCliMemoryError(err)));
         process.exitCode = 1;
       }
     });

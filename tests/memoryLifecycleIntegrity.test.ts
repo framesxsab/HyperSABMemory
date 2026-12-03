@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -23,7 +23,14 @@ import { buildHandoffBrief } from '../src/cli/handoffCommand.js';
 import { runDoctor } from '../src/cli/doctor.js';
 import { MemoryStoreIntegrityError, SqliteStore } from '../src/memory/sqliteStore.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
-import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import {
+  MEMORY_INDEX_END_MARKER,
+  MEMORY_INDEX_START_MARKER,
+  MEMORY_LOG_OMITTED_NOTICE,
+  sanitizeMemoryLogProjection,
+  TemporalMemoryEngine
+} from '../src/memory/temporalMemory.js';
+import { UniversalAdaptersEngine } from '../src/harness/universalAdapters.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { removeTestDirs } from './testUtils.js';
 
@@ -2092,4 +2099,450 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     },
     30_000
   );
+
+  // =========================================================================
+  // R6 Regressions — Fix 1 (Absent vs Unreadable Storage Classification) &
+  //                  Fix 2 (Non-Authoritative Generated Projection Closure)
+  // =========================================================================
+
+  it('R6 Fix 1 (1 & 3): fails closed with MEMORY_STORE_UNREADABLE across all read/mutation paths and preserves corrupt bytes without fallback', () => {
+    const corruptInputs = [
+      '{corrupt primary json',
+      '',
+      '{"notAnArray":true}',
+      JSON.stringify([null]),
+      JSON.stringify([{ id: '', content: 'missing id' }]),
+      JSON.stringify([{ id: 'only-id' }])
+    ];
+
+    for (const corruptPayload of corruptInputs) {
+      const dir = tmpDir('hm-r6-corrupt-primary-');
+      const primaryPath = path.join(dir, 'memory_store.json');
+      fs.writeFileSync(primaryPath, corruptPayload, 'utf-8');
+      const expectedBytes = fs.readFileSync(primaryPath);
+
+      let ctorErr: unknown;
+      try {
+        new SqliteStore(dir);
+      } catch (err) {
+        ctorErr = err;
+      }
+      expect(ctorErr).toBeInstanceOf(MemoryStoreIntegrityError);
+      expect((ctorErr as MemoryStoreIntegrityError).code).toBe('MEMORY_STORE_UNREADABLE');
+      expect((ctorErr as MemoryStoreIntegrityError).outcome).toBe('definite_failure');
+      expect(fs.readFileSync(primaryPath).equals(expectedBytes)).toBe(true);
+
+      const deferred = new SqliteStore(dir, true);
+      const ops: Array<() => unknown> = [
+        () => deferred.get('any'),
+        () => deferred.getAll(),
+        () => deferred.getActive(),
+        () => deferred.search('any'),
+        () => deferred.inspectHealth(),
+        () => deferred.set({ id: 'new-rec', category: 'decision', content: 'Must not overwrite corrupt store' }),
+        () => deferred.setAndSupersede({ id: 'sup-rec', category: 'decision', content: 'Must not supersede' }, () => true),
+        () => deferred.forget('any'),
+        () => deferred.supersede('any', 'next'),
+        () => deferred.saveStore(),
+        () => deferred.clear()
+      ];
+      for (const op of ops) {
+        let opErr: unknown;
+        try {
+          op();
+        } catch (err) {
+          opErr = err;
+        }
+        expect(opErr).toBeInstanceOf(MemoryStoreIntegrityError);
+        expect((opErr as MemoryStoreIntegrityError).code).toBe('MEMORY_STORE_UNREADABLE');
+        expect(fs.readFileSync(primaryPath).equals(expectedBytes)).toBe(true);
+      }
+    }
+
+    // All three record-bearing persistence candidates unreadable -> fail closed and preserve all three byte-for-byte.
+    const allBadDir = tmpDir('hm-r6-all-unreadable-');
+    const primaryBad = Buffer.from('{bad-primary', 'utf-8');
+    const tmpBad = Buffer.from('[123]', 'utf-8');
+    const bakBad = Buffer.from('{"bad":"bak"}', 'utf-8');
+    fs.writeFileSync(path.join(allBadDir, 'memory_store.json'), primaryBad);
+    fs.writeFileSync(path.join(allBadDir, 'memory_store.json.tmp'), tmpBad);
+    fs.writeFileSync(path.join(allBadDir, 'memory_store.json.bak'), bakBad);
+
+    let allBadErr: unknown;
+    try {
+      new SqliteStore(allBadDir);
+    } catch (err) {
+      allBadErr = err;
+    }
+    expect(allBadErr).toBeInstanceOf(MemoryStoreIntegrityError);
+    expect((allBadErr as MemoryStoreIntegrityError).code).toBe('MEMORY_STORE_UNREADABLE');
+    expect(fs.readFileSync(path.join(allBadDir, 'memory_store.json')).equals(primaryBad)).toBe(true);
+    expect(fs.readFileSync(path.join(allBadDir, 'memory_store.json.tmp')).equals(tmpBad)).toBe(true);
+    expect(fs.readFileSync(path.join(allBadDir, 'memory_store.json.bak')).equals(bakBad)).toBe(true);
+  });
+
+  it('R6 Fix 1 (2): recovers valid .bak or .tmp fallback when primary is unreadable while still enforcing durable tombstones', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // 1. Valid .bak fallback with forgotten/superseded tombstones preserved.
+    const bakDir = tmpDir('hm-r6-valid-bak-');
+    const s1 = new SqliteStore(bakDir);
+    s1.set({ id: 'keep', category: 'decision', content: 'Keep across bak recovery' });
+    s1.set({ id: 'killed', category: 'decision', content: 'R6_BAK_FORGOTTEN_CANARY' });
+    s1.forget('killed');
+    fs.writeFileSync(path.join(bakDir, 'memory_store.json'), '{corrupt-primary', 'utf-8');
+
+    const recoveredBak = new SqliteStore(bakDir);
+    const bakHealth = recoveredBak.inspectHealth();
+    expect(bakHealth.storageState).toBe('recoverable_fallback');
+    expect(bakHealth.primaryPresent).toBe(true);
+    expect(bakHealth.primaryValid).toBe(false);
+    expect(bakHealth.recoveredFrom).toBe('memory_store.json.bak');
+    expect(recoveredBak.getActive().map((r) => r.id)).toEqual(['keep']);
+    expect(recoveredBak.get('killed')?.status).toBe('forgotten');
+
+    // 2. Valid .tmp fallback with unreadable primary and no .bak.
+    const tmpOnlyDir = tmpDir('hm-r6-valid-tmp-');
+    const s2 = new SqliteStore(tmpOnlyDir);
+    s2.set({ id: 'tmp-keep', category: 'architecture', content: 'Keep from tmp recovery' });
+    s2.set({ id: 'tmp-killed', category: 'decision', content: 'R6_TMP_FORGOTTEN_CANARY' });
+    s2.forget('tmp-killed');
+    fs.copyFileSync(path.join(tmpOnlyDir, 'memory_store.json'), path.join(tmpOnlyDir, 'memory_store.json.tmp'));
+    fs.rmSync(path.join(tmpOnlyDir, 'memory_store.json.bak'), { force: true });
+    fs.writeFileSync(path.join(tmpOnlyDir, 'memory_store.json'), '{corrupt-primary', 'utf-8');
+
+    const recoveredTmp = new SqliteStore(tmpOnlyDir);
+    const tmpHealth = recoveredTmp.inspectHealth();
+    expect(tmpHealth.storageState).toBe('recoverable_fallback');
+    expect(tmpHealth.primaryValid).toBe(false);
+    expect(tmpHealth.recoveredFrom).toBe('memory_store.json.tmp');
+    expect(recoveredTmp.getActive().map((r) => r.id)).toEqual(['tmp-keep']);
+    expect(recoveredTmp.get('tmp-killed')?.status).toBe('forgotten');
+  });
+
+  it('R6 Fix 1 (4): distinguishes valid empty stores, uninitialized stores, lock-only states, and journal-only states', () => {
+    // 1. Genuinely uninitialized workspace
+    const uninitDir = tmpDir('hm-r6-uninit-');
+    const uninitHealth = new SqliteStore(uninitDir).inspectHealth();
+    expect(uninitHealth.storageState).toBe('uninitialized');
+    expect(uninitHealth.primaryPresent).toBe(false);
+    expect(uninitHealth.primaryValid).toBe(true);
+    expect(uninitHealth.records).toEqual([]);
+
+    // 2. Valid empty array store []
+    const emptyDir = tmpDir('hm-r6-empty-array-');
+    fs.writeFileSync(path.join(emptyDir, 'memory_store.json'), '[]', 'utf-8');
+    const emptyHealth = new SqliteStore(emptyDir).inspectHealth();
+    expect(emptyHealth.storageState).toBe('valid_primary');
+    expect(emptyHealth.primaryPresent).toBe(true);
+    expect(emptyHealth.primaryValid).toBe(true);
+    expect(emptyHealth.records).toEqual([]);
+
+    // 3. Valid journal-only state (no primary/.bak/.tmp, valid .tombstones.ndjson) -> uninitialized (not corrupt), journal preserved
+    const journalOnlyDir = tmpDir('hm-r6-journal-only-');
+    const journalBytes = `${JSON.stringify({ id: 'prior-dead', status: 'forgotten', invalidAt: '2026-01-01T00:00:00.000Z' })}\n`;
+    fs.writeFileSync(path.join(journalOnlyDir, 'memory_store.json.tombstones.ndjson'), journalBytes, 'utf-8');
+    const jHealth = new SqliteStore(journalOnlyDir).inspectHealth();
+    expect(jHealth.storageState).toBe('uninitialized');
+    expect(jHealth.records).toEqual([]);
+    expect(fs.readFileSync(path.join(journalOnlyDir, 'memory_store.json.tombstones.ndjson'), 'utf-8')).toBe(journalBytes);
+
+    // 4. Corrupt journal-only state -> TOMBSTONE_JOURNAL_CORRUPT
+    const corruptJournalDir = tmpDir('hm-r6-corrupt-journal-only-');
+    fs.writeFileSync(
+      path.join(corruptJournalDir, 'memory_store.json.tombstones.ndjson'),
+      '{bad-journal\n{"id":"x","status":"forgotten","invalidAt":"2026-01-01T00:00:00.000Z"}\n',
+      'utf-8'
+    );
+    expect(() => new SqliteStore(corruptJournalDir)).toThrowError(MemoryStoreIntegrityError);
+    try {
+      new SqliteStore(corruptJournalDir);
+    } catch (err) {
+      expect((err as MemoryStoreIntegrityError).code).toBe('TOMBSTONE_JOURNAL_CORRUPT');
+    }
+
+    // 5. Lock-only state: stale dead lock fails closed until explicit recover-lock, after which state classifies as uninitialized
+    const lockOnlyDir = tmpDir('hm-r6-lock-only-');
+    const lockPath = path.join(lockOnlyDir, 'memory_store.json.lock');
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999999, token: 'r6-lock-only-token', acquiredAt: Date.now(), hostname: os.hostname() }),
+      'utf-8'
+    );
+    let lockErr: unknown;
+    try {
+      new SqliteStore(lockOnlyDir);
+    } catch (err) {
+      lockErr = err;
+    }
+    expect(lockErr).toBeInstanceOf(MemoryStoreIntegrityError);
+    expect((lockErr as MemoryStoreIntegrityError).code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+    recoverStaleFileLock(lockPath, { allWritersStopped: true, expectedPid: 999999, expectedToken: 'r6-lock-only-token' });
+    const afterLockHealth = new SqliteStore(lockOnlyDir).inspectHealth();
+    expect(afterLockHealth.storageState).toBe('uninitialized');
+    expect(afterLockHealth.records).toEqual([]);
+  });
+
+  it(
+    'R6 Fix 1 (5 & 6): propagates MEMORY_STORE_UNREADABLE across CLI init/status/handoff/doctor/list/remember/forget/inject, MCP, and Dashboard 503 while preserving corrupt bytes',
+    async () => {
+      const ws = tmpDir('hm-r6-propagation-');
+      const memDir = path.join(ws, '.hypersabmemory');
+      fs.mkdirSync(memDir, { recursive: true });
+      const primaryPath = path.join(memDir, 'memory_store.json');
+      const corruptBytes = Buffer.from('{corrupt-user-store-must-not-be-overwritten', 'utf-8');
+      fs.writeFileSync(primaryPath, corruptBytes);
+      fs.writeFileSync(path.join(ws, 'spec.md'), '# Spec\nRule: Keep fail-closed.\n', 'utf-8');
+      const task = new TaskLedger(ws).create({
+        goal: 'Verify R6 propagation',
+        acceptanceCriteria: ['Integrity error propagates'],
+        sourceRefs: ['spec.md']
+      });
+
+      const runCli = (args: string[]) =>
+        spawnSync(process.execPath, [LOCAL_CLI, ...args], { cwd: ws, encoding: 'utf-8', windowsHide: true });
+
+      // CLI init must fail closed and preserve original corrupt bytes!
+      const initRes = runCli(['init']);
+      expect(initRes.status).not.toBe(0);
+      expect(initRes.stderr).toContain('MEMORY_STORE_UNREADABLE');
+      expect(fs.readFileSync(primaryPath).equals(corruptBytes)).toBe(true);
+
+      // All CLI memory consumers must exit non-zero and surface MEMORY_STORE_UNREADABLE without misleading empty output.
+      for (const args of [
+        ['status'],
+        ['handoff'],
+        ['handoff', '--story'],
+        ['list'],
+        ['remember', 'Must fail closed'],
+        ['forget', 'nonexistent'],
+        ['inject']
+      ]) {
+        const res = runCli(args);
+        expect(res.status, `CLI ${args.join(' ')} must exit non-zero`).not.toBe(0);
+        expect(res.stderr, `CLI ${args.join(' ')} stderr`).toContain('MEMORY_STORE_UNREADABLE');
+        if (args[0] !== 'inject') {
+          expect(res.stdout.trim(), `CLI ${args.join(' ')} stdout must be empty`).toBe('');
+        }
+        expect(fs.readFileSync(primaryPath).equals(corruptBytes)).toBe(true);
+      }
+
+      const doctorRes = runCli(['doctor']);
+      expect(doctorRes.status).not.toBe(0);
+      expect(doctorRes.stdout).toContain('MEMORY_STORE_UNREADABLE');
+      expect(fs.readFileSync(primaryPath).equals(corruptBytes)).toBe(true);
+
+      // Setup reports failure cleanly and preserves corrupt primary bytes.
+      const setupRes = runCli(['setup', '--mcp-only']);
+      expect(setupRes.status).not.toBe(0);
+      expect(`${setupRes.stdout}\n${setupRes.stderr}`).toContain('MEMORY_STORE_UNREADABLE');
+      expect(fs.readFileSync(primaryPath).equals(corruptBytes)).toBe(true);
+
+      // Valid empty [] store reports doctor healthy cleanly (contrast against corrupt store).
+      const emptyWs = tmpDir('hm-r6-empty-doctor-');
+      fs.mkdirSync(path.join(emptyWs, '.hypersabmemory'), { recursive: true });
+      fs.writeFileSync(path.join(emptyWs, '.hypersabmemory', 'memory_store.json'), '[]', 'utf-8');
+      const doctorEmpty = await runDoctor(emptyWs);
+      const storeCheckEmpty = doctorEmpty.checks.find((c) => c.name === 'store');
+      expect(storeCheckEmpty?.ok).toBe(true);
+      expect(doctorEmpty.counters?.activeRecords).toBe(0);
+
+      // MCP tools & resource propagation on corrupt store
+      const mcp = new HyperSABMemoryMcpServer(ws);
+      const client = new Client({ name: 'r6-prop-client', version: '0.0.0' });
+      const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+      try {
+        for (const call of [
+          { name: 'hypersabmemory_query', arguments: { query: 'Spec' } },
+          { name: 'hypersabmemory_get_context', arguments: {} },
+          { name: 'hypersabmemory_context_block', arguments: {} },
+          { name: 'hypersabmemory_task_context', arguments: { taskId: task.id } }
+        ]) {
+          const toolRes = await client.callTool(call);
+          expect(toolRes.isError).toBe(true);
+          const text = ((toolRes.content as Array<{ text?: string }>)?.[0]?.text ?? '');
+          expect(text).toContain('MEMORY_STORE_UNREADABLE');
+        }
+        await expect(client.readResource({ uri: 'hypersabmemory://context-block' })).rejects.toThrow(/MEMORY_STORE_UNREADABLE/);
+      } finally {
+        await client.close();
+      }
+
+      // Dashboard HTTP 503 propagation across status, search, context
+      const httpGetLocal = (portNum: number, route: string): Promise<{ status: number; body: string }> =>
+        new Promise((resolve, reject) => {
+          http.get(`http://127.0.0.1:${portNum}${route}`, { agent: false }, (res) => {
+            let body = '';
+            res.on('data', (chunk: Buffer) => {
+              body += chunk.toString('utf-8');
+            });
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+          }).on('error', reject);
+        });
+      const dashboard = new DashboardServer(0, ws);
+      const port = await dashboard.start();
+      try {
+        for (const route of ['/api/status', '/api/search?q=Spec', '/api/context']) {
+          const res = await httpGetLocal(port, route);
+          expect(res.status).toBe(503);
+          expect((JSON.parse(res.body) as { code?: string }).code).toBe('MEMORY_STORE_UNREADABLE');
+        }
+      } finally {
+        await dashboard.stop();
+      }
+      expect(fs.readFileSync(primaryPath).equals(corruptBytes)).toBe(true);
+    },
+    30_000
+  );
+
+  it(
+    'R6 Fix 2 (7, 8 & 9): keeps forget and supersession acknowledged if Memory.md sync fails (EACCES/EPERM) while omitting stale generated index from memory-log and preserving user history',
+    async () => {
+      const ws = tmpDir('hm-r6-projection-');
+      const memoryMdPath = path.join(ws, 'Memory.md');
+      const authoredPrefix = '# Project Authored Notes\n\n- 2026-08-22 Manual note: Keep explicit lock recovery.\n';
+      const authoredFooter = '\n## Manual Decisions\n- Preserved authored decision forever.\n';
+      fs.writeFileSync(memoryMdPath, `${authoredPrefix}${authoredFooter}`, 'utf-8');
+
+      const sharedPrefix = 'R6_PROJECTION_SUPERSEDE_SHARED_PREFIX_48_CHARS_0123456789';
+      const mcp = new HyperSABMemoryMcpServer(ws);
+      const client = new Client({ name: 'r6-projection-client', version: '0.0.0' });
+      const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+      try {
+        // Record two facts so Memory.md receives the bounded generated index.
+        const forgetResp = await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: { category: 'decision', content: 'R6_STALE_FORGET_PROJECTION_CANARY' }
+        });
+        const forgetId = (((forgetResp.content as Array<{ text?: string }>)?.[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
+        expect(forgetId).toBeTruthy();
+
+        await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: { category: 'architecture', content: `${sharedPrefix}: OLD_V1_CANARY` }
+        });
+
+        const diskWhileActive = fs.readFileSync(memoryMdPath, 'utf-8');
+        expect(diskWhileActive).toContain(MEMORY_INDEX_START_MARKER);
+        expect(diskWhileActive).toContain('R6_STALE_FORGET_PROJECTION_CANARY');
+        expect(diskWhileActive).toContain('OLD_V1_CANARY');
+
+        // Make Memory.md read-only so synchronization fails (EACCES / EPERM).
+        fs.chmodSync(memoryMdPath, 0o444);
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        // 7. Forget still succeeds, authoritative context-block excludes forgotten record, memory-log omits stale projection.
+        const ackForget = await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: forgetId } });
+        expect(ackForget.isError).not.toBe(true);
+
+        // Disk Memory.md still physically contains the stale cached generated line because sync failed!
+        expect(fs.readFileSync(memoryMdPath, 'utf-8')).toContain('R6_STALE_FORGET_PROJECTION_CANARY');
+
+        const ctxBlockAfterForget = ((await client.callTool({ name: 'hypersabmemory_context_block', arguments: {} })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(ctxBlockAfterForget).not.toContain('R6_STALE_FORGET_PROJECTION_CANARY');
+
+        const memLogAfterForget = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+        expect(memLogAfterForget).toContain('Keep explicit lock recovery.');
+        expect(memLogAfterForget).toContain('Preserved authored decision forever.');
+        expect(memLogAfterForget).toContain('hypersabmemory://context-block');
+        expect(memLogAfterForget).not.toContain('R6_STALE_FORGET_PROJECTION_CANARY');
+        expect(memLogAfterForget).not.toContain('## Persistent Memory Index');
+
+        // First-party activeFile: 'Memory.md' in hypersabmemory_get_context also omits stale projection.
+        const getCtxMemory = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(getCtxMemory).not.toContain('R6_STALE_FORGET_PROJECTION_CANARY');
+
+        // 8. Supersession still succeeds even while Memory.md write fails; authoritative surfaces show successor only.
+        const ackSupersede = await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: { category: 'architecture', content: `${sharedPrefix}: NEW_V2_CANARY` }
+        });
+        expect(ackSupersede.isError).not.toBe(true);
+
+        const ctxAfterSupersede = ((await client.callTool({ name: 'hypersabmemory_context_block', arguments: {} })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(ctxAfterSupersede).toContain('NEW_V2_CANARY');
+        expect(ctxAfterSupersede).not.toContain('OLD_V1_CANARY');
+
+        const memLogAfterSupersede = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+        expect(memLogAfterSupersede).not.toContain('OLD_V1_CANARY');
+        expect(memLogAfterSupersede).not.toContain('NEW_V2_CANARY');
+        expect(memLogAfterSupersede).toContain('Keep explicit lock recovery.');
+        expect(memLogAfterSupersede).toContain('Preserved authored decision forever.');
+      } finally {
+        try {
+          fs.chmodSync(memoryMdPath, 0o644);
+        } catch {
+          // ignore
+        }
+        await client.close();
+      }
+
+      // 9. Sanitization edge cases: legacy unmarked index, mixed/ambiguous section, malformed markers, fenced example, pure user file.
+      const pureUser = '# Pure Notes\nNo generated block here.\n';
+      expect(sanitizeMemoryLogProjection(pureUser)).toBe(pureUser);
+
+      const legacyUnmarked = [
+        '# History',
+        'Authored line 1.',
+        '',
+        '## Persistent Memory Index',
+        '- **[DECISION]** (10:00:00 AM) [active]: STALE_UNMARKED_LINE',
+        '  - next: STALE_NEXT_LINE',
+        '',
+        '## Later User Heading',
+        'Must stay intact.'
+      ].join('\n');
+      const cleanedLegacy = sanitizeMemoryLogProjection(legacyUnmarked);
+      expect(cleanedLegacy).toContain('Authored line 1.');
+      expect(cleanedLegacy).toContain('Must stay intact.');
+      expect(cleanedLegacy).toContain(MEMORY_LOG_OMITTED_NOTICE);
+      expect(cleanedLegacy).not.toContain('STALE_UNMARKED_LINE');
+      expect(cleanedLegacy).not.toContain('STALE_NEXT_LINE');
+
+      const malformedUnclosedStart = [
+        '# Notes',
+        MEMORY_INDEX_START_MARKER,
+        '## Persistent Memory Index',
+        '- **[DECISION]** (10:00:00 AM) [active]: STALE_UNCLOSED_LINE',
+        'User paragraph immediately after missing end marker must never be deleted.',
+        '## Followup User Section',
+        'More authored history.'
+      ].join('\n');
+      const cleanedMalformed = sanitizeMemoryLogProjection(malformedUnclosedStart);
+      expect(cleanedMalformed).toContain('User paragraph immediately after missing end marker must never be deleted.');
+      expect(cleanedMalformed).toContain('More authored history.');
+      expect(cleanedMalformed).toContain('hypersabmemory://context-block');
+      expect(cleanedMalformed).not.toContain('STALE_UNCLOSED_LINE');
+      expect(cleanedMalformed).not.toContain(MEMORY_INDEX_START_MARKER);
+
+      const strayEnd = [
+        'Preserved before stray end.',
+        MEMORY_INDEX_END_MARKER,
+        'Preserved after stray end.'
+      ].join('\n');
+      const cleanedStray = sanitizeMemoryLogProjection(strayEnd);
+      expect(cleanedStray).toContain('Preserved before stray end.');
+      expect(cleanedStray).toContain('Preserved after stray end.');
+      expect(cleanedStray).not.toContain(MEMORY_INDEX_END_MARKER);
+    },
+    30_000
+  );
+
+  it('R6 Fix 2 (10): explicitly labels opt-in inject output as a point-in-time non-authoritative snapshot', () => {
+    const dir = tmpDir('hm-r6-inject-label-');
+    const adapters = new UniversalAdaptersEngine(dir);
+    adapters.syncAllAdapters({
+      contextBlock: '[CONTEXT BLOCK]\nFacts:\n- 2026-12-04 [decision] Snapshot label test'
+    });
+
+    const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf-8');
+    expect(agents).toContain('Point-in-Time Snapshot');
+    expect(agents).toContain('Non-Authoritative');
+    expect(agents).toContain('may become outdated after memory mutations');
+    expect(agents).toContain('hypersabmemory://context-block');
+    expect(agents).toContain('hypersabmemory_get_context');
+    expect(agents).toContain('Snapshot label test');
+  });
 });

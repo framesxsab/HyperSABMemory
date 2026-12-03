@@ -171,12 +171,17 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       const taskId = (taskCreated.structuredContent as { taskId: string }).taskId;
       expect(taskId).toBeTruthy();
 
-      // Step 3: Active canaries appear in Memory.md, query, context_block, and hypersabmemory://memory-log.
+      // Step 3: Active canaries appear in Memory.md on disk, query, and context_block,
+      // while hypersabmemory://memory-log preserves authored history and omits the cached generated index.
+      const diskMemoryBefore = fs.readFileSync(memoryMdPath, 'utf-8');
+      expect(diskMemoryBefore).toContain(forgetCanary);
+      expect(diskMemoryBefore).toContain(supersededOldTail);
+      expect(diskMemoryBefore).toContain(keepCanary);
       const activeLog = resourceText(await cliSession1.readResource({ uri: 'hypersabmemory://memory-log' }));
-      expect(activeLog).toContain(forgetCanary);
-      expect(activeLog).toContain(supersededOldTail);
-      expect(activeLog).toContain(keepCanary);
-      expect(fs.readFileSync(memoryMdPath, 'utf-8')).toBe(activeLog);
+      expect(activeLog).toContain('# Project Memory');
+      expect(activeLog).toContain('hypersabmemory://context-block');
+      expect(activeLog).not.toContain('## Persistent Memory Index');
+      expect(activeLog).not.toContain(forgetCanary);
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_query', arguments: { query: forgetCanary } }))).toContain(forgetCanary);
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_context_block', arguments: {} }))).toContain(supersededOldTail);
 
@@ -288,7 +293,10 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
           }
         }
 
-        expect(resMemoryLog).toBe(memoryMdAfter);
+        expect(resMemoryLog).toContain('# Project Memory');
+        expect(resMemoryLog).toContain('hypersabmemory://context-block');
+        expect(resMemoryLog).not.toContain('## Persistent Memory Index');
+        expect(resMemoryLog).not.toContain(keepCanary);
         expect(resContextBlock).toBe(contextBlockOut);
         expect(taskContextFullOut).toContain(keepCanary);
         expect(taskContextCompactOut).toContain(keepCanary);

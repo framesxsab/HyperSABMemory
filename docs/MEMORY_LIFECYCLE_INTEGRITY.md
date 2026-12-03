@@ -1,8 +1,8 @@
 # HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence Protocol
 
-Status: **R5 targeted persistence closure finalized on isolated maintenance branches (`maintenance/v1.5-memory-integrity-r5` and `maintenance/memory-lifecycle-integrity-r5`) building on frozen R4 baselines (`ed734c08224b89525db62998d81eb83e5a62fee7` / `46a5d8f2041be55e377b2cd33fee436718e4faa2`), R3 baselines (`192c0dbfd0d2e6ab56441c23da804f84ebaaf796` / `94c5ea5fc954e528fc788ac3c477ed6a71a5f27f`), R2 baselines (`a3c889f35f2acd219f11f58ea24462c7225114df` / `aeb3d07801ee16ffa5907e0895fce723b7174d81`), and R1 candidates (`83955889ddfdf1b29fbd802ac05cd9cd3956b57e` / `e7abf16929e5d5a02b23b03e7d9301452d444b93`).**
+Status: **R6 store integrity and projection closure finalized on isolated maintenance branches (`maintenance/v1.5-memory-integrity-r6` and `maintenance/memory-lifecycle-integrity-r6`) building on frozen R5 baselines (`4b17a0379bfa93654df4e11a08c5919b821cfa11` / `67fbf387bf7e80b6049b48f25dc3522fa42669c8`), R4 baselines (`ed734c08224b89525db62998d81eb83e5a62fee7` / `46a5d8f2041be55e377b2cd33fee436718e4faa2`), R3 baselines (`192c0dbfd0d2e6ab56441c23da804f84ebaaf796` / `94c5ea5fc954e528fc788ac3c477ed6a71a5f27f`), R2 baselines (`a3c889f35f2acd219f11f58ea24462c7225114df` / `aeb3d07801ee16ffa5907e0895fce723b7174d81`), and R1 candidates (`83955889ddfdf1b29fbd802ac05cd9cd3956b57e` / `e7abf16929e5d5a02b23b03e7d9301452d444b93`).**
 
-## 1. Confirmed Defects Remediated (R1 -> R2 -> R3 -> R4 -> R5)
+## 1. Confirmed Defects Remediated (R1 -> R2 -> R3 -> R4 -> R5 -> R6)
 
 1. **Forgotten-memory backup-recovery resurrection (`v1.5.0`)**:
    - Unprotected fallback from unreadable `memory_store.json` to `.tmp` or stale `.bak` allowed previously `forget()`-ten or `supersede()`-d records to reappear as `active` and be permanently republished on the next ordinary write.
@@ -32,6 +32,14 @@ Status: **R5 targeted persistence closure finalized on isolated maintenance bran
    - `cliUtils.readStoreRecords()` previously read raw `memory_store.json` directly without locking, ignored `.tombstones.ndjson` and `.pending.json`, and swallowed errors as `[]` for `handoff`, `status`, and `doctor`; `taskTools.ts` also skipped authoritative reads when primary and `.bak` were absent even if `.tmp`, `.tombstones.ndjson`, `.pending.json`, or `.lock` existed.
    - All production memory callers now route through authoritative locked `TemporalMemoryEngine` / `SqliteStore` APIs (`getAll()`, `getActive()`, `inspectHealth()`, `hasMemoryStoreArtifacts()`), exiting non-zero without misleading stdout on CLI integrity/lock errors (`handoff`, `status`, `init`, `inject`, `doctor`, `list`, `forget`).
    - Automated architectural regression guard (`tests/persistenceBoundaryGuard.test.ts`) fails the test suite if any new unauthorized `src/` file directly accesses `memory_store.json*` persistence files or invokes `saveStore()`.
+12. **Unreadable storage misclassified as empty store (`src/memory/sqliteStore.ts`, `src/cli/memoryCommands.ts`, R6 Fix 1)**:
+   - Previously, malformed `memory_store.json` without a readable fallback fell through `loadStoreLocked()` and initialized cleanly as `[]`, causing `status` to report `0` active records, `handoff` to exit `0`, and `init` to overwrite the user's corrupt file.
+   - `loadStoreLocked()` now explicitly classifies storage under the exclusive lock into `uninitialized`, `valid_primary` (including valid `[]`), `recoverable_fallback` (`.tmp`/`.bak` with durable tombstone filtering), `pending_transaction`, or `unreadable_or_corrupt` (`MemoryStoreIntegrityError('MEMORY_STORE_UNREADABLE')`), preserving original bytes untouched across all public read/mutation methods, CLI (`remember`, `list`, `forget`, `init`, `status`, `handoff`, `doctor`, `inject`, `setup`), MCP tools/resources, and Dashboard HTTP (`503`).
+   - Valid journal-only states and post-recovery lock-only states remain cleanly classified (`uninitialized`), never mislabeled as corrupt.
+13. **Non-authoritative generated `Memory.md` projection in `memory-log` (`src/memory/temporalMemory.ts`, `src/mcp/server.ts`, `src/harness/universalAdapters.ts`, R6 Fix 2)**:
+   - If syncing the generated `## Persistent Memory Index` in `Memory.md` failed (`EACCES`/`EPERM`), `forget()` and supersession stayed acknowledged while `hypersabmemory://memory-log` (and `hypersabmemory_get_context({ activeFile: 'Memory.md' })`) kept returning the stale generated index from disk.
+   - `syncToMemoryFile()` now wraps the generated index in `<!-- HYPERSABMEMORY:MEMORY_INDEX:START -->` ... `<!-- HYPERSABMEMORY:MEMORY_INDEX:END -->` (preserving existing `## Persistent Memory Index` structure); `sanitizeMemoryLogProjection()` omits both well-formed bounded blocks and legacy/malformed generated sections conservatively without touching user-authored history or mutating `Memory.md` on disk, directing agents to `hypersabmemory://context-block` for authoritative current memory.
+   - Opt-in `inject` output (`UniversalAdaptersEngine`) explicitly labels the embedded block as a point-in-time non-authoritative snapshot that may become outdated after memory mutations.
 
 ---
 
