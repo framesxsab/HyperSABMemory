@@ -2902,11 +2902,13 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     }
     expect(warnSpy).toHaveBeenCalled();
 
-    // 8e. Fenced code block examples containing markers and heading must NOT trigger omission or block healthy sync.
+    // 8e. Markers/heading inside fenced code blocks are treated conservatively as ambiguous/malformed:
+    // withheld from agent views and original bytes preserved byte-for-byte on disk without syncing.
     const fencedWs = tmpDir('hm-r7-fenced-');
     const fencedPath = path.join(fencedWs, 'Memory.md');
     const fencedDoc = [
       '# Docs Example',
+      'Authored preamble before fenced snippet.',
       '```markdown',
       MEMORY_INDEX_START_MARKER,
       '## Persistent Memory Index',
@@ -2915,16 +2917,323 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
       '```',
       ''
     ].join('\n');
-    fs.writeFileSync(fencedPath, fencedDoc, 'utf-8');
-    expect(sanitizeMemoryLogProjection(fencedDoc)).toBe(fencedDoc);
+    const fencedBytes = Buffer.from(fencedDoc, 'utf-8');
+    fs.writeFileSync(fencedPath, fencedBytes);
+    expect(analyzeMemoryProjection(fencedDoc.split(/\r?\n/))).toMatchObject({
+      kind: 'malformed_or_duplicate',
+      reason: 'fenced_markers'
+    });
+    const sanitizedFencedDoc = sanitizeMemoryLogProjection(fencedDoc);
+    expect(sanitizedFencedDoc).toContain('Authored preamble before fenced snippet.');
+    expect(sanitizedFencedDoc).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
+    expect(sanitizedFencedDoc).not.toContain('Example doc snippet');
+    expect(sanitizedFencedDoc).not.toContain(MEMORY_INDEX_START_MARKER);
 
     const fEngine = new TemporalMemoryEngine(fencedWs);
     fEngine.remember('architecture', 'R7_FENCED_LIVE_FACT');
-    const syncedFenced = fs.readFileSync(fencedPath, 'utf-8');
-    expect(syncedFenced).toContain('Example doc snippet');
-    expect(syncedFenced).toContain('R7_FENCED_LIVE_FACT');
-    expect(analyzeMemoryProjection(syncedFenced.split(/\r?\n/)).kind).toBe('single_bounded');
+    fEngine.syncToMemoryFile();
+    expect(fs.readFileSync(fencedPath).equals(fencedBytes)).toBe(true);
+    expect(fEngine.getContextBlock()).toContain('R7_FENCED_LIVE_FACT');
   });
+
+  it(
+    'R8 (10): closes unclosed backtick/tilde fence and fenced-marker projection boundaries across disk sync and all MCP retrieval surfaces',
+    async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      // A. Exact Codex reproduction: Memory.md ending inside an unclosed ``` or ~~~ fence never receives appended index bytes.
+      for (const unclosedCase of [
+        {
+          name: 'unclosed-backtick',
+          doc: ['# Authored Notes', 'Safe note before fence.', '', '```ts', 'const unclosed = true;'].join('\n'),
+          fenceStart: 3
+        },
+        {
+          name: 'unclosed-tilde',
+          doc: ['# Authored Notes', 'Safe note before tilde fence.', '', '~~~~yaml', 'key: unclosed'].join('\n'),
+          fenceStart: 3
+        }
+      ]) {
+        const ws = tmpDir(`hm-r8-${unclosedCase.name}-`);
+        const mdPath = path.join(ws, 'Memory.md');
+        const origBytes = Buffer.from(unclosedCase.doc, 'utf-8');
+        fs.writeFileSync(mdPath, origBytes);
+
+        expect(analyzeMemoryProjection(unclosedCase.doc.split(/\r?\n/))).toEqual({
+          kind: 'unclosed_fence',
+          fenceStart: unclosedCase.fenceStart,
+          omitSpans: []
+        });
+        expect(sanitizeMemoryLogProjection(unclosedCase.doc)).toBe(unclosedCase.doc);
+
+        const engine = new TemporalMemoryEngine(ws);
+        const forgotten = engine.remember('decision', `R8_UNCLOSED_FORGOTTEN_${unclosedCase.name}`);
+        const supV1 = engine.remember('architecture', 'R8_UNCLOSED_SUPERSEDE_PREFIX_0123456789_0123456789: OLD_V1');
+        engine.forget(forgotten.id);
+        engine.remember('architecture', 'R8_UNCLOSED_SUPERSEDE_PREFIX_0123456789_0123456789: NEW_V2_LIVE');
+        engine.syncToMemoryFile();
+        engine.syncToMemoryFile();
+
+        expect(supV1.id).toBeTruthy();
+        expect(fs.readFileSync(mdPath).equals(origBytes)).toBe(true);
+        const liveBlock = engine.getContextBlock();
+        expect(liveBlock).toContain('NEW_V2_LIVE');
+        expect(liveBlock).not.toContain(`R8_UNCLOSED_FORGOTTEN_${unclosedCase.name}`);
+        expect(liveBlock).not.toContain('OLD_V1');
+      }
+
+      // B. Pre-existing stranded generated index inside unclosed ``` or ~~~ fence (including multiline forgotten + superseded facts):
+      // withheld across EVERY agent-facing MCP retrieval surface, disk preserved byte-for-byte across repeated syncs, Context Block authoritative.
+      for (const strandedCase of [
+        { name: 'stranded-backtick', openFence: '```markdown' },
+        { name: 'stranded-tilde', openFence: '~~~markdown' }
+      ]) {
+        const ws = tmpDir(`hm-r8-${strandedCase.name}-`);
+        const mdPath = path.join(ws, 'Memory.md');
+        const forgotPrefix = `R8_STRANDED_FORGOT_PREFIX_${strandedCase.name}_0123456789`;
+        const supPrefix = `R8_STRANDED_SUP_PREFIX_${strandedCase.name}_0123456789`;
+
+        const strandedDoc = [
+          '# Authored Notes',
+          'Authored prose before unclosed fence remains intact.',
+          '',
+          strandedCase.openFence,
+          'const brokenExample = 1;',
+          '',
+          MEMORY_INDEX_START_MARKER,
+          '## Persistent Memory Index',
+          `- **[DECISION]** (09:00:00 AM) [active]: ${forgotPrefix}_HEAD`,
+          `R8_STRANDED_MULTILINE_FORGOT_SECRET_${strandedCase.name}`,
+          '```',
+          'R8_STRANDED_POST_INNER_BACKTICK_SECRET',
+          `- **[ARCHITECTURE]** (09:05:00 AM) [active]: ${supPrefix}: OLD_STRANDED_V1`,
+          `R8_STRANDED_MULTILINE_SUP_SECRET_${strandedCase.name}`,
+          MEMORY_INDEX_END_MARKER,
+          ''
+        ].join('\n');
+        const origBytes = Buffer.from(strandedDoc, 'utf-8');
+        const origSha = sha256Hex(origBytes);
+        fs.writeFileSync(mdPath, origBytes);
+
+        expect(analyzeMemoryProjection(strandedDoc.split(/\r?\n/))).toMatchObject({
+          kind: 'malformed_or_duplicate',
+          reason: 'fenced_markers'
+        });
+
+        const mcp = new HyperSABMemoryMcpServer(ws);
+        const client = new Client({ name: `r8-${strandedCase.name}-client`, version: '0.0.0' });
+        const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+        await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+        try {
+          const rForgotten = await client.callTool({
+            name: 'hypersabmemory_remember',
+            arguments: {
+              category: 'decision',
+              content: `${forgotPrefix}_HEAD\nR8_STRANDED_MULTILINE_FORGOT_SECRET_${strandedCase.name}`,
+              artifacts: ['Memory.md']
+            }
+          });
+          const fId = ((rForgotten.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1]!;
+          expect(fId).toBeTruthy();
+
+          await client.callTool({
+            name: 'hypersabmemory_remember',
+            arguments: {
+              category: 'architecture',
+              content: `${supPrefix}: OLD_STRANDED_V1\nR8_STRANDED_MULTILINE_SUP_SECRET_${strandedCase.name}`,
+              artifacts: ['Memory.md']
+            }
+          });
+          await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: fId } });
+          await client.callTool({
+            name: 'hypersabmemory_remember',
+            arguments: {
+              category: 'architecture',
+              content: `${supPrefix}: NEW_STRANDED_V2_LIVE`,
+              artifacts: ['Memory.md']
+            }
+          });
+
+          // Repeated sync calls preserve stranded Memory.md bytes identically.
+          new TemporalMemoryEngine(ws).syncToMemoryFile();
+          const afterBytes = fs.readFileSync(mdPath);
+          expect(afterBytes.equals(origBytes)).toBe(true);
+          expect(sha256Hex(afterBytes)).toBe(origSha);
+
+          // Context Block holds only authoritative active state.
+          const ctxBlockRes = (await client.readResource({ uri: 'hypersabmemory://context-block' })).contents[0].text as string;
+          expect(ctxBlockRes).toContain('NEW_STRANDED_V2_LIVE');
+          expect(ctxBlockRes).not.toContain(forgotPrefix);
+          expect(ctxBlockRes).not.toContain('OLD_STRANDED_V1');
+
+          const taskRes = await client.callTool({
+            name: 'hypersabmemory_task_create',
+            arguments: {
+              goal: `Verify R8 stranded fence withholding (${strandedCase.name})`,
+              acceptanceCriteria: ['Stranded fenced index secrets never leak across retrieval surfaces'],
+              sourceRefs: ['Memory.md']
+            }
+          });
+          const taskId = JSON.parse(((taskRes.content as Array<{ text?: string }>)[0]?.text ?? '{}')).taskId as string;
+
+          const memLog = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+          const getCtxRoot = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const getCtxDot = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: './Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const queryEvRaw = ((await client.callTool({ name: 'hypersabmemory_query_evidence', arguments: { query: `R8_STRANDED_MULTILINE_FORGOT_SECRET_${strandedCase.name} OLD_STRANDED_V1` } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const queryEvPayload = JSON.parse(queryEvRaw) as {
+            records?: unknown[];
+            evidence?: unknown[];
+            claims?: unknown[];
+            assertions?: unknown[];
+          };
+          expect(queryEvPayload.evidence).toEqual([]);
+          const queryEvBody = JSON.stringify({
+            records: queryEvPayload.records,
+            evidence: queryEvPayload.evidence,
+            claims: queryEvPayload.claims,
+            assertions: queryEvPayload.assertions
+          });
+          const taskCtx = ((await client.callTool({ name: 'hypersabmemory_task_context', arguments: { taskId, compact: false } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const taskGrounded = ((await client.callTool({ name: 'hypersabmemory_task_grounded_query', arguments: { taskId, query: `Does Memory.md mention R8_STRANDED_POST_INNER_BACKTICK_SECRET?` } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+
+          expect(memLog).toContain('Authored prose before unclosed fence remains intact.');
+          expect(memLog).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
+          expect(JSON.parse(taskGrounded).status).not.toBe('SUPPORTED');
+
+          for (const view of [memLog, getCtxRoot, getCtxDot, queryEvBody, taskCtx, taskGrounded]) {
+            for (const leaked of [
+              forgotPrefix,
+              `R8_STRANDED_MULTILINE_FORGOT_SECRET_${strandedCase.name}`,
+              'R8_STRANDED_POST_INNER_BACKTICK_SECRET',
+              'OLD_STRANDED_V1',
+              `R8_STRANDED_MULTILINE_SUP_SECRET_${strandedCase.name}`,
+              'const brokenExample = 1;'
+            ]) {
+              expect(view).not.toContain(leaked);
+            }
+          }
+        } finally {
+          await client.close();
+        }
+      }
+
+      // C. Closed backtick/tilde fences (including longer 4-backtick outer fence) and inline/blockquoted markers
+      // are withheld conservatively and preserved byte-for-byte on disk.
+      const conservativeCases = [
+        {
+          name: 'closed-outer-4tick-fence',
+          expectedReason: 'fenced_markers',
+          preserved: 'Authored outside 4-tick fence.',
+          secret: 'R8_OUTER_4TICK_SECRET',
+          body: [
+            '# Notes',
+            'Authored outside 4-tick fence.',
+            '````markdown',
+            '```',
+            MEMORY_INDEX_START_MARKER,
+            'R8_OUTER_4TICK_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            '````',
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'closed-tilde-heading',
+          expectedReason: 'fenced_markers',
+          preserved: 'Authored outside tilde fence.',
+          secret: 'R8_CLOSED_TILDE_SECRET',
+          body: [
+            '# Notes',
+            'Authored outside tilde fence.',
+            '~~~text',
+            '## Persistent Memory Index',
+            'R8_CLOSED_TILDE_SECRET',
+            '~~~',
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'blockquoted-inline-marker',
+          expectedReason: 'malformed_marker',
+          preserved: 'Authored outside blockquote.',
+          secret: 'R8_BLOCKQUOTE_SECRET',
+          body: [
+            '# Notes',
+            'Authored outside blockquote.',
+            `> ${MEMORY_INDEX_START_MARKER}`,
+            '> R8_BLOCKQUOTE_SECRET',
+            `> ${MEMORY_INDEX_END_MARKER}`,
+            ''
+          ].join('\n')
+        }
+      ];
+
+      for (const c of conservativeCases) {
+        expect(analyzeMemoryProjection(c.body.split(/\r?\n/))).toMatchObject({
+          kind: 'malformed_or_duplicate',
+          reason: c.expectedReason
+        });
+        const sanitized = sanitizeMemoryLogProjection(c.body);
+        expect(sanitized).toContain(c.preserved);
+        expect(sanitized).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
+        expect(sanitized).not.toContain(c.secret);
+      }
+
+      // D. Generated multiline content with incomplete fence inside START..END fails closed on subsequent read/sync
+      // instead of leaking forgotten/superseded lines; closed fence inside remembered fact stays single_bounded.
+      const closedContentWs = tmpDir('hm-r8-gen-closed-');
+      const closedContentMd = path.join(closedContentWs, 'Memory.md');
+      fs.writeFileSync(closedContentMd, '# Notes\nKeep authored line.\n', 'utf-8');
+      const closedEngine = new TemporalMemoryEngine(closedContentWs);
+      const closedRec = closedEngine.remember('decision', 'Fact with closed fence:\n```ts\nconst x = 1;\n```\nEnd fact');
+      expect(analyzeMemoryProjection(fs.readFileSync(closedContentMd, 'utf-8').split(/\r?\n/)).kind).toBe('single_bounded');
+      expect(sanitizeMemoryLogProjection(fs.readFileSync(closedContentMd, 'utf-8'))).not.toContain('const x = 1;');
+      closedEngine.forget(closedRec.id);
+      expect(fs.readFileSync(closedContentMd, 'utf-8')).toContain('No records logged yet.');
+      expect(fs.readFileSync(closedContentMd, 'utf-8')).not.toContain('const x = 1;');
+
+      const openContentWs = tmpDir('hm-r8-gen-unclosed-');
+      const openContentMd = path.join(openContentWs, 'Memory.md');
+      fs.writeFileSync(openContentMd, '# Notes\nKeep authored line.\n', 'utf-8');
+      const openEngine = new TemporalMemoryEngine(openContentWs);
+      const openRec = openEngine.remember('decision', 'Fact containing broken fence:\n```ts\nR8_GENERATED_BROKEN_FENCE_SECRET');
+      openEngine.forget(openRec.id);
+      const frozenBroken = fs.readFileSync(openContentMd, 'utf-8');
+      const sanitizedBroken = sanitizeMemoryLogProjection(frozenBroken);
+      expect(sanitizedBroken).toContain('Keep authored line.');
+      expect(sanitizedBroken).not.toContain('R8_GENERATED_BROKEN_FENCE_SECRET');
+      expect(openEngine.getContextBlock()).not.toContain('R8_GENERATED_BROKEN_FENCE_SECRET');
+
+      // E. Ordinary authored docs with closed backtick/tilde fences and inline ```code``` remain clean and preserved.
+      const ordinaryDoc = [
+        '# Ordinary Architecture Notes',
+        '',
+        'Inline ```triple backtick snippet``` should not trip EOF fence detection.',
+        '',
+        '```json',
+        '{ "ok": true }',
+        '```',
+        '',
+        '~~~bash',
+        'echo ok',
+        '~~~',
+        ''
+      ].join('\n');
+      expect(analyzeMemoryProjection(ordinaryDoc.split(/\r?\n/))).toEqual({ kind: 'clean', omitSpans: [] });
+      expect(sanitizeMemoryLogProjection(ordinaryDoc)).toBe(ordinaryDoc);
+      const ordWs = tmpDir('hm-r8-ordinary-');
+      const ordMd = path.join(ordWs, 'Memory.md');
+      fs.writeFileSync(ordMd, ordinaryDoc, 'utf-8');
+      const ordEngine = new TemporalMemoryEngine(ordWs);
+      ordEngine.remember('decision', 'R8_ORDINARY_SYNC_WORKS');
+      const ordAfter = fs.readFileSync(ordMd, 'utf-8');
+      expect(analyzeMemoryProjection(ordAfter.split(/\r?\n/)).kind).toBe('single_bounded');
+      expect(ordAfter).toContain('R8_ORDINARY_SYNC_WORKS');
+      expect(sanitizeMemoryLogProjection(ordAfter)).toContain('Inline ```triple backtick snippet```');
+      expect(warnSpy).toHaveBeenCalled();
+    },
+    30_000
+  );
 
   it('R7 (9): agent guidance across tracked skills, adapters, ContextHarness, and MCP metadata distinguishes authoritative Context Block from historical Memory.md and non-authoritative snapshots while preserving custom text', async () => {
     const trackedSkill = fs.readFileSync(

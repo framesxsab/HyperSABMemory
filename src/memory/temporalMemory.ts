@@ -41,10 +41,13 @@ export type MalformedProjectionReason =
   | 'duplicate_markers'
   | 'nested_start'
   | 'unclosed_start'
-  | 'stray_end';
+  | 'stray_end'
+  | 'fenced_markers'
+  | 'malformed_marker';
 
 export type MemoryProjectionAnalysis =
   | { kind: 'clean'; omitSpans: [] }
+  | { kind: 'unclosed_fence'; fenceStart: number; omitSpans: [] }
   | { kind: 'single_bounded'; span: LineSpan; omitSpans: [LineSpan] }
   | { kind: 'ambiguous_legacy'; legacySpans: LineSpan[]; boundedSpans: LineSpan[]; omitSpans: LineSpan[] }
   | { kind: 'malformed_or_duplicate'; reason: MalformedProjectionReason; omitSpans: LineSpan[] };
@@ -68,22 +71,55 @@ function mergeLineSpans(spans: LineSpan[]): LineSpan[] {
 }
 
 /**
- * Classifies generated-index boundaries in Memory.md without line-level heuristic guessing.
- * Ignores fenced code blocks and identifies single validated START..END spans, ambiguous
- * unmarked legacy sections, and malformed/duplicate boundary markers.
+ * Classifies generated-index boundaries in Memory.md conservatively without building a full Markdown parser.
+ * Never treats fenced markers/headings as safe; detects unclosed EOF fences, single validated START..END spans,
+ * ambiguous unmarked legacy sections, and malformed/duplicate/fenced boundary markers.
  */
 export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalysis {
-  const inFenceFlags: boolean[] = new Array(lines.length).fill(false);
   const markers: Array<{ type: 'start' | 'end'; line: number }> = [];
   const headings: number[] = [];
+  const fencedBoundarySpans: LineSpan[] = [];
+  const inlineMarkerSpans: LineSpan[] = [];
+  let hasFencedBoundary = false;
+  let hasInlineMarker = false;
 
-  let activeFence: { char: '`' | '~'; len: number } | null = null;
+  let activeFence: { char: '`' | '~'; len: number; startLine: number; hasBoundary: boolean } | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const trimmed = line.trim();
+    const isExactStart = trimmed === MEMORY_INDEX_START_MARKER;
+    const isExactEnd = trimmed === MEMORY_INDEX_END_MARKER;
+    const isExactHeading = trimmed === MEMORY_INDEX_HEADING;
+    const hasStartSub = isExactStart || line.includes(MEMORY_INDEX_START_MARKER);
+    const hasEndSub = isExactEnd || line.includes(MEMORY_INDEX_END_MARKER);
+
+    if (isExactStart) {
+      markers.push({ type: 'start', line: i });
+    } else if (isExactEnd) {
+      markers.push({ type: 'end', line: i });
+    } else if (hasStartSub || hasEndSub) {
+      hasInlineMarker = true;
+      inlineMarkerSpans.push({ start: i, end: i });
+      if (hasStartSub) markers.push({ type: 'start', line: i });
+      if (hasEndSub) markers.push({ type: 'end', line: i });
+    }
+
+    if (isExactHeading) {
+      headings.push(i);
+    }
+
+    const hasBoundaryOnLine = hasStartSub || hasEndSub || isExactHeading;
+    if (hasBoundaryOnLine && activeFence !== null) {
+      hasFencedBoundary = true;
+      activeFence.hasBoundary = true;
+    }
+
     if (activeFence) {
-      inFenceFlags[i] = true;
       const closeRe = new RegExp(`^\\s*${activeFence.char}{${activeFence.len},}\\s*$`);
       if (closeRe.test(line)) {
+        if (activeFence.hasBoundary) {
+          fencedBoundarySpans.push({ start: activeFence.startLine, end: i });
+        }
         activeFence = null;
       }
       continue;
@@ -91,20 +127,25 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
 
     const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
-      inFenceFlags[i] = true;
       const token = fenceMatch[1];
-      activeFence = { char: token[0] as '`' | '~', len: token.length };
-      continue;
+      const rest = line.slice(fenceMatch[0].length);
+      // Avoid classifying single-line inline backtick spans (e.g. ```code```) as unclosed fences.
+      if (token[0] !== '`' || !rest.includes('`')) {
+        activeFence = {
+          char: token[0] as '`' | '~',
+          len: token.length,
+          startLine: i,
+          hasBoundary: hasBoundaryOnLine
+        };
+        if (hasBoundaryOnLine) {
+          hasFencedBoundary = true;
+        }
+      }
     }
+  }
 
-    const trimmed = line.trim();
-    if (trimmed === MEMORY_INDEX_START_MARKER) {
-      markers.push({ type: 'start', line: i });
-    } else if (trimmed === MEMORY_INDEX_END_MARKER) {
-      markers.push({ type: 'end', line: i });
-    } else if (trimmed === MEMORY_INDEX_HEADING) {
-      headings.push(i);
-    }
+  if (activeFence !== null && activeFence.hasBoundary && lines.length > 0) {
+    fencedBoundarySpans.push({ start: activeFence.startLine, end: lines.length - 1 });
   }
 
   let openStart: number | null = null;
@@ -162,18 +203,35 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
     legacySpans.push({ start: headingLine, end: sectionEnd - 1 });
   }
 
-  if (hasUnclosedStart || hasStrayEnd || hasNestedStart || boundedSpans.length > 1) {
-    const reason: MalformedProjectionReason = hasUnclosedStart
-      ? 'unclosed_start'
-      : hasStrayEnd
-        ? 'stray_end'
-        : hasNestedStart
-          ? 'nested_start'
-          : 'duplicate_markers';
+  if (
+    hasFencedBoundary ||
+    hasInlineMarker ||
+    hasUnclosedStart ||
+    hasStrayEnd ||
+    hasNestedStart ||
+    boundedSpans.length > 1
+  ) {
+    const reason: MalformedProjectionReason = hasFencedBoundary
+      ? 'fenced_markers'
+      : hasUnclosedStart
+        ? 'unclosed_start'
+        : hasStrayEnd
+          ? 'stray_end'
+          : hasNestedStart
+            ? 'nested_start'
+            : hasInlineMarker
+              ? 'malformed_marker'
+              : 'duplicate_markers';
     return {
       kind: 'malformed_or_duplicate',
       reason,
-      omitSpans: mergeLineSpans([...boundedSpans, ...malformedSpans, ...legacySpans])
+      omitSpans: mergeLineSpans([
+        ...boundedSpans,
+        ...malformedSpans,
+        ...legacySpans,
+        ...fencedBoundarySpans,
+        ...inlineMarkerSpans
+      ])
     };
   }
 
@@ -192,6 +250,10 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
       span: boundedSpans[0],
       omitSpans: [boundedSpans[0]]
     };
+  }
+
+  if (activeFence !== null) {
+    return { kind: 'unclosed_fence', fenceStart: activeFence.startLine, omitSpans: [] };
   }
 
   return { kind: 'clean', omitSpans: [] };
@@ -225,7 +287,7 @@ export function sanitizeMemoryLogProjection(raw: string): string {
   const lines = raw.split(/\r?\n/);
 
   const analysis = analyzeMemoryProjection(lines);
-  if (analysis.kind === 'clean') {
+  if (analysis.kind === 'clean' || analysis.kind === 'unclosed_fence') {
     return raw;
   }
 
@@ -489,6 +551,13 @@ export class TemporalMemoryEngine {
       if (analysis.kind === 'malformed_or_duplicate') {
         console.warn(
           `[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: malformed or duplicate generated index markers (${analysis.reason}). Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.`
+        );
+        return;
+      }
+
+      if (analysis.kind === 'unclosed_fence') {
+        console.warn(
+          `[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: document ends inside an unclosed Markdown code fence (starting at line ${analysis.fenceStart + 1}). Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.`
         );
         return;
       }
