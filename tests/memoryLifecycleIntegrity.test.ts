@@ -31,7 +31,8 @@ import {
   MEMORY_LOG_MALFORMED_OMITTED_NOTICE,
   MEMORY_LOG_OMITTED_NOTICE,
   sanitizeMemoryLogProjection,
-  TemporalMemoryEngine
+  TemporalMemoryEngine,
+  validateGeneratedProjectionBody
 } from '../src/memory/temporalMemory.js';
 import { ContextHarness } from '../src/harness/contextHarness.js';
 import { UniversalAdaptersEngine } from '../src/harness/universalAdapters.js';
@@ -3298,4 +3299,581 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
       await client.close();
     }
   });
+
+  it(
+    'R9 (11): enforces write-side projection validation and read-side contiguous ambiguous-envelope withholding across all retrieval surfaces',
+    async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const codexPayload = [
+        'Synthetic record',
+        MEMORY_INDEX_END_MARKER,
+        'Decision: SyntheticMarkerGap',
+        MEMORY_INDEX_START_MARKER,
+        'Synthetic tail'
+      ].join('\n');
+
+      // 11A. Exact Codex reproduction via MCP remember -> forget (clean start AND pre-existing bounded Memory.md).
+      for (const variant of ['clean-doc', 'existing-bounded'] as const) {
+        const ws = tmpDir(`hm-r9-codex-live-${variant}-`);
+        const mdPath = path.join(ws, 'Memory.md');
+        const initialText =
+          variant === 'clean-doc'
+            ? '# Workspace Notes\nAuthored baseline stays byte-for-byte intact.\n'
+            : [
+                '# Workspace Notes',
+                'Authored baseline stays byte-for-byte intact.',
+                '',
+                MEMORY_INDEX_START_MARKER,
+                '## Persistent Memory Index',
+                '- **[DECISION]** (09:00:00 AM) [active]: R9_EXISTING_SAFE_FACT',
+                MEMORY_INDEX_END_MARKER,
+                ''
+              ].join('\n');
+        const initialBytes = Buffer.from(initialText, 'utf-8');
+        const initialSha = sha256Hex(initialBytes);
+        fs.writeFileSync(mdPath, initialBytes);
+
+        const mcp = new HyperSABMemoryMcpServer(ws);
+        const client = new Client({ name: `r9-live-${variant}`, version: '0.0.0' });
+        const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+        await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+        try {
+          const remRes = await client.callTool({
+            name: 'hypersabmemory_remember',
+            arguments: { category: 'decision', content: codexPayload, artifacts: ['Memory.md'] }
+          });
+          expect(remRes.isError).not.toBe(true);
+          const recId = (((remRes.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
+          expect(recId).toBeTruthy();
+
+          // Write-side validation MUST skip writing unsafe projection and preserve disk bytes unchanged.
+          const duringBytes = fs.readFileSync(mdPath);
+          expect(duringBytes.equals(initialBytes)).toBe(true);
+          expect(sha256Hex(duringBytes)).toBe(initialSha);
+
+          // Authoritative Context Block STILL serves the acknowledged record while active.
+          const ctxDuring = (await client.readResource({ uri: 'hypersabmemory://context-block' })).contents[0].text as string;
+          expect(ctxDuring).toContain('Decision: SyntheticMarkerGap');
+
+          // Forget acknowledged record; ordinary sync recovers cleanly afterwards.
+          const forgetRes = await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: recId } });
+          expect(forgetRes.isError).not.toBe(true);
+
+          const afterForgetDisk = fs.readFileSync(mdPath, 'utf-8');
+          expect(afterForgetDisk).toContain('Authored baseline stays byte-for-byte intact.');
+          expect(afterForgetDisk).not.toContain('Decision: SyntheticMarkerGap');
+          expect(afterForgetDisk).not.toContain('Synthetic tail');
+          expect(analyzeMemoryProjection(afterForgetDisk.split(/\r?\n/)).kind).toBe('single_bounded');
+
+          const ctxAfter = (await client.readResource({ uri: 'hypersabmemory://context-block' })).contents[0].text as string;
+          expect(ctxAfter).not.toContain('Decision: SyntheticMarkerGap');
+
+          const taskRes = await client.callTool({
+            name: 'hypersabmemory_task_create',
+            arguments: {
+              goal: 'Verify R9 live write-side prevention and retrieval safety',
+              acceptanceCriteria: ['Forgotten gap markers must never leak anywhere'],
+              sourceRefs: ['Memory.md']
+            }
+          });
+          const taskId = JSON.parse(((taskRes.content as Array<{ text?: string }>)[0]?.text ?? '{}')).taskId as string;
+
+          const memLog = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+          const getCtxRoot = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const getCtxDot = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: './Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const queryEvRaw = ((await client.callTool({ name: 'hypersabmemory_query_evidence', arguments: { query: 'SyntheticMarkerGap Synthetic tail' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const queryEvPayload = JSON.parse(queryEvRaw) as {
+            records?: unknown[];
+            evidence?: unknown[];
+            claims?: unknown[];
+            assertions?: unknown[];
+          };
+          expect(queryEvPayload.evidence).toEqual([]);
+          const queryEvBody = JSON.stringify({
+            records: queryEvPayload.records,
+            evidence: queryEvPayload.evidence,
+            claims: queryEvPayload.claims,
+            assertions: queryEvPayload.assertions
+          });
+          const taskCtx = ((await client.callTool({ name: 'hypersabmemory_task_context', arguments: { taskId, compact: false } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const taskGrounded = ((await client.callTool({
+            name: 'hypersabmemory_task_grounded_query',
+            arguments: { taskId, query: 'Does `Memory.md` contain `Decision: SyntheticMarkerGap`?' }
+          })).content as Array<{ text?: string }>)[0]?.text ?? '';
+          const tgPayload = JSON.parse(taskGrounded) as {
+            status?: string;
+            evidence?: unknown[];
+            claims?: unknown[];
+            assertions?: unknown[];
+          };
+          expect(tgPayload.status).not.toBe('SUPPORTED');
+          expect(tgPayload.evidence ?? []).toEqual([]);
+          const tgBody = JSON.stringify({
+            evidence: tgPayload.evidence,
+            claims: tgPayload.claims,
+            assertions: tgPayload.assertions
+          });
+
+          for (const view of [memLog, getCtxRoot, getCtxDot, queryEvBody, taskCtx, tgBody]) {
+            expect(view).not.toContain('SyntheticMarkerGap');
+            expect(view).not.toContain('Synthetic record');
+            expect(view).not.toContain('Synthetic tail');
+          }
+          expect(memLog).toContain('Authored baseline stays byte-for-byte intact.');
+        } finally {
+          await client.close();
+        }
+      }
+
+      // 11B. Pre-existing polluted R8 Memory.md containing END -> SyntheticMarkerGap -> START on disk:
+      // read-side MUST withhold the entire ambiguous envelope including the gap across EVERY retrieval surface.
+      const pollutedWs = tmpDir('hm-r9-polluted-gap-');
+      const pollutedPath = path.join(pollutedWs, 'Memory.md');
+      const pollutedDoc = [
+        '# Authored Preamble',
+        'Safe authored line before generated block.',
+        '',
+        MEMORY_INDEX_START_MARKER,
+        '## Persistent Memory Index',
+        '- **[GENERAL]** (06:00:00 PM) [active]: Synthetic record',
+        MEMORY_INDEX_END_MARKER,
+        'Decision: SyntheticMarkerGap',
+        MEMORY_INDEX_START_MARKER,
+        'Synthetic tail',
+        MEMORY_INDEX_END_MARKER,
+        ''
+      ].join('\n');
+      const pollutedBytes = Buffer.from(pollutedDoc, 'utf-8');
+      const pollutedSha = sha256Hex(pollutedBytes);
+      fs.writeFileSync(pollutedPath, pollutedBytes);
+
+      const pollutedAnalysis = analyzeMemoryProjection(pollutedDoc.split(/\r?\n/));
+      expect(pollutedAnalysis).toMatchObject({ kind: 'malformed_or_duplicate', reason: 'duplicate_markers' });
+      expect(pollutedAnalysis.omitSpans).toHaveLength(1);
+
+      const pMcp = new HyperSABMemoryMcpServer(pollutedWs);
+      const pClient = new Client({ name: 'r9-polluted-client', version: '0.0.0' });
+      const [pcTransport, psTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([pMcp.connect(psTransport), pClient.connect(pcTransport)]);
+      try {
+        const safeRec = await pClient.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: { category: 'decision', content: 'R9_AUTHORITATIVE_LIVE_ONLY', artifacts: ['Memory.md'] }
+        });
+        const safeId = (((safeRec.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
+        new TemporalMemoryEngine(pollutedWs).syncToMemoryFile();
+        expect(sha256Hex(fs.readFileSync(pollutedPath))).toBe(pollutedSha);
+
+        const taskRes = await pClient.callTool({
+          name: 'hypersabmemory_task_create',
+          arguments: {
+            goal: 'Verify polluted END->START gap is completely withheld',
+            acceptanceCriteria: ['Polluted gap markers are never surfaced or cited as SUPPORTED'],
+            sourceRefs: ['Memory.md']
+          }
+        });
+        const taskId = JSON.parse(((taskRes.content as Array<{ text?: string }>)[0]?.text ?? '{}')).taskId as string;
+
+        const memLog = (await pClient.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+        const getCtxRoot = ((await pClient.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const getCtxDot = ((await pClient.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: './Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const queryEvRaw = ((await pClient.callTool({ name: 'hypersabmemory_query_evidence', arguments: { query: 'SyntheticMarkerGap Synthetic tail' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const queryEvPayload = JSON.parse(queryEvRaw) as {
+          records?: unknown[];
+          evidence?: unknown[];
+          claims?: unknown[];
+          assertions?: unknown[];
+        };
+        expect(queryEvPayload.evidence).toEqual([]);
+        const queryEvBody = JSON.stringify({
+          records: queryEvPayload.records,
+          evidence: queryEvPayload.evidence,
+          claims: queryEvPayload.claims,
+          assertions: queryEvPayload.assertions
+        });
+        const taskCtx = ((await pClient.callTool({ name: 'hypersabmemory_task_context', arguments: { taskId, compact: false } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const taskGrounded = ((await pClient.callTool({
+          name: 'hypersabmemory_task_grounded_query',
+          arguments: { taskId, query: 'Does `Memory.md` contain `Decision: SyntheticMarkerGap`?' }
+        })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const tgPayload = JSON.parse(taskGrounded) as {
+          status?: string;
+          evidence?: unknown[];
+          claims?: unknown[];
+          assertions?: unknown[];
+        };
+        expect(tgPayload.status).not.toBe('SUPPORTED');
+        expect(tgPayload.evidence ?? []).toEqual([]);
+        const tgBody = JSON.stringify({
+          evidence: tgPayload.evidence,
+          claims: tgPayload.claims,
+          assertions: tgPayload.assertions
+        });
+
+        for (const view of [memLog, getCtxRoot, getCtxDot, queryEvBody, taskCtx, tgBody]) {
+          expect(view).not.toContain('SyntheticMarkerGap');
+          expect(view).not.toContain('Synthetic record');
+          expect(view).not.toContain('Synthetic tail');
+        }
+        expect(memLog).toContain('Safe authored line before generated block.');
+        expect(memLog).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
+
+        await pClient.callTool({ name: 'hypersabmemory_forget', arguments: { id: safeId } });
+        expect(sha256Hex(fs.readFileSync(pollutedPath))).toBe(pollutedSha);
+        const ctxBlock = (await pClient.readResource({ uri: 'hypersabmemory://context-block' })).contents[0].text as string;
+        expect(ctxBlock).not.toContain('R9_AUTHORITATIVE_LIVE_ONLY');
+      } finally {
+        await pClient.close();
+      }
+
+      // 11C. Structural literals in metadata fields (intent, artifacts, errorsAndFixes, nextSteps) & supersession recovery.
+      const metaWs = tmpDir('hm-r9-meta-collision-');
+      const metaMd = path.join(metaWs, 'Memory.md');
+      fs.writeFileSync(metaMd, '# Notes\nAuthored safe header.\n', 'utf-8');
+      const metaEngine = new TemporalMemoryEngine(metaWs);
+      const sharedSup = 'R9_META_SUPERSEDE_SHARED_PREFIX_48_CHARS_0123456789';
+      metaEngine.remember('decision', `${sharedSup}: V1_UNSAFE`, [], {
+        nextSteps: `step1\n${MEMORY_INDEX_END_MARKER}\nGAP_VIA_METADATA`
+      });
+      expect(fs.readFileSync(metaMd, 'utf-8')).toBe('# Notes\nAuthored safe header.\n');
+      expect(metaEngine.getContextBlock()).toContain('V1_UNSAFE');
+
+      // Supersede unsafe V1 with clean V2 -> ordinary projection resumes cleanly.
+      metaEngine.remember('decision', `${sharedSup}: V2_SAFE_SUCCESSOR`);
+      const afterSafeSup = fs.readFileSync(metaMd, 'utf-8');
+      expect(analyzeMemoryProjection(afterSafeSup.split(/\r?\n/)).kind).toBe('single_bounded');
+      expect(afterSafeSup).toContain('V2_SAFE_SUCCESSOR');
+      expect(afterSafeSup).not.toContain('V1_UNSAFE');
+      expect(afterSafeSup).not.toContain('GAP_VIA_METADATA');
+
+      // 11D. Multi-gap, nested START, legacy + apparent modern markers, and mixed fence+marker cases.
+      const structuralGapCases = [
+        {
+          name: 'three-blocks-two-gaps',
+          preserved: 'Authored head preserved.',
+          secrets: ['GAP_ONE_SECRET', 'GAP_TWO_SECRET', 'INNER_A', 'INNER_B', 'INNER_C'],
+          doc: [
+            '# Header',
+            'Authored head preserved.',
+            MEMORY_INDEX_START_MARKER,
+            'INNER_A',
+            MEMORY_INDEX_END_MARKER,
+            'GAP_ONE_SECRET',
+            MEMORY_INDEX_START_MARKER,
+            'INNER_B',
+            MEMORY_INDEX_END_MARKER,
+            'GAP_TWO_SECRET',
+            MEMORY_INDEX_START_MARKER,
+            'INNER_C',
+            MEMORY_INDEX_END_MARKER,
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'nested-start-tail-secret',
+          preserved: 'Authored before nested start.',
+          secrets: ['NESTED_INNER_SECRET', 'NESTED_OUTER_TAIL_SECRET'],
+          doc: [
+            '# Header',
+            'Authored before nested start.',
+            MEMORY_INDEX_START_MARKER,
+            MEMORY_INDEX_START_MARKER,
+            'NESTED_INNER_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            'NESTED_OUTER_TAIL_SECRET',
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'legacy-followed-by-modern',
+          preserved: 'Authored before legacy section.',
+          secrets: ['LEGACY_BODY_SECRET', 'MODERN_AFTER_LEGACY_SECRET', 'TRAILING_AFTER_MODERN_SECRET'],
+          doc: [
+            '# Header',
+            'Authored before legacy section.',
+            '## Persistent Memory Index',
+            '- **[DECISION]** (10:00:00 AM) [active]: LEGACY_BODY_SECRET',
+            MEMORY_INDEX_START_MARKER,
+            'MODERN_AFTER_LEGACY_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            'TRAILING_AFTER_MODERN_SECRET',
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'modern-followed-by-legacy',
+          preserved: 'Authored before first modern.',
+          secrets: ['MODERN_FIRST_SECRET', 'GAP_BEFORE_LEGACY_SECRET', 'LEGACY_TAIL_SECRET'],
+          doc: [
+            '# Header',
+            'Authored before first modern.',
+            MEMORY_INDEX_START_MARKER,
+            'MODERN_FIRST_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            'GAP_BEFORE_LEGACY_SECRET',
+            '## Persistent Memory Index',
+            'LEGACY_TAIL_SECRET',
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'mixed-fence-gap-and-modern',
+          preserved: 'Authored before fence.',
+          secrets: ['FENCED_SECRET', 'GAP_AFTER_FENCE_SECRET', 'SECOND_MODERN_SECRET'],
+          doc: [
+            '# Header',
+            'Authored before fence.',
+            '```markdown',
+            MEMORY_INDEX_START_MARKER,
+            'FENCED_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            '```',
+            'GAP_AFTER_FENCE_SECRET',
+            MEMORY_INDEX_START_MARKER,
+            'SECOND_MODERN_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            ''
+          ].join('\n')
+        },
+        {
+          name: 'stray-end-plus-unclosed-start-full-withhold',
+          preserved: '',
+          secrets: ['ORPHAN_START_SECRET', 'GAP_MIDDLE_SECRET', 'UNCLOSED_TAIL_SECRET'],
+          doc: [
+            'ORPHAN_START_SECRET',
+            MEMORY_INDEX_END_MARKER,
+            'GAP_MIDDLE_SECRET',
+            MEMORY_INDEX_START_MARKER,
+            'UNCLOSED_TAIL_SECRET'
+          ].join('\n')
+        }
+      ];
+
+      for (const tc of structuralGapCases) {
+        const analysis = analyzeMemoryProjection(tc.doc.split(/\r?\n/));
+        expect(analysis.kind === 'malformed_or_duplicate' || analysis.kind === 'ambiguous_legacy').toBe(true);
+        expect(analysis.omitSpans).toHaveLength(1);
+        const sanitized = sanitizeMemoryLogProjection(tc.doc);
+        if (tc.preserved) {
+          expect(sanitized).toContain(tc.preserved);
+        }
+        expect(sanitized).toContain(MEMORY_LOG_OMITTED_NOTICE);
+        for (const secret of tc.secrets) {
+          expect(sanitized).not.toContain(secret);
+        }
+      }
+
+      expect(warnSpy).toHaveBeenCalled();
+    },
+    30_000
+  );
+
+  it(
+    'R9 (12): deterministic generated-input regression matrix verifies read-side and write-side projection safety invariants',
+    () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      // 12A. Deterministic read-side ambiguous/malformed document matrix (24 combinations).
+      const prefixes = [
+        { name: 'empty-prefix', lines: [] as string[], sentinel: '' },
+        { name: 'authored-intro', lines: ['# Project Notes', 'AUTH_PREFIX_SAFE_LINE', ''], sentinel: 'AUTH_PREFIX_SAFE_LINE' },
+        { name: 'closed-fence-prefix', lines: ['# Notes', 'AUTH_FENCE_PREFIX', '```txt', 'ok', '```', ''], sentinel: 'AUTH_FENCE_PREFIX' }
+      ];
+      const badShapes = [
+        {
+          name: 'dup-end-start-gap',
+          lines: (tag: string) => [
+            MEMORY_INDEX_START_MARKER,
+            `INNER1_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `GAP_${tag}`,
+            MEMORY_INDEX_START_MARKER,
+            `INNER2_${tag}`,
+            MEMORY_INDEX_END_MARKER
+          ],
+          secrets: (tag: string) => [`INNER1_${tag}`, `GAP_${tag}`, `INNER2_${tag}`]
+        },
+        {
+          name: 'nested-start-tail',
+          lines: (tag: string) => [
+            MEMORY_INDEX_START_MARKER,
+            MEMORY_INDEX_START_MARKER,
+            `NESTED_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `TAIL_${tag}`
+          ],
+          secrets: (tag: string) => [`NESTED_${tag}`, `TAIL_${tag}`]
+        },
+        {
+          name: 'stray-end-then-modern',
+          lines: (tag: string) => [
+            `PRE_STRAY_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `GAP_${tag}`,
+            MEMORY_INDEX_START_MARKER,
+            `TAIL_${tag}`,
+            MEMORY_INDEX_END_MARKER
+          ],
+          secrets: (tag: string) => [`GAP_${tag}`, `TAIL_${tag}`]
+        },
+        {
+          name: 'legacy-plus-modern-tail',
+          lines: (tag: string) => [
+            '## Persistent Memory Index',
+            `LEGACY_${tag}`,
+            MEMORY_INDEX_START_MARKER,
+            `MODERN_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `TAIL_${tag}`
+          ],
+          secrets: (tag: string) => [`LEGACY_${tag}`, `MODERN_${tag}`, `TAIL_${tag}`]
+        },
+        {
+          name: 'fenced-markers-plus-gap',
+          lines: (tag: string) => [
+            '```markdown',
+            MEMORY_INDEX_START_MARKER,
+            `FENCE_BODY_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            '```',
+            `GAP_${tag}`,
+            MEMORY_INDEX_START_MARKER,
+            `AFTER_${tag}`,
+            MEMORY_INDEX_END_MARKER
+          ],
+          secrets: (tag: string) => [`FENCE_BODY_${tag}`, `GAP_${tag}`, `AFTER_${tag}`]
+        },
+        {
+          name: 'tilde-unclosed-plus-markers',
+          lines: (tag: string) => [
+            '~~~yaml',
+            MEMORY_INDEX_START_MARKER,
+            `TILDE_SECRET_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `TAIL_${tag}`
+          ],
+          secrets: (tag: string) => [`TILDE_SECRET_${tag}`, `TAIL_${tag}`]
+        },
+        {
+          name: 'inline-marker-and-gap',
+          lines: (tag: string) => [
+            MEMORY_INDEX_START_MARKER,
+            `prefix ${MEMORY_INDEX_END_MARKER} GAP_${tag}`,
+            `TAIL_${tag}`,
+            MEMORY_INDEX_START_MARKER,
+            `AFTER_${tag}`,
+            MEMORY_INDEX_END_MARKER
+          ],
+          secrets: (tag: string) => [`GAP_${tag}`, `TAIL_${tag}`, `AFTER_${tag}`]
+        },
+        {
+          name: 'modern-then-legacy',
+          lines: (tag: string) => [
+            MEMORY_INDEX_START_MARKER,
+            `MODERN_${tag}`,
+            MEMORY_INDEX_END_MARKER,
+            `GAP_${tag}`,
+            '## Persistent Memory Index',
+            `LEGACY_END_${tag}`
+          ],
+          secrets: (tag: string) => [`MODERN_${tag}`, `GAP_${tag}`, `LEGACY_END_${tag}`]
+        }
+      ];
+
+      for (const prefix of prefixes) {
+        for (const shape of badShapes) {
+          const tag = `${prefix.name}_${shape.name}`.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+          const doc = [...prefix.lines, ...shape.lines(tag), ''].join('\n');
+          const lines = doc.split(/\r?\n/);
+          const analysis = analyzeMemoryProjection(lines);
+          expect(
+            analysis.kind === 'malformed_or_duplicate' || analysis.kind === 'ambiguous_legacy',
+            `${tag} classified as ${analysis.kind}`
+          ).toBe(true);
+          expect(analysis.omitSpans, `${tag} must collapse ambiguous spans into 1 contiguous envelope`).toHaveLength(1);
+
+          const sanitized = sanitizeMemoryLogProjection(doc);
+          expect(sanitized).toContain(MEMORY_LOG_OMITTED_NOTICE);
+          expect(sanitized).toContain('hypersabmemory://context-block');
+          if (shape.name === 'stray-end-then-modern') {
+            expect(analysis.omitSpans[0].start).toBe(0);
+          } else if (prefix.sentinel) {
+            expect(sanitized).toContain(prefix.sentinel);
+          }
+          for (const secret of shape.secrets(tag)) {
+            expect(sanitized, `${tag} leaked ${secret}`).not.toContain(secret);
+          }
+
+          const ws = tmpDir(`hm-r9-mat-${shape.name}-`);
+          const mdPath = path.join(ws, 'Memory.md');
+          const origBytes = Buffer.from(doc, 'utf-8');
+          fs.writeFileSync(mdPath, origBytes);
+          const eng = new TemporalMemoryEngine(ws);
+          eng.remember('general', `MAT_LIVE_${tag}`);
+          eng.syncToMemoryFile();
+          expect(fs.readFileSync(mdPath).equals(origBytes)).toBe(true);
+        }
+      }
+
+      // 12B. Deterministic write-side payload validation matrix (unsafe vs safe payloads across fields).
+      const writePayloads: Array<{
+        name: string;
+        safe: boolean;
+        content: string;
+        structured?: { intent?: string; artifacts?: string[]; errorsAndFixes?: string; nextSteps?: string };
+      }> = [
+        { name: 'content-end-start', safe: false, content: `A\n${MEMORY_INDEX_END_MARKER}\nGAP_X\n${MEMORY_INDEX_START_MARKER}\nB` },
+        { name: 'content-start-only', safe: false, content: `A\n${MEMORY_INDEX_START_MARKER}\nB` },
+        { name: 'content-end-only', safe: false, content: `A\n${MEMORY_INDEX_END_MARKER}\nB` },
+        { name: 'content-inline-end', safe: false, content: `inline ${MEMORY_INDEX_END_MARKER} text` },
+        { name: 'content-cr-injected-marker', safe: false, content: `line1\r${MEMORY_INDEX_END_MARKER}\rGAP_CR` },
+        { name: 'content-heading-line', safe: false, content: `line1\n## Persistent Memory Index\nfake row` },
+        { name: 'content-unclosed-backtick', safe: false, content: 'line1\n```ts\nunclosed' },
+        { name: 'content-unclosed-tilde', safe: false, content: 'line1\n~~~bash\nunclosed' },
+        { name: 'intent-marker', safe: false, content: 'safe body', structured: { intent: `ok\n${MEMORY_INDEX_END_MARKER}` } },
+        { name: 'artifact-marker', safe: false, content: 'safe body', structured: { artifacts: [`a.ts`, MEMORY_INDEX_START_MARKER] } },
+        { name: 'fix-marker', safe: false, content: 'safe body', structured: { errorsAndFixes: `fix\n${MEMORY_INDEX_END_MARKER}` } },
+        { name: 'next-heading', safe: false, content: 'safe body', structured: { nextSteps: `step\n## Persistent Memory Index` } },
+        { name: 'safe-multiline', safe: true, content: 'SAFE_LINE_1\nSAFE_LINE_2\nSAFE_LINE_3', structured: { intent: 'safe intent', nextSteps: 'safe next' } },
+        { name: 'safe-closed-fence', safe: true, content: 'SAFE_CODE:\n```ts\nconst safe = 1;\n```\nDONE' }
+      ];
+
+      for (const wp of writePayloads) {
+        const ws = tmpDir(`hm-r9-wp-${wp.name}-`);
+        const mdPath = path.join(ws, 'Memory.md');
+        const initText = '# Base Header\nPreserve me.\n';
+        const initBytes = Buffer.from(initText, 'utf-8');
+        fs.writeFileSync(mdPath, initBytes);
+
+        const bodyCheck = validateGeneratedProjectionBody([
+          wp.content,
+          wp.structured?.intent ?? '',
+          (wp.structured?.artifacts ?? []).join(', '),
+          wp.structured?.errorsAndFixes ?? '',
+          wp.structured?.nextSteps ?? ''
+        ]);
+        expect(bodyCheck.safe).toBe(wp.safe);
+
+        const engine = new TemporalMemoryEngine(ws);
+        const rec = engine.remember('decision', wp.content, [], wp.structured);
+        expect(engine.getContextBlock()).toContain(wp.content.split(/\r?\n|\r/)[0]);
+
+        const diskNow = fs.readFileSync(mdPath);
+        if (!wp.safe) {
+          expect(diskNow.equals(initBytes), `${wp.name} must not mutate Memory.md`).toBe(true);
+          engine.forget(rec.id);
+          expect(fs.readFileSync(mdPath, 'utf-8')).toContain('No records logged yet.');
+        } else {
+          const textNow = diskNow.toString('utf-8');
+          expect(analyzeMemoryProjection(textNow.split(/\r?\n/)).kind).toBe('single_bounded');
+          expect(sanitizeMemoryLogProjection(textNow)).not.toContain('SAFE_');
+          engine.forget(rec.id);
+          expect(fs.readFileSync(mdPath, 'utf-8')).not.toContain('SAFE_');
+        }
+      }
+
+      expect(warnSpy).toHaveBeenCalled();
+    },
+    30_000
+  );
 });

@@ -52,22 +52,46 @@ export type MemoryProjectionAnalysis =
   | { kind: 'ambiguous_legacy'; legacySpans: LineSpan[]; boundedSpans: LineSpan[]; omitSpans: LineSpan[] }
   | { kind: 'malformed_or_duplicate'; reason: MalformedProjectionReason; omitSpans: LineSpan[] };
 
-function mergeLineSpans(spans: LineSpan[]): LineSpan[] {
-  if (spans.length === 0) return [];
-  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged: LineSpan[] = [{ ...sorted[0] }];
-  for (let i = 1; i < sorted.length; i++) {
-    const next = sorted[i];
-    const current = merged[merged.length - 1];
-    if (next.start <= current.end + 1) {
-      if (next.end > current.end) {
-        current.end = next.end;
+/**
+ * Validates generated projection body lines (including all interpolated record fields) before writing
+ * so arbitrary memory payloads cannot introduce structural boundary markers, headings, or unclosed fences.
+ */
+export function validateGeneratedProjectionBody(
+  bodyLines: string[]
+): { safe: true } | { safe: false; reason: string } {
+  let activeFence: { char: '`' | '~'; len: number } | null = null;
+  for (const rawLine of bodyLines) {
+    for (const line of rawLine.split(/\r?\n|\r/)) {
+      if (line.includes(MEMORY_INDEX_START_MARKER)) {
+        return { safe: false, reason: 'payload_contains_start_marker' };
       }
-    } else {
-      merged.push({ ...next });
+      if (line.includes(MEMORY_INDEX_END_MARKER)) {
+        return { safe: false, reason: 'payload_contains_end_marker' };
+      }
+      if (line.trim() === MEMORY_INDEX_HEADING) {
+        return { safe: false, reason: 'payload_contains_index_heading' };
+      }
+      if (activeFence) {
+        const closeRe = new RegExp(`^\\s*${activeFence.char}{${activeFence.len},}\\s*$`);
+        if (closeRe.test(line)) {
+          activeFence = null;
+        }
+        continue;
+      }
+      const fenceMatch = line.match(FENCE_OPEN_RE);
+      if (fenceMatch) {
+        const token = fenceMatch[1];
+        const rest = line.slice(fenceMatch[0].length);
+        if (token[0] !== '`' || !rest.includes('`')) {
+          activeFence = { char: token[0] as '`' | '~', len: token.length };
+        }
+      }
     }
   }
-  return merged;
+  if (activeFence !== null) {
+    return { safe: false, reason: 'payload_contains_unclosed_fence' };
+  }
+  return { safe: true };
 }
 
 /**
@@ -150,6 +174,8 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
 
   let openStart: number | null = null;
   let lastClosedEnd = -1;
+  let startCount = 0;
+  let endCount = 0;
   let hasNestedStart = false;
   let hasUnclosedStart = false;
   let hasStrayEnd = false;
@@ -158,12 +184,14 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
 
   for (const marker of markers) {
     if (marker.type === 'start') {
+      startCount += 1;
       if (openStart === null) {
         openStart = marker.line;
       } else {
         hasNestedStart = true;
       }
     } else {
+      endCount += 1;
       if (openStart !== null) {
         boundedSpans.push({ start: openStart, end: marker.line });
         lastClosedEnd = marker.line;
@@ -222,25 +250,39 @@ export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalys
             : hasInlineMarker
               ? 'malformed_marker'
               : 'duplicate_markers';
+    const allAmbiguousSpans = [
+      ...boundedSpans,
+      ...malformedSpans,
+      ...legacySpans,
+      ...fencedBoundarySpans,
+      ...inlineMarkerSpans
+    ];
+    const lastLine = Math.max(0, lines.length - 1);
+    const envelopeStart = allAmbiguousSpans.length > 0 ? Math.min(...allAmbiguousSpans.map(s => s.start)) : 0;
+    const maxSpanEnd = allAmbiguousSpans.length > 0 ? Math.max(...allAmbiguousSpans.map(s => s.end)) : lastLine;
+    const hasUnboundedTail =
+      hasUnclosedStart ||
+      hasInlineMarker ||
+      legacySpans.length > 0 ||
+      activeFence !== null ||
+      startCount > endCount;
+    const envelopeEnd = hasUnboundedTail ? lastLine : maxSpanEnd;
     return {
       kind: 'malformed_or_duplicate',
       reason,
-      omitSpans: mergeLineSpans([
-        ...boundedSpans,
-        ...malformedSpans,
-        ...legacySpans,
-        ...fencedBoundarySpans,
-        ...inlineMarkerSpans
-      ])
+      omitSpans: lines.length > 0 ? [{ start: envelopeStart, end: envelopeEnd }] : []
     };
   }
 
   if (legacySpans.length > 0) {
+    const combinedSpans = [...boundedSpans, ...legacySpans];
+    const envelopeStart = Math.min(...combinedSpans.map(s => s.start));
+    const envelopeEnd = Math.max(envelopeStart, lines.length - 1);
     return {
       kind: 'ambiguous_legacy',
       legacySpans,
       boundedSpans,
-      omitSpans: mergeLineSpans([...boundedSpans, ...legacySpans])
+      omitSpans: lines.length > 0 ? [{ start: envelopeStart, end: envelopeEnd }] : []
     };
   }
 
@@ -573,16 +615,27 @@ export class TemporalMemoryEngine {
         return entryLines.join(newline);
       }).join(newline);
 
+      const bodyLines = recordsFormatted ? recordsFormatted.split(/\r?\n/) : ['No records logged yet.'];
+      const bodyValidation = validateGeneratedProjectionBody(bodyLines);
+      if (!bodyValidation.safe) {
+        console.warn(
+          `[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: unsafe record payload (${bodyValidation.reason}). Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.`
+        );
+        return;
+      }
+
       const newSectionLines = [
         MEMORY_INDEX_START_MARKER,
         MEMORY_INDEX_NON_AUTH_COMMENT,
         MEMORY_INDEX_HEADING,
-        ...(recordsFormatted ? recordsFormatted.split(/\r?\n/) : ['No records logged yet.']),
+        ...bodyLines,
         MEMORY_INDEX_END_MARKER
       ];
 
       let updated: string;
+      let expectedStart: number;
       if (analysis.kind === 'single_bounded') {
+        expectedStart = analysis.span.start;
         const nextLines = [
           ...lines.slice(0, analysis.span.start),
           ...newSectionLines,
@@ -591,10 +644,23 @@ export class TemporalMemoryEngine {
         updated = nextLines.join(newline);
       } else {
         const trimmedEnd = content.trimEnd();
+        expectedStart = trimmedEnd ? trimmedEnd.split(/\r?\n/).length + 1 : 0;
         const newSection = newSectionLines.join(newline);
         updated = trimmedEnd
           ? `${trimmedEnd}${newline}${newline}${newSection}${newline}`
           : `${newSection}${newline}`;
+      }
+      const expectedEnd = expectedStart + newSectionLines.length - 1;
+      const proposedAnalysis = analyzeMemoryProjection(updated.split(/\r?\n/));
+      if (
+        proposedAnalysis.kind !== 'single_bounded' ||
+        proposedAnalysis.span.start !== expectedStart ||
+        proposedAnalysis.span.end !== expectedEnd
+      ) {
+        console.warn(
+          '[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: proposed_projection_invalid (proposed document failed boundary validation). Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.'
+        );
+        return;
       }
 
       fs.writeFileSync(this.memoryFilePath, updated, 'utf-8');
