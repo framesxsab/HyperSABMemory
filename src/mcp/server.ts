@@ -13,7 +13,14 @@ import {
   ReadResourceRequestSchema
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { TemporalMemoryEngine, sanitizeMemoryLogProjection, sanitizeWorkspaceMarkdownSource } from '../memory/temporalMemory.js';
+import {
+  MEMORY_LOG_HISTORICAL_NOTICE,
+  MEMORY_LOG_OMITTED_NOTICE,
+  MEMORY_LOG_UNSAFE_NOTICE,
+  TemporalMemoryEngine,
+  sanitizeWorkspaceMarkdownSource
+} from '../memory/temporalMemory.js';
+import { readSafeWorkspaceSource } from '../harness/safeWorkspaceSource.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
@@ -376,15 +383,11 @@ export class HyperSABMemoryMcpServer {
 
           let activeFileContent: string | undefined;
           if (activeFile) {
-            const filePath = resolveActiveFilePath(this.workspaceDir, activeFile);
-            if (filePath && fs.existsSync(filePath)) {
-              try {
-                const rawActiveFile = fs.readFileSync(filePath, 'utf-8');
-                const sanitized = sanitizeWorkspaceMarkdownSource(this.workspaceDir, filePath, rawActiveFile);
-                activeFileContent = sanitized.split('\n').slice(0, 200).join('\n');
-              } catch {
-                activeFileContent = undefined;
-              }
+            const safeActiveFile = readSafeWorkspaceSource(this.workspaceDir, activeFile, { allowAbsolute: true });
+            if (safeActiveFile.status === 'ok') {
+              activeFileContent = safeActiveFile.safeText.split('\n').slice(0, 200).join('\n');
+            } else {
+              activeFileContent = undefined;
             }
           }
 
@@ -502,7 +505,7 @@ export class HyperSABMemoryMcpServer {
                 !staleKeys.has(sourceKey(item.path)) &&
                 item.content &&
                 sourceContainsIdentifier(
-                  sanitizeWorkspaceMarkdownSource(this.workspaceDir, item.path, item.content.toString('utf8')),
+                  item.safeText ?? sanitizeWorkspaceMarkdownSource(this.workspaceDir, item.path, item.content.toString('utf8')),
                   id
                 )
             )
@@ -527,7 +530,7 @@ export class HyperSABMemoryMcpServer {
               if (included.has(reference.path) || staleKeys.has(refKey)) continue;
               const captured = preinspectedSources.get(refKey);
               if (!captured || captured.status !== 'current' || !captured.content) continue;
-              const text = sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, captured.content.toString('utf8'));
+              const text = captured.safeText ?? sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, captured.content.toString('utf8'));
               const meta = candidateMeta.get(refKey);
               const { support, matchedTerms, queryTerms } = lexicalSupportBreakdown(query, text, meta?.queryTermEvidence);
               const qualifies = queryTerms >= 2 ? matchedTerms >= 2 && support >= 0.15 : matchedTerms >= 1 && support >= 0.25;
@@ -545,7 +548,7 @@ export class HyperSABMemoryMcpServer {
                 const { reference, excerpt } = pendingBackfill[index];
                 const checked = verified[index];
                 if (!checked || checked.status !== 'current' || !checked.content) continue;
-                const checkedText = sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, checked.content.toString('utf8'));
+                const checkedText = checked.safeText ?? sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, checked.content.toString('utf8'));
                 const line = checkedText.indexOf(excerpt);
                 evidence.push({
                   excerpt,
@@ -714,7 +717,7 @@ export class HyperSABMemoryMcpServer {
             uri: 'hypersabmemory://memory-log',
             name: 'Memory Log',
             description:
-              'Historical or potentially outdated workspace notes from Memory.md (generated or ambiguous index sections withheld; query hypersabmemory://context-block for authoritative current memory).',
+              'Historical or potentially outdated workspace notes from Memory.md (automatic projection retired; generated or ambiguous index sections withheld; query hypersabmemory://context-block for authoritative current memory).',
             mimeType: 'text/markdown'
           },
           TASK_LIST_RESOURCE
@@ -745,8 +748,20 @@ export class HyperSABMemoryMcpServer {
       }
 
       if (uri === 'hypersabmemory://memory-log') {
-        const logPath = path.join(this.workspaceDir, 'Memory.md');
-        const text = fs.existsSync(logPath) ? sanitizeMemoryLogProjection(fs.readFileSync(logPath, 'utf-8')) : '';
+        const memoryLog = readSafeWorkspaceSource(this.workspaceDir, 'Memory.md');
+        if (memoryLog.status === 'missing') {
+          return {
+            contents: [{ uri, mimeType: 'text/markdown', text: '' }]
+          };
+        }
+        if (memoryLog.status === 'rejected') {
+          return {
+            contents: [{ uri, mimeType: 'text/markdown', text: MEMORY_LOG_UNSAFE_NOTICE }]
+          };
+        }
+        const text = memoryLog.safeText.includes(MEMORY_LOG_OMITTED_NOTICE)
+          ? memoryLog.safeText
+          : `${MEMORY_LOG_HISTORICAL_NOTICE}\n${memoryLog.safeText}`;
         return {
           contents: [{ uri, mimeType: 'text/markdown', text }]
         };

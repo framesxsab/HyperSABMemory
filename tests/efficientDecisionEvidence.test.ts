@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
-import { matchesTargetFile } from './testUtils.js';
+import { spyWorkspaceFileReads } from './testUtils.js';
 
 it('rechecks decision evidence when its source changes during construction', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-evidence-race-'));
@@ -16,14 +16,11 @@ it('rechecks decision evidence when its source changes during construction', () 
     fs.writeFileSync(file, original);
     const ledger = new TaskLedger(dir);
     const task = ledger.create({ goal: 'Review storage', acceptanceCriteria: ['Review decision'], sourceRefs: ['misc.md'] });
-    const read = fs.readFileSync;
     let reads = 0;
-    vi.spyOn(fsDefault, 'readFileSync').mockImplementation(((name: fs.PathOrFileDescriptor, options?: unknown) => {
-      const value = read(name, options as never);
-      if (matchesTargetFile(name, file) && ++reads === 4) fs.writeFileSync(file, original.replace('local', 'LOCAL'));
-      return value;
-    }) as typeof fs.readFileSync);
-    syncBuiltinESMExports();
+    spyWorkspaceFileReads(file, (count) => {
+      reads = count;
+      if (count === 4) fs.writeFileSync(file, original.replace('local', 'LOCAL'));
+    });
     const payload = executeTaskTool(dir, ledger, 'hypersabmemory_task_grounded_query', { taskId: task.id, query: 'What decision was recorded about invoice storage?' })!.structuredContent as any;
     expect(reads).toBeGreaterThanOrEqual(5);
     expect(payload.requirements.flatMap((item: any) => item.verifiedFacts)).toEqual([]);

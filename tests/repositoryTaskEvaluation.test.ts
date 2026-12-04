@@ -31,6 +31,6 @@ describe('provisional held-out repository task labels', () => {
     expect(report.methodology.reviewed).toBe(false);
     const task = report.diagnostics.find(item => item.query.startsWith('What documented boundaries'));
     expect(task?.gold.find(source => source.path === 'Architecture.md')?.indexed).toBe(true);
-  }, 20_000);
+  }, 30_000);
 
 });

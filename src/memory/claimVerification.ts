@@ -282,7 +282,7 @@ export function findDecisionClaims(workspace: string, sources: TaskSource[], que
   const inspected = inspectTaskSourceContents(workspace, sources);
   const snapshots: ClaimSourceSnapshot[] = inspected.map(item => ({
     ...item,
-    content: item.content ? sanitizeWorkspaceMarkdownSource(workspace, item.path, item.content.toString('utf8')) : undefined
+    content: item.safeText ?? (item.content ? sanitizeWorkspaceMarkdownSource(workspace, item.path, item.content.toString('utf8')) : undefined)
   }));
   const result = verifyRecordedClaims(query, snapshots);
   if (result.status !== 'supported' || !result.relationships.length) return undefined;

@@ -90,7 +90,7 @@ ${summarizedFocus ? `\n[SUMMARIZED READ]\n${summarizedFocus}\n` : ''}
 ${rules.generateMinimalChangeHeader()}
 
 <STATE_FOCUS>
-Ensure all edits maintain non-blocking execution, adhere to project Rules.md, rely on the live Context Block for authoritative current memory, and treat Memory.md as historical or potentially outdated workspace notes.
+Ensure all edits maintain non-blocking execution, adhere to project Rules.md, rely on the live Context Block for authoritative current memory, and treat Memory.md as historical or potentially outdated workspace notes (automatic projection retired).
 </STATE_FOCUS>${ghostLine ? `\n${ghostLine}` : ''}`;
 
     return TokenCompressor.compressText(rawHeader, this.tokenCeiling);

@@ -102,7 +102,7 @@ program
       console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
       const engine = new TemporalMemoryEngine(process.cwd());
       engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
-      console.log(picocolors.green('✔ Initialized .hypersabmemory/ authoritative store and historical Memory.md projection.'));
+      console.log(picocolors.green('✔ Initialized .hypersabmemory/ authoritative store (query hypersabmemory://context-block; automatic Memory.md projection is retired).'));
     } catch (err) {
       const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
       console.error(picocolors.red(`✖ Init failed${code}: ${err instanceof Error ? err.message : String(err)}`));

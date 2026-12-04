@@ -310,14 +310,13 @@ export function searchGrounded(
       inspected.add(sourceKey(filename));
       const inspectedSource = readForGrounding(reference);
       if (!inspectedSource) continue;
-      const { content: sourceBytes, ...source } = inspectedSource;
+      const { content: sourceBytes, safeText, ...source } = inspectedSource;
       if (source.status !== 'current') {
         staleSources.push(source);
         continue;
       }
-      const rawText = sourceBytes?.toString('utf8');
-      if (!rawText) { staleSources.push({ ...source, status: 'unavailable', detail: 'source bytes were not available during grounding' }); continue; }
-      const text = sanitizeWorkspaceMarkdownSource(workspaceDir, filename, rawText);
+      const text = safeText ?? (sourceBytes ? sanitizeWorkspaceMarkdownSource(workspaceDir, filename, sourceBytes.toString('utf8')) : '');
+      if (!sourceBytes) { staleSources.push({ ...source, status: 'unavailable', detail: 'source bytes were not available during grounding' }); continue; }
       currentSources.set(sourceKey(filename), { ...source, content: text });
       sourceRecords.set(sourceKey(filename), record);
       sourceScores.set(sourceKey(filename), score);

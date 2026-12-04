@@ -9,6 +9,7 @@ import { SqliteStore } from '../src/memory/sqliteStore.js';
 import {
   MEMORY_INDEX_END_MARKER,
   MEMORY_INDEX_START_MARKER,
+  sanitizeMemoryLogProjection,
   TemporalMemoryEngine
 } from '../src/memory/temporalMemory.js';
 
@@ -211,15 +212,14 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
     const keepCanary = 'CANARY_KEEP_ACTIVE_7C2E9B';
     const keepRecord = engine.remember('decision', `Active policy ${keepCanary} with literal $& and $1 tokens.`);
 
-    // Step 3: Active canaries appear in Memory.md, query, and Context Block before invalidation.
-    const activeMemoryMd = fs.readFileSync(memoryMdPath, 'utf-8');
-    expect(activeMemoryMd).toContain(forgetCanary);
-    expect(activeMemoryMd).toContain(supersededOldTail);
-    expect(activeMemoryMd).toContain(keepCanary);
+    // Step 3: Active canaries appear in query and Context Block, while Memory.md stays byte-for-byte authored.
+    const initialMemoryMd = '# Workspace Memory\n\n## Manual Notes\nPreserve this manual section.\n';
+    expect(fs.readFileSync(memoryMdPath, 'utf-8')).toBe(initialMemoryMd);
     expect(engine.query(forgetCanary).map((r) => r.id)).toEqual([forgetRecord.id]);
     expect(engine.query(supersededOldTail).map((r) => r.id)).toEqual([supersededRecord.id]);
     expect(engine.getContextBlock()).toContain(forgetCanary);
     expect(engine.getContextBlock()).toContain(supersededOldTail);
+    expect(engine.getContextBlock()).toContain(keepCanary);
 
     // Step 4 & 5: Forget one canary and supersede the other (>= 48-char prefix), syncing Memory.md.
     const forgotten = engine.forget(forgetRecord.id);
@@ -232,12 +232,10 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
       ['canary-supersede-v2']
     );
 
-    // Step 6: Memory.md excludes forgotten & superseded content and preserves active & manual sections.
+    // Step 6: R10 never writes generated indexes to Memory.md; authored document remains untouched byte-for-byte.
     const syncedMemoryMd = fs.readFileSync(memoryMdPath, 'utf-8');
+    expect(syncedMemoryMd).toBe(initialMemoryMd);
     expect(syncedMemoryMd).toContain('Preserve this manual section.');
-    expect(syncedMemoryMd).toContain(keepCanary);
-    expect(syncedMemoryMd).toContain('with literal $& and $1 tokens.');
-    expect(syncedMemoryMd).toContain(successorTail);
     for (const leaked of [
       forgetCanary,
       forgetIntent,
@@ -246,6 +244,8 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
       supersededOldTail,
       supersededIntent,
       supersededNext,
+      keepCanary,
+      successorTail,
       '[forgotten]',
       '[superseded]'
     ]) {
@@ -298,39 +298,41 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
     expect(freshLedger).toContain(successorTail);
   });
 
-  it('overwrites a previously synced bounded Memory.md index cleanly with "No records logged yet." when the last active record is forgotten', () => {
+  it('preserves pre-existing bounded Memory.md byte-for-byte while withholding stale generated indexes from sanitized projection view', () => {
     const workspace = tmpWorkspace();
     const memoryMdPath = path.join(workspace, 'Memory.md');
     const preSyncedForgotten = 'CANARY_PRESYNCED_FORGOTTEN_INDEX_LINE';
     const lastActiveCanary = 'CANARY_LAST_ACTIVE_RECORD_31415';
-    fs.writeFileSync(
-      memoryMdPath,
-      [
-        '# Workspace Memory',
-        '',
-        MEMORY_INDEX_START_MARKER,
-        '## Persistent Memory Index',
-        `- **[DECISION]** (12:00:00 PM) [forgotten]: ${preSyncedForgotten}`,
-        MEMORY_INDEX_END_MARKER,
-        '',
-        '## Footer',
-        'Keep footer intact.',
-        ''
-      ].join('\n'),
-      'utf-8'
-    );
+    const seededContent = [
+      '# Workspace Memory',
+      '',
+      MEMORY_INDEX_START_MARKER,
+      '## Persistent Memory Index',
+      `- **[DECISION]** (12:00:00 PM) [forgotten]: ${preSyncedForgotten}`,
+      MEMORY_INDEX_END_MARKER,
+      '',
+      '## Footer',
+      'Keep footer intact.',
+      ''
+    ].join('\n');
+    fs.writeFileSync(memoryMdPath, seededContent, 'utf-8');
 
     const engine = new TemporalMemoryEngine(workspace);
     const record = engine.remember('decision', `Sole active record ${lastActiveCanary}.`);
-    expect(fs.readFileSync(memoryMdPath, 'utf-8')).toContain(lastActiveCanary);
+    expect(fs.readFileSync(memoryMdPath, 'utf-8')).toBe(seededContent);
+    expect(engine.getContextBlock()).toContain(lastActiveCanary);
 
     engine.forget(record.id);
+    engine.syncToMemoryFile();
 
     const updated = fs.readFileSync(memoryMdPath, 'utf-8');
-    expect(updated).toContain('## Persistent Memory Index\nNo records logged yet.');
-    expect(updated).toContain('## Footer\nKeep footer intact.');
-    expect(updated).not.toContain(preSyncedForgotten);
-    expect(updated).not.toContain(lastActiveCanary);
-    expect(updated).not.toContain('[forgotten]');
+    expect(updated).toBe(seededContent);
+    const sanitized = sanitizeMemoryLogProjection(updated);
+    expect(sanitized).toContain('# Workspace Memory');
+    expect(sanitized).toContain('## Footer\nKeep footer intact.');
+    expect(sanitized).toContain('hypersabmemory://context-block');
+    expect(sanitized).not.toContain(preSyncedForgotten);
+    expect(sanitized).not.toContain(lastActiveCanary);
+    expect(sanitized).not.toContain('[forgotten]');
   });
 });

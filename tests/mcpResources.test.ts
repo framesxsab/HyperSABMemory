@@ -4,7 +4,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
 import { SqliteStore } from '../src/memory/sqliteStore.js';
-import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { MEMORY_LOG_HISTORICAL_NOTICE, TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import * as fs from 'fs';
 import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
@@ -79,7 +79,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
     expect(resource.contents[0].text).toBe(toolText(tool));
   });
 
-  it('reads memory-log equal to the fixture Memory.md file bytes', async () => {
+  it('reads memory-log with historical notice wrapping the fixture Memory.md file bytes', async () => {
     const dir = tmpDir();
     const logBytes = '# Decision Log\n\n- 2026-08-23 [decision] keep tarball minimal\n';
     fs.writeFileSync(path.join(dir, 'Memory.md'), logBytes, 'utf-8');
@@ -89,7 +89,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
 
     expect(resource.contents).toHaveLength(1);
     expect(resource.contents[0].uri).toBe('hypersabmemory://memory-log');
-    expect(resource.contents[0].text).toBe(logBytes);
+    expect(resource.contents[0].text).toBe(`${MEMORY_LOG_HISTORICAL_NOTICE}\n${logBytes}`);
   });
 
   it('reads memory-log as an empty string when Memory.md is absent', async () => {
@@ -171,14 +171,13 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       const taskId = (taskCreated.structuredContent as { taskId: string }).taskId;
       expect(taskId).toBeTruthy();
 
-      // Step 3: Active canaries appear in Memory.md on disk, query, and context_block,
-      // while hypersabmemory://memory-log preserves authored history and omits the cached generated index.
+      // Step 3: Active canaries appear in query and context_block, while Memory.md stays byte-for-byte authored
+      // and hypersabmemory://memory-log wraps historical bytes with a pointer to context-block.
       const diskMemoryBefore = fs.readFileSync(memoryMdPath, 'utf-8');
-      expect(diskMemoryBefore).toContain(forgetCanary);
-      expect(diskMemoryBefore).toContain(supersededOldTail);
-      expect(diskMemoryBefore).toContain(keepCanary);
+      expect(diskMemoryBefore).toBe('# Project Memory\n');
       const activeLog = resourceText(await cliSession1.readResource({ uri: 'hypersabmemory://memory-log' }));
       expect(activeLog).toContain('# Project Memory');
+      expect(activeLog).toContain(MEMORY_LOG_HISTORICAL_NOTICE);
       expect(activeLog).toContain('hypersabmemory://context-block');
       expect(activeLog).not.toContain('## Persistent Memory Index');
       expect(activeLog).not.toContain(forgetCanary);
@@ -204,11 +203,10 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       await cliSession1.close();
       clients.pop();
 
-      // Step 6: Memory.md is clean, while historical audit records stay in memory_store.json / SqliteStore.
+      // Step 6: Memory.md remains untouched byte-for-byte, while historical audit records stay in memory_store.json / SqliteStore.
       const memoryMdAfter = fs.readFileSync(memoryMdPath, 'utf-8');
-      expect(memoryMdAfter).toContain(keepCanary);
-      expect(memoryMdAfter).toContain(successorTail);
-      for (const leaked of [forgetCanary, forgetIntent, supersededOldTail, supersededNext, '[forgotten]', '[superseded]']) {
+      expect(memoryMdAfter).toBe('# Project Memory\n');
+      for (const leaked of [forgetCanary, forgetIntent, supersededOldTail, supersededNext, keepCanary, successorTail, '[forgotten]', '[superseded]']) {
         expect(memoryMdAfter).not.toContain(leaked);
       }
 
@@ -294,6 +292,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
         }
 
         expect(resMemoryLog).toContain('# Project Memory');
+        expect(resMemoryLog).toContain(MEMORY_LOG_HISTORICAL_NOTICE);
         expect(resMemoryLog).toContain('hypersabmemory://context-block');
         expect(resMemoryLog).not.toContain('## Persistent Memory Index');
         expect(resMemoryLog).not.toContain(keepCanary);

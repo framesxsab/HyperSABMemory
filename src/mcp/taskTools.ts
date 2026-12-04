@@ -265,7 +265,7 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
       if (!source || conflictKeys.has(sourceKey(source.path))) continue;
       const inspection = inspectTaskSourceContents(workspaceDir, [source])[0];
       if (inspection.status !== 'current' || !inspection.content) continue;
-      const content = sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, inspection.content.toString('utf8'));
+      const content = inspection.safeText ?? sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, inspection.content.toString('utf8'));
       if (item.role === 'configuration') {
         for (const assertion of grounded.assertions.filter(entry => entry.claim.startsWith('Configuration ') && sourceKey(entry.sourcePath) === sourceKey(source.path))) {
           const position = content.indexOf(assertion.excerpt);
@@ -662,9 +662,9 @@ export function executeTaskTool(
         const key = sourceKey(source.path);
         if (seen.has(key)) continue;
         seen.add(key);
-        const { content, ...inspection } = inspect([source])[0];
+        const { content, safeText, ...inspection } = inspect([source])[0];
         if (inspection.status !== 'current' || !content) { stale.push(inspection); continue; }
-        const sanitizedContent = sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, content.toString('utf8'));
+        const sanitizedContent = safeText ?? sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, content.toString('utf8'));
         const excerpt = excerptFor(query, sanitizedContent, source.path) ?? '';
         const excerptTerms = [...new Set(tokenizeSearchText(excerpt).filter(term => queryTerms.has(term)))];
         if (indexed.get(key)?.some(terms => excerptTerms.every(term => terms.has(term)))) continue;

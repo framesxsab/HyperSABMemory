@@ -11,7 +11,7 @@ import { listActiveTasks } from '../src/mcp/taskTools.js';
 import { restoreTaskContext } from '../src/harness/taskContext.js';
 import { acquireFileLock, releaseFileLock } from '../src/memory/fileLock.js';
 import Database from 'better-sqlite3';
-import { matchesTargetFile } from './testUtils.js';
+import { spyWorkspaceFileReads } from './testUtils.js';
 
 describe('task ledger', () => {
   it('rejects a second agent claiming an exclusively held task', () => {
@@ -96,14 +96,11 @@ describe('task ledger', () => {
       const original = 'Decision: Use stable leases.\nRationale: Avoid stale writes.\n';
       fs.writeFileSync(filename, original);
       const task = new TaskLedger(dir).create({ goal: 'test', acceptanceCriteria: ['done'], sourceRefs: ['decision.md'], decisions: ['Use stable leases.'] });
-      const read = fs.readFileSync;
       let reads = 0;
-      vi.spyOn(fsDefault, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
-        const result = read(file, options as never);
-        if (matchesTargetFile(file, filename) && ++reads === 2) fs.writeFileSync(filename, original.replace('stale', 'rogue'));
-        return result;
-      }) as typeof fs.readFileSync);
-      syncBuiltinESMExports();
+      spyWorkspaceFileReads(filename, (count) => {
+        reads = count;
+        if (count === 2) fs.writeFileSync(filename, original.replace('stale', 'rogue'));
+      });
       const restored = restoreTaskContext(dir, task);
       expect(reads).toBeGreaterThanOrEqual(3);
       expect(restored.decisionEvidence).toEqual([]);

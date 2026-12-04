@@ -167,21 +167,14 @@ export class OneShotSetupEngine {
   }
 
   /**
-   * Writes the single genesis record via direct set, bootstraps Memory.md so the
-   * named checkpoint has a tracked artifact (the store itself is git-excluded),
-   * then prints the final GENESIS line with the checkpoint's short hash.
+   * Writes the single genesis record via direct set while preserving any pre-existing Memory.md
+   * byte-for-byte (automatic Memory.md projection is retired), then prints the final GENESIS line.
    */
   private async runGenesisRitual(
-    memory: TemporalMemoryEngine,
+    _memory: TemporalMemoryEngine,
     autoCommit: AutoCommitEngine
   ): Promise<string> {
     writeGenesisRecord(this.targetDir);
-
-    const memoryMd = path.join(this.targetDir, 'Memory.md');
-    if (!fs.existsSync(memoryMd)) {
-      fs.writeFileSync(memoryMd, '# Memory\n', 'utf-8');
-    }
-    memory.syncToMemoryFile();
 
     const checkpoint = await autoCommit.createCheckpoint('genesis: workspace memory baseline');
     let hash = checkpoint.hash;

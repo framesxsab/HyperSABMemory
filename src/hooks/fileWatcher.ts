@@ -1,7 +1,7 @@
 ﻿/**
  * HyperSABMemory — Real-Time File Watcher & Event Hook
- * Automatically triggers state re-synthesis, context harness header update,
- * and Memory.md syncing after every file edit or save.
+ * Automatically triggers state re-synthesis and context harness header update
+ * after every file edit or save (automatic Memory.md syncing is retired).
  */
 
 import chokidar, { FSWatcher } from 'chokidar';

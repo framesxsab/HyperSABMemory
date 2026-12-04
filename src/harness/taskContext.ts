@@ -147,7 +147,7 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
         for (const existing of inspections) if (key(existing.path) === key(ref.path) && existing.sha256 === ref.sha256) Object.assign(existing, inspection);
         continue;
       }
-      const lines = sanitizeWorkspaceMarkdownSource(workspaceDir, ref.path, initial.content.toString('utf8')).split(/\r?\n/);
+      const lines = (initial.safeText ?? sanitizeWorkspaceMarkdownSource(workspaceDir, ref.path, initial.content.toString('utf8'))).split(/\r?\n/);
       for (const index of markdownProseLineIndices(lines)) {
         const line = lines[index];
         const excerpt = line.trim();

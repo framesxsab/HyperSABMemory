@@ -2,6 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { performance } from 'node:perf_hooks';
+import {
+  createSafeWorkspaceContext,
+  readSafeWorkspaceSource,
+  type SafeWorkspaceContext
+} from './safeWorkspaceSource.js';
 
 export interface TaskSource {
   path: string;
@@ -16,6 +21,8 @@ export interface TaskSourceInspection extends TaskSource {
 
 export interface TaskSourceContentInspection extends TaskSourceInspection {
   content?: Buffer;
+  safeText?: string;
+  isProtectedMemoryFile?: boolean;
 }
 
 export class TaskSourceError extends Error {
@@ -128,31 +135,20 @@ function resolveSource(
 const EXPERIENCE_FILE = /^\.hypersabmemory\/experience\/task_[a-f0-9-]+\.json$/i;
 const MAX_EXPERIENCE_BYTES = 4096;
 
-function readContent(absolute: string, knownStat: fs.Stats | undefined, relative: string): Buffer {
-  if (EXPERIENCE_FILE.test(relative)) {
-    const initial = knownStat ?? fs.statSync(absolute);
-    if (!initial.isFile() || initial.size > MAX_EXPERIENCE_BYTES) throw new Error('invalid or oversized experience file');
-    const fd = fs.openSync(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_EXPERIENCE_BYTES) throw new Error('invalid or oversized experience file');
-      const buffer = Buffer.alloc(MAX_EXPERIENCE_BYTES + 1);
-      let length = 0;
-      while (length < buffer.length) {
-        const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
-        if (!count) break;
-        length += count;
-      }
-      if (length > MAX_EXPERIENCE_BYTES) throw new Error('experience file grew beyond its byte limit');
-      return buffer.subarray(0, length);
-    } finally {
-      fs.closeSync(fd);
-    }
-  }
-  const stat = knownStat ?? fs.statSync(absolute);
-  if (!stat.isFile()) throw new Error('source is not a regular file');
-  if (stat.size > MAX_SOURCE_BYTES) throw new Error('source exceeds the 16 MiB inspection limit');
-  return fs.readFileSync(absolute);
+function readSafeSource(
+  workspaceDir: string,
+  relative: string,
+  context?: SafeWorkspaceContext,
+  parentRealCache?: Map<string, string>
+) {
+  const isExperience = EXPERIENCE_FILE.test(relative);
+  return readSafeWorkspaceSource(workspaceDir, relative, {
+    maxBytes: isExperience ? MAX_EXPERIENCE_BYTES : MAX_SOURCE_BYTES,
+    noFollow: isExperience,
+    nonBlock: isExperience,
+    context,
+    parentRealCache
+  });
 }
 
 export interface CaptureTaskSourcesOptions {
@@ -171,6 +167,8 @@ export function captureTaskSourceContents(
     throw new TaskSourceError('at most 64 source references may be captured at once');
   }
   const root = fs.realpathSync.native(workspaceDir);
+  const ctxResult = createSafeWorkspaceContext(workspaceDir);
+  const safeContext = 'error' in ctxResult ? undefined : ctxResult;
   const parentRealCache = options?.parentRealCache ?? new Map<string, string>();
   if (!parentRealCache.has(root)) parentRealCache.set(root, root);
   const seen = new Set<string>();
@@ -187,13 +185,22 @@ export function captureTaskSourceContents(
     const key = process.platform === 'win32' ? resolved.relative.toLowerCase() : resolved.relative;
     if (seen.has(key)) continue;
     seen.add(key);
-    try {
-      const content = readContent(resolved.absolute, resolved.directStat, resolved.relative);
-      const sha256 = createHash('sha256').update(content).digest('hex');
-      results.push({ path: resolved.relative, sha256, status: 'current', currentSha256: sha256, content });
-    } catch (error) {
-      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
-      results.push({ path: resolved.relative, sha256: '', status: missing ? 'missing' : 'unavailable', detail: (error as Error).message });
+    const readResult = readSafeSource(workspaceDir, resolved.relative, safeContext, parentRealCache);
+    if (readResult.status === 'ok') {
+      const sha256 = createHash('sha256').update(readResult.rawBytes).digest('hex');
+      results.push({
+        path: resolved.relative,
+        sha256,
+        status: 'current',
+        currentSha256: sha256,
+        content: readResult.rawBytes,
+        safeText: readResult.safeText,
+        isProtectedMemoryFile: readResult.isProtectedMemoryFile
+      });
+    } else if (readResult.status === 'missing') {
+      results.push({ path: resolved.relative, sha256: '', status: 'missing', detail: `ENOENT: ${resolved.relative}` });
+    } else {
+      results.push({ path: resolved.relative, sha256: '', status: 'unavailable', detail: readResult.reason });
     }
   }
   return results;
@@ -210,7 +217,7 @@ export function inspectTaskSources(workspaceDir: string, sources: TaskSource[], 
   return sources.map((source) => {
     const inspected = inspect([source])[0];
     if (inspected.status === 'current' && inspected.content) onContent?.(inspected);
-    const { content: _content, ...inspection } = inspected;
+    const { content: _content, safeText: _safeText, isProtectedMemoryFile: _protected, ...inspection } = inspected;
     if (!source.sha256 && inspection.currentSha256) inspection.detail = 'no readable source was captured; re-read and checkpoint explicitly';
     return inspection;
   });
@@ -227,12 +234,19 @@ export function createTaskSourceContentInspector(
   parentRealCache?: Map<string, string>
 ): (sources: TaskSource[]) => TaskSourceContentInspection[] {
   let root: string | undefined;
+  let safeContext: SafeWorkspaceContext | undefined;
   try {
     const started = timing ? performance.now() : 0;
-    root = fs.realpathSync.native(workspaceDir);
+    const ctxResult = createSafeWorkspaceContext(workspaceDir);
+    if (!('error' in ctxResult)) {
+      root = ctxResult.rootReal;
+      safeContext = ctxResult;
+    } else {
+      root = fs.realpathSync.native(workspaceDir);
+    }
     if (timing) timing.pathMs += performance.now() - started;
   } catch {}
-  return sources => inspectSourceContents(workspaceDir, sources, timing, root, parentRealCache);
+  return sources => inspectSourceContents(workspaceDir, sources, timing, root, parentRealCache, safeContext);
 }
 
 function inspectSourceContents(
@@ -240,7 +254,8 @@ function inspectSourceContents(
   sources: TaskSource[],
   timing?: { pathMs: number; readMs: number; hashMs: number },
   root?: string,
-  sharedParentRealCache?: Map<string, string>
+  sharedParentRealCache?: Map<string, string>,
+  safeContext?: SafeWorkspaceContext
 ): TaskSourceContentInspection[] {
   const parentRealCache = sharedParentRealCache ?? new Map<string, string>();
   if (root && !parentRealCache.has(root)) parentRealCache.set(root, root);
@@ -249,12 +264,25 @@ function inspectSourceContents(
       let started = timing ? performance.now() : 0;
       const resolved = resolveSource(workspaceDir, source.path, root, parentRealCache);
       if (timing) { timing.pathMs += performance.now() - started; started = performance.now(); }
-      const content = readContent(resolved.absolute, resolved.directStat, resolved.relative);
+      const readResult = readSafeSource(workspaceDir, resolved.relative, safeContext, parentRealCache);
       if (timing) { timing.readMs += performance.now() - started; started = performance.now(); }
-      const currentSha256 = createHash('sha256').update(content).digest('hex');
+      if (readResult.status === 'missing') {
+        return { ...source, status: 'missing', detail: `ENOENT: ${resolved.relative}` };
+      }
+      if (readResult.status === 'rejected') {
+        return { ...source, status: 'unavailable', detail: readResult.reason };
+      }
+      const currentSha256 = createHash('sha256').update(readResult.rawBytes).digest('hex');
       if (timing) timing.hashMs += performance.now() - started;
       const status = !source.sha256 ? 'unavailable' : source.sha256 === currentSha256 ? 'current' : 'modified';
-      return { ...source, status, currentSha256, content };
+      return {
+        ...source,
+        status,
+        currentSha256,
+        content: readResult.rawBytes,
+        safeText: readResult.safeText,
+        isProtectedMemoryFile: readResult.isProtectedMemoryFile
+      };
     } catch (error) {
       const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
       return { ...source, status: missing ? 'missing' : 'unavailable', detail: (error as Error).message };
