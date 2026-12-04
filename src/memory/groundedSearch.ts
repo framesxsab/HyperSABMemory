@@ -1,5 +1,6 @@
 import { createTaskSourceContentInspector, type TaskSource, type TaskSourceContentInspection, type TaskSourceInspection } from '../harness/taskSources.js';
 import type { MemoryRecord } from './sqliteStore.js';
+import { sanitizeWorkspaceMarkdownSource } from './temporalMemory.js';
 import { HybridSearchEngine, queryIdentifiers, tokenizeSearchQuery, tokenizeSearchText, type ScoredMemoryRecord } from './hybridSearch.js';
 import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
@@ -169,7 +170,7 @@ function stripStringsAndComments(source: string): string {
 
 export function excerptFor(query: string, content: string, filename?: string, contentSha256?: string): string | undefined {
   const terms = tokenizeSearchQuery(query);
-  const cacheKey = contentSha256 ? `${filename ?? ''}\0${contentSha256}` : undefined;
+  const cacheKey = contentSha256 ? `${filename ?? ''}\0${contentSha256}\0${content.length}` : undefined;
   let docCache = cacheKey ? excerptDocCache.get(cacheKey)?.doc : undefined;
   if (!docCache) {
     const lines = content.split(/\r?\n/);
@@ -314,8 +315,9 @@ export function searchGrounded(
         staleSources.push(source);
         continue;
       }
-      const text = sourceBytes?.toString('utf8');
-      if (!text) { staleSources.push({ ...source, status: 'unavailable', detail: 'source bytes were not available during grounding' }); continue; }
+      const rawText = sourceBytes?.toString('utf8');
+      if (!rawText) { staleSources.push({ ...source, status: 'unavailable', detail: 'source bytes were not available during grounding' }); continue; }
+      const text = sanitizeWorkspaceMarkdownSource(workspaceDir, filename, rawText);
       currentSources.set(sourceKey(filename), { ...source, content: text });
       sourceRecords.set(sourceKey(filename), record);
       sourceScores.set(sourceKey(filename), score);
@@ -357,7 +359,7 @@ export function searchGrounded(
         if (verified.status === 'conflicting') configConflicts.add(filename);
       }
       const termEvidence = record.id.startsWith('source_ref:') ? undefined : queryTermEvidence;
-      const tokenKey = `${cacheWorkspace}\0${source.currentSha256}`;
+      const tokenKey = `${cacheWorkspace}\0${sourceKey(filename)}\0${source.currentSha256}`;
       let sourceTokens = sourceTokenCache.get(tokenKey);
       if (!sourceTokens) {
         sourceTokens = new Set(tokenizeSearchText(text));

@@ -26,12 +26,11 @@ When interacting with or extending HyperSABMemory, AI coding agents must strictl
 
 ### R-4: Local-First Privacy Preservation
 - Do not transmit code snippets, file contents, or developer prompts to external web endpoints unless explicitly configured by the user.
-- `.hypersabmemory/memory_store.json` is the authoritative local memory store; `Memory.md` is its human-readable projection plus project guidance.
+- `.hypersabmemory/memory_store.json` (surfaced via the live `Context Block` at `hypersabmemory://context-block` or `hypersabmemory_get_context`) is the authoritative source of current memory; `Memory.md` contains historical or potentially outdated material plus project guidance, and injected instruction snapshots are non-authoritative point-in-time copies.
 - 
 
 ### R-5: Incremental Memory Updates
-- When `Memory.md` is updated after file edits, overwrite only changed sections or append structured state logs. Do not regenerate the entire memory document from scratch unnecessarily.
-- Keep transient workspace state separate from durable decisions; generated file-event observations must retain their provenance and must not silently supersede user-confirmed facts.
+- When updating `Memory.md`, rewrite only generated spans with validated `START`/`END` boundaries (never overwrite ambiguous legacy unmarked sections or malformed markers). Keep transient workspace state separate from durable decisions; generated file-event observations must retain their provenance and must not silently supersede user-confirmed facts.
 
 ### R-6: Grounded Compound Answers
 - A source call or throw is a code fact. Test definitions identify written assertions. A passing result requires attributable execution evidence.

@@ -634,7 +634,7 @@ export function checkpointTask(
           promotedCount: rememberedDecisions.length,
           totalDecisions: cleanedDecisionsToPromote.length,
           rememberedDecisions,
-          recovery: `Task ${shortId} is saved at r${updated.revision}; inspect Memory.md or run \`hypersabmemory remember\` only for unpromoted decisions.`
+          recovery: `Task ${shortId} is saved at r${updated.revision}; inspect active memories via \`hypersabmemory list\` or \`hypersabmemory://context-block\` and run \`hypersabmemory remember\` only for unpromoted decisions.`
         }
       );
     }

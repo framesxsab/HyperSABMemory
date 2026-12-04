@@ -96,8 +96,8 @@ Requires **Node 20+**.
 | `hypersabmemory_query` | Search active memories (hybrid BM25 + optional graph hints) |
 | `hypersabmemory_query_evidence` | Retrieve bounded recorded memories and hash-checked source excerpts |
 | `hypersabmemory_forget` | Invalidate a fact (dropped from Context Block) |
-| `hypersabmemory_context_block` | Packed dated facts for the prompt |
-| `hypersabmemory_inject_adapters` | Re-sync native IDE rule files (`preserveTrackedFiles` defaults `true`) |
+| `hypersabmemory_context_block` | Authoritative live packed dated facts for current memory |
+| `hypersabmemory_inject_adapters` | Re-sync native IDE rule files with non-authoritative point-in-time snapshot (`preserveTrackedFiles` defaults `true`) |
 | `hypersabmemory_checkpoint` | Manual Git snapshot of the working tree (never pushes) |
 | `hypersabmemory_scope_sources` | Discover project scope docs with local SHA-256 hashes |
 | `hypersabmemory_task_create` | Create a durable task capsule with goal, constraints, acceptance criteria, and source refs |
@@ -109,7 +109,7 @@ Requires **Node 20+**.
 | `hypersabmemory_claim_task` | Acquire/release an exclusive swarm file lock |
 | `hypersabmemory_sync_swarm` | Pull live file locks, broadcasts, and session ID |
 
-Resource-aware clients can also read `hypersabmemory://context`, `hypersabmemory://memory-log`, and `hypersabmemory://tasks` via MCP `resources/list` + `resources/read`.
+Resource-aware clients can also read `hypersabmemory://context-block` (authoritative live current memory), `hypersabmemory://memory-log` (historical/outdated `Memory.md` notes with stale/ambiguous index sections withheld), and `hypersabmemory://tasks` via MCP `resources/list` + `resources/read`.
 
 See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for current deterministic-verification bounds, static test attribution limits, and JSON/JSONC handling details.
 

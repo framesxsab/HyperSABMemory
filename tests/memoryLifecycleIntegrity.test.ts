@@ -24,12 +24,16 @@ import { runDoctor } from '../src/cli/doctor.js';
 import { MemoryStoreIntegrityError, SqliteStore } from '../src/memory/sqliteStore.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import {
+  analyzeMemoryProjection,
   MEMORY_INDEX_END_MARKER,
   MEMORY_INDEX_START_MARKER,
+  MEMORY_LOG_LEGACY_OMITTED_NOTICE,
+  MEMORY_LOG_MALFORMED_OMITTED_NOTICE,
   MEMORY_LOG_OMITTED_NOTICE,
   sanitizeMemoryLogProjection,
   TemporalMemoryEngine
 } from '../src/memory/temporalMemory.js';
+import { ContextHarness } from '../src/harness/contextHarness.js';
 import { UniversalAdaptersEngine } from '../src/harness/universalAdapters.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { removeTestDirs } from './testUtils.js';
@@ -2492,39 +2496,43 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         '  - next: STALE_NEXT_LINE',
         '',
         '## Later User Heading',
-        'Must stay intact.'
+        'Unseparated trailing lines after ambiguous legacy heading.'
       ].join('\n');
       const cleanedLegacy = sanitizeMemoryLogProjection(legacyUnmarked);
       expect(cleanedLegacy).toContain('Authored line 1.');
-      expect(cleanedLegacy).toContain('Must stay intact.');
       expect(cleanedLegacy).toContain(MEMORY_LOG_OMITTED_NOTICE);
+      expect(cleanedLegacy).toContain(MEMORY_LOG_LEGACY_OMITTED_NOTICE);
       expect(cleanedLegacy).not.toContain('STALE_UNMARKED_LINE');
       expect(cleanedLegacy).not.toContain('STALE_NEXT_LINE');
+      expect(cleanedLegacy).not.toContain('Unseparated trailing lines after ambiguous legacy heading.');
 
       const malformedUnclosedStart = [
         '# Notes',
+        'Authored history before unclosed start.',
         MEMORY_INDEX_START_MARKER,
         '## Persistent Memory Index',
         '- **[DECISION]** (10:00:00 AM) [active]: STALE_UNCLOSED_LINE',
-        'User paragraph immediately after missing end marker must never be deleted.',
+        'STALE_UNCLOSED_MULTILINE_CONTINUATION',
         '## Followup User Section',
-        'More authored history.'
+        'Ambiguous trailing lines inside unclosed START.'
       ].join('\n');
       const cleanedMalformed = sanitizeMemoryLogProjection(malformedUnclosedStart);
-      expect(cleanedMalformed).toContain('User paragraph immediately after missing end marker must never be deleted.');
-      expect(cleanedMalformed).toContain('More authored history.');
+      expect(cleanedMalformed).toContain('Authored history before unclosed start.');
       expect(cleanedMalformed).toContain('hypersabmemory://context-block');
+      expect(cleanedMalformed).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
       expect(cleanedMalformed).not.toContain('STALE_UNCLOSED_LINE');
+      expect(cleanedMalformed).not.toContain('STALE_UNCLOSED_MULTILINE_CONTINUATION');
       expect(cleanedMalformed).not.toContain(MEMORY_INDEX_START_MARKER);
 
       const strayEnd = [
-        'Preserved before stray end.',
+        'STALE_ORPHANED_BEFORE_STRAY_END',
         MEMORY_INDEX_END_MARKER,
         'Preserved after stray end.'
       ].join('\n');
       const cleanedStray = sanitizeMemoryLogProjection(strayEnd);
-      expect(cleanedStray).toContain('Preserved before stray end.');
+      expect(cleanedStray).not.toContain('STALE_ORPHANED_BEFORE_STRAY_END');
       expect(cleanedStray).toContain('Preserved after stray end.');
+      expect(cleanedStray).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
       expect(cleanedStray).not.toContain(MEMORY_INDEX_END_MARKER);
     },
     30_000
@@ -2544,5 +2552,441 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     expect(agents).toContain('hypersabmemory://context-block');
     expect(agents).toContain('hypersabmemory_get_context');
     expect(agents).toContain('Snapshot label test');
+  });
+
+  // =========================================================================
+  //                  R7 (Legacy Projection Closure)
+  // =========================================================================
+
+  it(
+    'R7 (1, 2, 4, 5 & 6): withholds ambiguous R5 legacy sections (including multiline forgotten/superseded facts, embedded headings, and mixed authored paragraphs) across all 5 retrieval surfaces while preserving Memory.md byte-for-byte across repeated healthy syncs',
+    async () => {
+      const ws = tmpDir('hm-r7-legacy-multiline-');
+      const memoryMdPath = path.join(ws, 'Memory.md');
+
+      const forgetSharedPrefix = 'R7_LEGACY_FORGET_SECRET_TOKEN_LINE1';
+      const supersedePrefix = 'R7_LEGACY_SUPERSEDE_SHARED_PREFIX_48_CHARS_0123456789';
+
+      // Exact legacy R5 format: unmarked `## Persistent Memory Index`, `- **[CATEGORY]** (time) [status]: multiline`,
+      // an embedded level-2 heading inside a forgotten multiline fact, indented `- intent:` / `- next:`,
+      // plus an authored paragraph mixed directly into the ambiguous section.
+      const legacyDiskContent = [
+        '# Workspace Memory',
+        'Authored intro before legacy index.',
+        '',
+        '## Persistent Memory Index',
+        `- **[DECISION]** (10:15:30 AM) [active]: ${forgetSharedPrefix}`,
+        'R7_MULTILINE_FORGOT_SECRET_LINE2',
+        '## Embedded Heading Inside Fact',
+        'R7_HEADING_ESCAPED_SECRET',
+        '  - intent: verify forgotten multiline continuation never leaks',
+        '  - next: must be completely withheld',
+        `- **[ARCHITECTURE]** (10:16:00 AM) [active]: ${supersedePrefix}: OLD_V1_HEAD`,
+        'R7_MULTILINE_SUPERSEDED_SECRET_LINE2',
+        'Authored paragraph embedded inside the ambiguous legacy section must stay intact on disk.',
+        '',
+        '## Later Unmarked Trailing Section',
+        'Trailing ambiguous section content stays on disk verbatim.',
+        ''
+      ].join('\n');
+
+      const originalBytes = Buffer.from(legacyDiskContent, 'utf-8');
+      const originalSha256 = createHash('sha256').update(originalBytes).digest('hex');
+      fs.writeFileSync(memoryMdPath, originalBytes);
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const mcp = new HyperSABMemoryMcpServer(ws);
+      const client = new Client({ name: 'r7-legacy-client', version: '0.0.0' });
+      const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+      try {
+        // Record matching multiline facts into authoritative store, then forget one and supersede the other.
+        const rForget = await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: {
+            category: 'decision',
+            content: `${forgetSharedPrefix}\nR7_MULTILINE_FORGOT_SECRET_LINE2\n## Embedded Heading Inside Fact\nR7_HEADING_ESCAPED_SECRET`,
+            intent: 'verify forgotten multiline continuation never leaks',
+            nextSteps: 'must be completely withheld',
+            artifacts: ['Memory.md']
+          }
+        });
+        const forgetId = (((rForget.content as Array<{ text?: string }>)?.[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
+        expect(forgetId).toBeTruthy();
+
+        await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: {
+            category: 'architecture',
+            content: `${supersedePrefix}: OLD_V1_HEAD\nR7_MULTILINE_SUPERSEDED_SECRET_LINE2`,
+            artifacts: ['Memory.md']
+          }
+        });
+
+        await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: forgetId } });
+        await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: {
+            category: 'architecture',
+            content: `${supersedePrefix}: NEW_V2_ACTIVE_CANARY`,
+            artifacts: ['Memory.md']
+          }
+        });
+
+        // Explicit extra healthy sync call to verify repeated sync safety.
+        const directEngine = new TemporalMemoryEngine(ws);
+        directEngine.syncToMemoryFile();
+
+        // 6. Verify 100% byte-for-byte preservation of Memory.md on disk, warning emitted, and no duplicate section appended.
+        const diskAfterBytes = fs.readFileSync(memoryMdPath);
+        const diskAfterSha256 = createHash('sha256').update(diskAfterBytes).digest('hex');
+        expect(diskAfterBytes.equals(originalBytes)).toBe(true);
+        expect(diskAfterSha256).toBe(originalSha256);
+        expect(diskAfterBytes.toString('utf-8')).toContain(
+          'Authored paragraph embedded inside the ambiguous legacy section must stay intact on disk.'
+        );
+        expect(diskAfterBytes.toString('utf-8').match(/## Persistent Memory Index/g)).toHaveLength(1);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Skipping Memory.md projection sync'));
+
+        // Authoritative Context Block shows only NEW_V2_ACTIVE_CANARY.
+        const ctxBlock = ((await client.callTool({ name: 'hypersabmemory_context_block', arguments: {} })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(ctxBlock).toContain('NEW_V2_ACTIVE_CANARY');
+        for (const leaked of [
+          forgetSharedPrefix,
+          'R7_MULTILINE_FORGOT_SECRET_LINE2',
+          'R7_HEADING_ESCAPED_SECRET',
+          'OLD_V1_HEAD',
+          'R7_MULTILINE_SUPERSEDED_SECRET_LINE2'
+        ]) {
+          expect(ctxBlock).not.toContain(leaked);
+        }
+
+        // Create a task referencing Memory.md so task_context and task_grounded_query also run against the legacy file.
+        const taskCreateRes = await client.callTool({
+          name: 'hypersabmemory_task_create',
+          arguments: {
+            goal: 'Verify R7 unified retrieval sanitization',
+            acceptanceCriteria: ['No ambiguous legacy Memory.md secrets leak'],
+            sourceRefs: ['Memory.md']
+          }
+        });
+        const taskId = JSON.parse(((taskCreateRes.content as Array<{ text?: string }>)?.[0]?.text ?? '{}')).taskId as string;
+        expect(taskId).toBeTruthy();
+
+        // 1, 2, 4 & 5. ALL 5 agent-facing retrieval surfaces withhold the entire ambiguous legacy section (zero leaked lines).
+        const memLog = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+        const getCtxRoot = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const getCtxDotSlash = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: './Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const queryEvRes = ((await client.callTool({ name: 'hypersabmemory_query_evidence', arguments: { query: 'R7_HEADING_ESCAPED_SECRET R7_MULTILINE_FORGOT_SECRET_LINE2 R7_MULTILINE_SUPERSEDED_SECRET_LINE2' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const taskGroundedRes = ((await client.callTool({ name: 'hypersabmemory_task_grounded_query', arguments: { taskId, query: 'Does `Memory.md` contain `R7_HEADING_ESCAPED_SECRET`?' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        const taskCtxRes = ((await client.callTool({ name: 'hypersabmemory_task_context', arguments: { taskId, compact: false } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+
+        const queryEvPayload = JSON.parse(queryEvRes) as {
+          question?: string;
+          records?: unknown[];
+          evidence?: unknown[];
+          claims?: unknown[];
+          assertions?: unknown[];
+        };
+        expect(queryEvPayload.evidence).toEqual([]);
+        const queryEvBody = JSON.stringify({
+          records: queryEvPayload.records,
+          evidence: queryEvPayload.evidence,
+          claims: queryEvPayload.claims,
+          assertions: queryEvPayload.assertions
+        });
+
+        expect(memLog).toContain('Authored intro before legacy index.');
+        expect(memLog).toContain(MEMORY_LOG_OMITTED_NOTICE);
+        expect(memLog).toContain(MEMORY_LOG_LEGACY_OMITTED_NOTICE);
+        expect(memLog).toContain('hypersabmemory://context-block');
+
+        for (const view of [memLog, getCtxRoot, getCtxDotSlash, queryEvBody, taskGroundedRes, taskCtxRes]) {
+          for (const withheld of [
+            '## Persistent Memory Index',
+            forgetSharedPrefix,
+            'R7_MULTILINE_FORGOT_SECRET_LINE2',
+            '## Embedded Heading Inside Fact',
+            'R7_HEADING_ESCAPED_SECRET',
+            'verify forgotten multiline continuation never leaks',
+            'must be completely withheld',
+            'OLD_V1_HEAD',
+            'R7_MULTILINE_SUPERSEDED_SECRET_LINE2'
+          ]) {
+            expect(view).not.toContain(withheld);
+          }
+        }
+        // Quoted check against withheld heading secret must abstain rather than assert.
+        expect(JSON.parse(taskGroundedRes).status).not.toBe('SUPPORTED');
+        expect(getCtxRoot).toContain('NEW_V2_ACTIVE_CANARY');
+        expect(getCtxRoot).toContain('Authored intro before legacy index.');
+        expect(getCtxRoot).toContain('hypersabmemory://context-block');
+      } finally {
+        await client.close();
+      }
+    },
+    30_000
+  );
+
+  it(
+    'R7 (3): read-only legacy and modern Memory.md sync failure keeps mutations acknowledged and agent views clean without leaking',
+    async () => {
+      const ws = tmpDir('hm-r7-ro-legacy-');
+      const memoryMdPath = path.join(ws, 'Memory.md');
+      const legacySeed = [
+        '# History',
+        'Pre-existing note.',
+        '',
+        '## Persistent Memory Index',
+        '- **[DECISION]** (11:00:00 AM) [active]: R7_RO_LEGACY_FORGET_SECRET',
+        'R7_RO_LEGACY_MULTILINE_CONT',
+        '',
+        '## Footer',
+        'Ambiguous trailing section after unmarked legacy index.'
+      ].join('\n');
+      fs.writeFileSync(memoryMdPath, legacySeed, 'utf-8');
+      fs.chmodSync(memoryMdPath, 0o444);
+
+      const mcp = new HyperSABMemoryMcpServer(ws);
+      const client = new Client({ name: 'r7-ro-client', version: '0.0.0' });
+      const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+      try {
+        const res = await client.callTool({
+          name: 'hypersabmemory_remember',
+          arguments: { category: 'decision', content: 'R7_RO_NEW_ACTIVE_FACT' }
+        });
+        expect(res.isError).not.toBe(true);
+        const recId = (((res.content as Array<{ text?: string }>)?.[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
+        const forgetRes = await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: recId } });
+        expect(forgetRes.isError).not.toBe(true);
+
+        const memLog = (await client.readResource({ uri: 'hypersabmemory://memory-log' })).contents[0].text as string;
+        const getCtx = ((await client.callTool({ name: 'hypersabmemory_get_context', arguments: { activeFile: 'Memory.md' } })).content as Array<{ text?: string }>)[0]?.text ?? '';
+        expect(memLog).toContain('Pre-existing note.');
+        expect(memLog).toContain('hypersabmemory://context-block');
+        expect(memLog).not.toContain('R7_RO_LEGACY_FORGET_SECRET');
+        expect(memLog).not.toContain('R7_RO_LEGACY_MULTILINE_CONT');
+        expect(memLog).not.toContain('Ambiguous trailing section after unmarked legacy index.');
+        expect(getCtx).not.toContain('R7_RO_LEGACY_FORGET_SECRET');
+        expect(getCtx).not.toContain('R7_RO_LEGACY_MULTILINE_CONT');
+        expect(fs.readFileSync(memoryMdPath, 'utf-8')).toBe(legacySeed);
+      } finally {
+        try {
+          fs.chmodSync(memoryMdPath, 0o644);
+        } catch {
+          // ignore
+        }
+        await client.close();
+      }
+    },
+    30_000
+  );
+
+  it('R7 (7 & 8): keeps modern bounded projection sync working while refusing unsafe rewrites on malformed, duplicate, or nested markers and ignoring fenced code examples', () => {
+    // 7. Modern bounded generated section: clean -> single_bounded -> repeated rewrite of ONLY bounded span.
+    const ws = tmpDir('hm-r7-modern-sync-');
+    const memoryMdPath = path.join(ws, 'Memory.md');
+    fs.writeFileSync(memoryMdPath, '# Notes\r\nManual section.\r\n\r\n## Tail\r\nKeep tail.\r\n', 'utf-8');
+
+    const engine = new TemporalMemoryEngine(ws);
+    const first = engine.remember('decision', 'R7_MODERN_LINE_1\nR7_MODERN_LINE_2');
+    const afterFirst = fs.readFileSync(memoryMdPath, 'utf-8');
+    expect(afterFirst).toContain(MEMORY_INDEX_START_MARKER);
+    expect(afterFirst).toContain(MEMORY_INDEX_END_MARKER);
+    expect(afterFirst).toContain('R7_MODERN_LINE_1\r\nR7_MODERN_LINE_2');
+    expect(afterFirst.match(new RegExp(MEMORY_INDEX_START_MARKER, 'g'))).toHaveLength(1);
+
+    const sanitizedModern = sanitizeMemoryLogProjection(afterFirst);
+    expect(sanitizedModern).toContain('Manual section.');
+    expect(sanitizedModern).toContain('Keep tail.');
+    expect(sanitizedModern).toContain(MEMORY_LOG_OMITTED_NOTICE);
+    expect(sanitizedModern).not.toContain('R7_MODERN_LINE_1');
+    expect(sanitizedModern).not.toContain('R7_MODERN_LINE_2');
+
+    engine.forget(first.id);
+    const afterForget = fs.readFileSync(memoryMdPath, 'utf-8');
+    expect(afterForget).toContain('Manual section.');
+    expect(afterForget).toContain('## Tail\r\nKeep tail.');
+    expect(afterForget).toContain('No records logged yet.');
+    expect(afterForget).not.toContain('R7_MODERN_LINE_1');
+
+    // 8a-d. Duplicate, nested, unclosed START, and stray END markers are withheld on read and preserved byte-for-byte on repeated sync.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const malformedFixtures: Array<{ name: string; expectedReason: string; body: string; secret: string; preserved: string }> = [
+      {
+        name: 'duplicate_markers',
+        expectedReason: 'duplicate_markers',
+        secret: 'R7_DUP_BLOCK_SECRET',
+        preserved: 'R7_DUP_OUTSIDE_USER_NOTE',
+        body: [
+          '# Notes',
+          'R7_DUP_OUTSIDE_USER_NOTE',
+          MEMORY_INDEX_START_MARKER,
+          '## Persistent Memory Index',
+          '- **[DECISION]** (10:00:00 AM) [active]: R7_DUP_BLOCK_SECRET',
+          MEMORY_INDEX_END_MARKER,
+          '',
+          MEMORY_INDEX_START_MARKER,
+          '## Persistent Memory Index',
+          '- **[DECISION]** (10:05:00 AM) [active]: R7_DUP_BLOCK_SECRET_2',
+          MEMORY_INDEX_END_MARKER,
+          ''
+        ].join('\n')
+      },
+      {
+        name: 'nested_start',
+        expectedReason: 'nested_start',
+        secret: 'R7_NESTED_SECRET_LINE',
+        preserved: 'R7_NESTED_USER_NOTE',
+        body: [
+          '# Notes',
+          'R7_NESTED_USER_NOTE',
+          MEMORY_INDEX_START_MARKER,
+          MEMORY_INDEX_START_MARKER,
+          'R7_NESTED_SECRET_LINE',
+          MEMORY_INDEX_END_MARKER,
+          ''
+        ].join('\n')
+      },
+      {
+        name: 'unclosed_start',
+        expectedReason: 'unclosed_start',
+        secret: 'R7_UNCLOSED_MULTILINE_SECRET',
+        preserved: 'R7_UNCLOSED_BEFORE_START',
+        body: [
+          '# Notes',
+          'R7_UNCLOSED_BEFORE_START',
+          MEMORY_INDEX_START_MARKER,
+          '## Persistent Memory Index',
+          '- **[DECISION]** (10:00:00 AM) [active]: R7_UNCLOSED_MULTILINE_SECRET',
+          'Second unclosed line'
+        ].join('\n')
+      },
+      {
+        name: 'stray_end',
+        expectedReason: 'stray_end',
+        secret: 'R7_STRAY_END_SECRET',
+        preserved: 'R7_STRAY_END_AFTER_AUTHORED',
+        body: [
+          '- **[DECISION]** (10:00:00 AM) [active]: R7_STRAY_END_SECRET',
+          'Orphaned continuation line',
+          MEMORY_INDEX_END_MARKER,
+          'R7_STRAY_END_AFTER_AUTHORED'
+        ].join('\n')
+      }
+    ];
+
+    for (const fixture of malformedFixtures) {
+      const mWs = tmpDir(`hm-r7-${fixture.name}-`);
+      const mPath = path.join(mWs, 'Memory.md');
+      const expectedBytes = Buffer.from(fixture.body, 'utf-8');
+      fs.writeFileSync(mPath, expectedBytes);
+
+      expect(analyzeMemoryProjection(fixture.body.split(/\r?\n/))).toMatchObject({
+        kind: 'malformed_or_duplicate',
+        reason: fixture.expectedReason
+      });
+
+      const sanitized = sanitizeMemoryLogProjection(fixture.body);
+      expect(sanitized).toContain(fixture.preserved);
+      expect(sanitized).toContain(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
+      expect(sanitized).not.toContain(fixture.secret);
+
+      const mEngine = new TemporalMemoryEngine(mWs);
+      mEngine.remember('decision', `R7_LIVE_${fixture.name}`);
+      mEngine.syncToMemoryFile();
+      expect(fs.readFileSync(mPath).equals(expectedBytes)).toBe(true);
+      expect(mEngine.getContextBlock()).toContain(`R7_LIVE_${fixture.name}`);
+    }
+    expect(warnSpy).toHaveBeenCalled();
+
+    // 8e. Fenced code block examples containing markers and heading must NOT trigger omission or block healthy sync.
+    const fencedWs = tmpDir('hm-r7-fenced-');
+    const fencedPath = path.join(fencedWs, 'Memory.md');
+    const fencedDoc = [
+      '# Docs Example',
+      '```markdown',
+      MEMORY_INDEX_START_MARKER,
+      '## Persistent Memory Index',
+      'Example doc snippet',
+      MEMORY_INDEX_END_MARKER,
+      '```',
+      ''
+    ].join('\n');
+    fs.writeFileSync(fencedPath, fencedDoc, 'utf-8');
+    expect(sanitizeMemoryLogProjection(fencedDoc)).toBe(fencedDoc);
+
+    const fEngine = new TemporalMemoryEngine(fencedWs);
+    fEngine.remember('architecture', 'R7_FENCED_LIVE_FACT');
+    const syncedFenced = fs.readFileSync(fencedPath, 'utf-8');
+    expect(syncedFenced).toContain('Example doc snippet');
+    expect(syncedFenced).toContain('R7_FENCED_LIVE_FACT');
+    expect(analyzeMemoryProjection(syncedFenced.split(/\r?\n/)).kind).toBe('single_bounded');
+  });
+
+  it('R7 (9): agent guidance across tracked skills, adapters, ContextHarness, and MCP metadata distinguishes authoritative Context Block from historical Memory.md and non-authoritative snapshots while preserving custom text', async () => {
+    const trackedSkill = fs.readFileSync(
+      path.join(repoRoot, '.agents', 'skills', 'hypersabmemory', 'SKILL.md'),
+      'utf-8'
+    );
+    const trackedCopilot = fs.readFileSync(
+      path.join(repoRoot, '.github', 'copilot-instructions.md'),
+      'utf-8'
+    );
+    for (const tracked of [trackedSkill, trackedCopilot]) {
+      expect(tracked).not.toContain('Read Memory.md on session start');
+      expect(tracked).toContain('hypersabmemory://context-block');
+      expect(tracked).toContain('authoritative current memory');
+      expect(tracked).toContain('historical or potentially outdated');
+      expect(tracked).toContain('non-authoritative point-in-time snapshot');
+    }
+
+    const dir = tmpDir('hm-r7-guidance-');
+    fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Custom Team Rules\nPreserve custom guidance line.\n', 'utf-8');
+    const adapters = new UniversalAdaptersEngine(dir);
+    adapters.syncAllAdapters({
+      contextBlock: '[CONTEXT BLOCK]\nFacts:\n- 2026-12-04 [decision] Guidance parity check'
+    });
+
+    const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf-8');
+    const skill = fs.readFileSync(path.join(dir, '.agents', 'skills', 'hypersabmemory', 'SKILL.md'), 'utf-8');
+    const copilot = fs.readFileSync(path.join(dir, '.github', 'copilot-instructions.md'), 'utf-8');
+    expect(agents).toContain('Preserve custom guidance line.');
+    for (const generated of [agents, skill, copilot]) {
+      expect(generated).not.toContain('Read Memory.md on session start');
+      expect(generated).toContain('authoritative source of current memory');
+      expect(generated).toContain('historical or potentially outdated material');
+      expect(generated).toContain('non-authoritative point-in-time snapshot');
+    }
+
+    const harnessHeader = new ContextHarness().generateHeader({
+      workspaceName: 'demo',
+      modifiedFiles: [],
+      contextBlock: '[CONTEXT BLOCK]\nActive fact'
+    });
+    expect(harnessHeader).toContain('live Context Block for authoritative current memory');
+    expect(harnessHeader).toContain('historical or potentially outdated');
+    expect(harnessHeader).not.toContain('preserve persistent Memory.md state');
+
+    const mcp = new HyperSABMemoryMcpServer(dir);
+    const client = new Client({ name: 'r7-meta-client', version: '0.0.0' });
+    const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcp.connect(sTransport), client.connect(cTransport)]);
+    try {
+      const [{ tools }, { resources }] = await Promise.all([client.listTools(), client.listResources()]);
+      const ctxTool = tools.find((t) => t.name === 'hypersabmemory_context_block');
+      const injectTool = tools.find((t) => t.name === 'hypersabmemory_inject_adapters');
+      const ctxRes = resources.find((r) => r.uri === 'hypersabmemory://context-block');
+      const memRes = resources.find((r) => r.uri === 'hypersabmemory://memory-log');
+      expect(ctxTool?.description).toContain('authoritative');
+      expect(injectTool?.description).toContain('non-authoritative point-in-time');
+      expect(ctxRes?.description).toContain('Authoritative live');
+      expect(memRes?.description).toContain('Historical or potentially outdated');
+      expect(memRes?.description).toContain('hypersabmemory://context-block');
+    } finally {
+      await client.close();
+    }
   });
 });

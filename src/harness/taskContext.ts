@@ -3,6 +3,7 @@ import { TASK_CAPSULE_TOKEN_BUDGET, TokenCompressor } from './tokenCompressor.js
 import { adaptiveTaskContext, type TaskContextSelection } from './adaptiveTaskContext.js';
 import { sourceKey } from '../memory/groundedSearch.js';
 import { inspectTaskSources, inspectTaskSourceContents, type TaskSource, type TaskSourceInspection, type TaskSourceContentInspection } from './taskSources.js';
+import { sanitizeWorkspaceMarkdownSource } from '../memory/temporalMemory.js';
 
 export { TASK_CAPSULE_TOKEN_BUDGET } from './tokenCompressor.js';
 
@@ -146,7 +147,7 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
         for (const existing of inspections) if (key(existing.path) === key(ref.path) && existing.sha256 === ref.sha256) Object.assign(existing, inspection);
         continue;
       }
-      const lines = initial.content.toString('utf8').split(/\r?\n/);
+      const lines = sanitizeWorkspaceMarkdownSource(workspaceDir, ref.path, initial.content.toString('utf8')).split(/\r?\n/);
       for (const index of markdownProseLineIndices(lines)) {
         const line = lines[index];
         const excerpt = line.trim();

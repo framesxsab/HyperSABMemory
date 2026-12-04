@@ -25,30 +25,176 @@ export const MEMORY_INDEX_NON_AUTH_COMMENT =
   '<!-- Non-authoritative generated projection. Use hypersabmemory://context-block for authoritative current memory. -->';
 export const MEMORY_LOG_OMITTED_NOTICE =
   '<!-- HyperSABMemory generated Persistent Memory Index omitted from memory-log to prevent stale projections. Query hypersabmemory://context-block for authoritative current memory. -->';
+export const MEMORY_LOG_LEGACY_OMITTED_NOTICE =
+  '<!-- Ambiguous legacy unmarked Persistent Memory Index section withheld through end of file to prevent leaking stale or unverified entries (original Memory.md bytes preserved on disk). Query hypersabmemory://context-block for authoritative current memory. -->';
+export const MEMORY_LOG_MALFORMED_OMITTED_NOTICE =
+  '<!-- Incomplete, malformed, or duplicate generated index markers withheld conservatively to prevent leaking stale entries (original Memory.md bytes preserved on disk). Query hypersabmemory://context-block for authoritative current memory. -->';
 
-const GENERATED_RECORD_LINE_RE = /^- \*\*\[[A-Z]+\]\*\* \([^)]+\) \[(?:active|forgotten|superseded)\]: /;
-const GENERATED_META_LINE_RE = /^  - (?:intent|artifacts|fix|next): /;
-const FENCE_TOGGLE_RE = /^\s*(?:```|~~~)/;
-const HEADING_L1_L2_RE = /^#{1,2}\s+\S/;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 
-function isGeneratedIndexLine(line: string, prevWasRecord: boolean): { recognized: boolean; isRecord: boolean } {
-  const trimmed = line.trim();
-  if (
-    trimmed === MEMORY_INDEX_START_MARKER ||
-    trimmed === MEMORY_INDEX_END_MARKER ||
-    trimmed === MEMORY_INDEX_NON_AUTH_COMMENT ||
-    trimmed === MEMORY_INDEX_HEADING ||
-    trimmed === 'No records logged yet.'
-  ) {
-    return { recognized: true, isRecord: false };
+export interface LineSpan {
+  start: number;
+  end: number;
+}
+
+export type MalformedProjectionReason =
+  | 'duplicate_markers'
+  | 'nested_start'
+  | 'unclosed_start'
+  | 'stray_end';
+
+export type MemoryProjectionAnalysis =
+  | { kind: 'clean'; omitSpans: [] }
+  | { kind: 'single_bounded'; span: LineSpan; omitSpans: [LineSpan] }
+  | { kind: 'ambiguous_legacy'; legacySpans: LineSpan[]; boundedSpans: LineSpan[]; omitSpans: LineSpan[] }
+  | { kind: 'malformed_or_duplicate'; reason: MalformedProjectionReason; omitSpans: LineSpan[] };
+
+function mergeLineSpans(spans: LineSpan[]): LineSpan[] {
+  if (spans.length === 0) return [];
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: LineSpan[] = [{ ...sorted[0] }];
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i];
+    const current = merged[merged.length - 1];
+    if (next.start <= current.end + 1) {
+      if (next.end > current.end) {
+        current.end = next.end;
+      }
+    } else {
+      merged.push({ ...next });
+    }
   }
-  if (GENERATED_RECORD_LINE_RE.test(trimmed)) {
-    return { recognized: true, isRecord: true };
+  return merged;
+}
+
+/**
+ * Classifies generated-index boundaries in Memory.md without line-level heuristic guessing.
+ * Ignores fenced code blocks and identifies single validated START..END spans, ambiguous
+ * unmarked legacy sections, and malformed/duplicate boundary markers.
+ */
+export function analyzeMemoryProjection(lines: string[]): MemoryProjectionAnalysis {
+  const inFenceFlags: boolean[] = new Array(lines.length).fill(false);
+  const markers: Array<{ type: 'start' | 'end'; line: number }> = [];
+  const headings: number[] = [];
+
+  let activeFence: { char: '`' | '~'; len: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (activeFence) {
+      inFenceFlags[i] = true;
+      const closeRe = new RegExp(`^\\s*${activeFence.char}{${activeFence.len},}\\s*$`);
+      if (closeRe.test(line)) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      inFenceFlags[i] = true;
+      const token = fenceMatch[1];
+      activeFence = { char: token[0] as '`' | '~', len: token.length };
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed === MEMORY_INDEX_START_MARKER) {
+      markers.push({ type: 'start', line: i });
+    } else if (trimmed === MEMORY_INDEX_END_MARKER) {
+      markers.push({ type: 'end', line: i });
+    } else if (trimmed === MEMORY_INDEX_HEADING) {
+      headings.push(i);
+    }
   }
-  if (prevWasRecord && GENERATED_META_LINE_RE.test(line)) {
-    return { recognized: true, isRecord: true };
+
+  let openStart: number | null = null;
+  let lastClosedEnd = -1;
+  let hasNestedStart = false;
+  let hasUnclosedStart = false;
+  let hasStrayEnd = false;
+  const boundedSpans: LineSpan[] = [];
+  const malformedSpans: LineSpan[] = [];
+
+  for (const marker of markers) {
+    if (marker.type === 'start') {
+      if (openStart === null) {
+        openStart = marker.line;
+      } else {
+        hasNestedStart = true;
+      }
+    } else {
+      if (openStart !== null) {
+        boundedSpans.push({ start: openStart, end: marker.line });
+        lastClosedEnd = marker.line;
+        openStart = null;
+      } else {
+        hasStrayEnd = true;
+        malformedSpans.push({ start: lastClosedEnd + 1, end: marker.line });
+        lastClosedEnd = marker.line;
+      }
+    }
   }
-  return { recognized: false, isRecord: false };
+
+  if (openStart !== null && lines.length > 0) {
+    hasUnclosedStart = true;
+    malformedSpans.push({ start: openStart, end: lines.length - 1 });
+  }
+
+  const coveredLines = new Set<number>();
+  for (const span of [...boundedSpans, ...malformedSpans]) {
+    for (let idx = span.start; idx <= span.end; idx++) {
+      coveredLines.add(idx);
+    }
+  }
+
+  const legacySpans: LineSpan[] = [];
+  for (const headingLine of headings) {
+    if (coveredLines.has(headingLine)) {
+      continue;
+    }
+    let sectionEnd = lines.length;
+    for (let k = headingLine + 1; k < lines.length; k++) {
+      if (coveredLines.has(k)) {
+        sectionEnd = k;
+        break;
+      }
+    }
+    legacySpans.push({ start: headingLine, end: sectionEnd - 1 });
+  }
+
+  if (hasUnclosedStart || hasStrayEnd || hasNestedStart || boundedSpans.length > 1) {
+    const reason: MalformedProjectionReason = hasUnclosedStart
+      ? 'unclosed_start'
+      : hasStrayEnd
+        ? 'stray_end'
+        : hasNestedStart
+          ? 'nested_start'
+          : 'duplicate_markers';
+    return {
+      kind: 'malformed_or_duplicate',
+      reason,
+      omitSpans: mergeLineSpans([...boundedSpans, ...malformedSpans, ...legacySpans])
+    };
+  }
+
+  if (legacySpans.length > 0) {
+    return {
+      kind: 'ambiguous_legacy',
+      legacySpans,
+      boundedSpans,
+      omitSpans: mergeLineSpans([...boundedSpans, ...legacySpans])
+    };
+  }
+
+  if (boundedSpans.length === 1) {
+    return {
+      kind: 'single_bounded',
+      span: boundedSpans[0],
+      omitSpans: [boundedSpans[0]]
+    };
+  }
+
+  return { kind: 'clean', omitSpans: [] };
 }
 
 function collapseSurroundingBlanks(lines: string[]): string[] {
@@ -69,156 +215,46 @@ function collapseSurroundingBlanks(lines: string[]): string[] {
 }
 
 /**
- * Strips the cached generated Persistent Memory Index section from Memory.md before
- * exposing it as an agent-facing resource/projection, preserving all user-authored
- * content and handling malformed/ambiguous generated-section boundaries conservatively.
+ * Withholds generated and ambiguous/malformed Persistent Memory Index spans from Memory.md
+ * before exposing it through agent-facing resources or tools, without attempting line-level
+ * parsing inside unmarked legacy sections and without modifying Memory.md on disk.
  */
 export function sanitizeMemoryLogProjection(raw: string): string {
   const newline = raw.includes('\r\n') ? '\r\n' : '\n';
   const endsWithNewline = raw.endsWith('\n') || raw.endsWith('\r');
   const lines = raw.split(/\r?\n/);
 
-  let hasGeneratedArtifact = false;
-  let inFence = false;
-  let openStart: number | null = null;
-  let malformedMarkers = false;
-  const boundedSpans: Array<{ start: number; end: number }> = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (FENCE_TOGGLE_RE.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const trimmed = line.trim();
-    if (trimmed === MEMORY_INDEX_START_MARKER) {
-      hasGeneratedArtifact = true;
-      if (openStart !== null) {
-        malformedMarkers = true;
-      } else {
-        openStart = i;
-      }
-    } else if (trimmed === MEMORY_INDEX_END_MARKER) {
-      hasGeneratedArtifact = true;
-      if (openStart === null) {
-        malformedMarkers = true;
-      } else {
-        boundedSpans.push({ start: openStart, end: i });
-        openStart = null;
-      }
-    } else if (trimmed === MEMORY_INDEX_HEADING) {
-      hasGeneratedArtifact = true;
-    }
-  }
-  if (openStart !== null) {
-    malformedMarkers = true;
-  }
-
-  if (!hasGeneratedArtifact) {
+  const analysis = analyzeMemoryProjection(lines);
+  if (analysis.kind === 'clean') {
     return raw;
   }
 
+  const working: string[] = [];
   let noticeInserted = false;
-  const appendNoticeOnce = (target: string[], extraNote?: string): void => {
+  let spanIdx = 0;
+
+  const appendNoticeOnce = (): void => {
     if (noticeInserted) return;
     noticeInserted = true;
-    target.push(MEMORY_LOG_OMITTED_NOTICE);
-    if (extraNote) {
-      target.push(extraNote);
+    working.push(MEMORY_LOG_OMITTED_NOTICE);
+    if (analysis.kind === 'ambiguous_legacy') {
+      working.push(MEMORY_LOG_LEGACY_OMITTED_NOTICE);
+    } else if (analysis.kind === 'malformed_or_duplicate') {
+      working.push(MEMORY_LOG_MALFORMED_OMITTED_NOTICE);
     }
   };
 
-  let working: string[];
-  if (malformedMarkers) {
-    // Conservative fallback: strip ONLY recognized generated index/marker lines so user-authored
-    // history after an unclosed START or before a stray END is never deleted.
-    working = [];
-    inFence = false;
-    let prevWasRecord = false;
-    for (const line of lines) {
-      if (FENCE_TOGGLE_RE.test(line)) {
-        inFence = !inFence;
-        prevWasRecord = false;
-        working.push(line);
-        continue;
-      }
-      if (!inFence) {
-        const match = isGeneratedIndexLine(line, prevWasRecord);
-        if (match.recognized) {
-          prevWasRecord = match.isRecord;
-          appendNoticeOnce(
-            working,
-            '<!-- Ambiguous or malformed generated-section boundary encountered; user-authored lines preserved. -->'
-          );
-          continue;
-        }
-      }
-      prevWasRecord = false;
-      working.push(line);
+  for (let i = 0; i < lines.length; i++) {
+    while (spanIdx < analysis.omitSpans.length && i > analysis.omitSpans[spanIdx].end) {
+      spanIdx += 1;
     }
-  } else {
-    // Strip well-formed [START..END] spans first.
-    const spanSet = new Map<number, number>();
-    for (const span of boundedSpans) {
-      spanSet.set(span.start, span.end);
+    const activeSpan = analysis.omitSpans[spanIdx];
+    if (activeSpan && i >= activeSpan.start && i <= activeSpan.end) {
+      appendNoticeOnce();
+      i = activeSpan.end;
+      continue;
     }
-    const afterBounded: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const end = spanSet.get(i);
-      if (end !== undefined) {
-        appendNoticeOnce(afterBounded);
-        i = end;
-        continue;
-      }
-      afterBounded.push(lines[i]);
-    }
-
-    // Also strip any legacy unmarked `## Persistent Memory Index` sections conservatively.
-    working = [];
-    inFence = false;
-    for (let i = 0; i < afterBounded.length; i++) {
-      const line = afterBounded[i];
-      if (FENCE_TOGGLE_RE.test(line)) {
-        inFence = !inFence;
-        working.push(line);
-        continue;
-      }
-      if (!inFence && line.trim() === MEMORY_INDEX_HEADING) {
-        let sectionEnd = i + 1;
-        let sectionFence = false;
-        while (sectionEnd < afterBounded.length) {
-          const nextLine = afterBounded[sectionEnd];
-          if (FENCE_TOGGLE_RE.test(nextLine)) {
-            sectionFence = !sectionFence;
-          } else if (!sectionFence && HEADING_L1_L2_RE.test(nextLine)) {
-            break;
-          }
-          sectionEnd += 1;
-        }
-        appendNoticeOnce(working);
-        let prevWasRecord = false;
-        const preservedUserLines: string[] = [];
-        for (let j = i + 1; j < sectionEnd; j++) {
-          const bodyLine = afterBounded[j];
-          const match = isGeneratedIndexLine(bodyLine, prevWasRecord);
-          if (match.recognized) {
-            prevWasRecord = match.isRecord;
-            continue;
-          }
-          prevWasRecord = false;
-          if (bodyLine.trim() !== '' || preservedUserLines.length > 0) {
-            preservedUserLines.push(bodyLine);
-          }
-        }
-        if (preservedUserLines.length > 0) {
-          working.push(...preservedUserLines);
-        }
-        i = sectionEnd - 1;
-        continue;
-      }
-      working.push(line);
-    }
+    working.push(lines[i]);
   }
 
   const finalLines = collapseSurroundingBlanks(working);
@@ -227,6 +263,29 @@ export function sanitizeMemoryLogProjection(raw: string): string {
   }
   const joined = finalLines.join(newline);
   return endsWithNewline && !joined.endsWith(newline) ? `${joined}${newline}` : joined;
+}
+
+/**
+ * Returns true when candidatePath resolves to the workspace root Memory.md file.
+ */
+export function isRootMemoryMarkdownPath(workspaceDir: string, candidatePath: string): boolean {
+  const rootMemoryPath = path.resolve(workspaceDir, 'Memory.md');
+  const resolvedCandidate = path.isAbsolute(candidatePath)
+    ? path.resolve(candidatePath)
+    : path.resolve(workspaceDir, candidatePath);
+  return process.platform === 'win32'
+    ? resolvedCandidate.toLowerCase() === rootMemoryPath.toLowerCase()
+    : resolvedCandidate === rootMemoryPath;
+}
+
+/**
+ * Sanitizes root Memory.md text across every agent-facing retrieval surface without
+ * affecting other Markdown documents or altering on-disk bytes/SHA-256 hashes.
+ */
+export function sanitizeWorkspaceMarkdownSource(workspaceDir: string, sourcePath: string, rawText: string): string {
+  return isRootMemoryMarkdownPath(workspaceDir, sourcePath)
+    ? sanitizeMemoryLogProjection(rawText)
+    : rawText;
 }
 
 export class TemporalMemoryEngine {
@@ -405,6 +464,8 @@ export class TemporalMemoryEngine {
 
   /**
    * Synchronizes current active memory state to project Memory.md file.
+   * Only rewrites generated spans with validated START..END boundaries (or appends to a clean file).
+   * Ambiguous legacy unmarked sections and malformed/duplicate markers are preserved unchanged.
    */
   public syncToMemoryFile(): void {
     if (!fs.existsSync(this.memoryFilePath)) {
@@ -413,72 +474,55 @@ export class TemporalMemoryEngine {
 
     try {
       const records = this.store.getActive();
-      const recordsFormatted = records.map(r => {
-        const lines = [
-          `- **[${r.category.toUpperCase()}]** (${new Date(r.timestamp).toLocaleTimeString()}) [${r.status ?? 'active'}]: ${r.content}`
-        ];
-        if (r.intent) lines.push(`  - intent: ${r.intent}`);
-        if (r.artifacts?.length) lines.push(`  - artifacts: ${r.artifacts.join(', ')}`);
-        if (r.errorsAndFixes) lines.push(`  - fix: ${r.errorsAndFixes}`);
-        if (r.nextSteps) lines.push(`  - next: ${r.nextSteps}`);
-        return lines.join('\n');
-      }).join('\n');
-
       const content = fs.readFileSync(this.memoryFilePath, 'utf-8');
       const newline = content.includes('\r\n') ? '\r\n' : '\n';
-      const newSection = [
+      const lines = content.split(/\r?\n/);
+      const analysis = analyzeMemoryProjection(lines);
+
+      if (analysis.kind === 'ambiguous_legacy') {
+        console.warn(
+          '[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: ambiguous legacy "## Persistent Memory Index" section has no validated start/end markers. Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.'
+        );
+        return;
+      }
+
+      if (analysis.kind === 'malformed_or_duplicate') {
+        console.warn(
+          `[HyperSABMemory :: TemporalMemoryEngine] Skipping Memory.md projection sync: malformed or duplicate generated index markers (${analysis.reason}). Original file preserved unchanged; authoritative current memory remains available via hypersabmemory://context-block.`
+        );
+        return;
+      }
+
+      const recordsFormatted = records.map(r => {
+        const entryLines = [
+          `- **[${r.category.toUpperCase()}]** (${new Date(r.timestamp).toLocaleTimeString()}) [${r.status ?? 'active'}]: ${r.content}`
+        ];
+        if (r.intent) entryLines.push(`  - intent: ${r.intent}`);
+        if (r.artifacts?.length) entryLines.push(`  - artifacts: ${r.artifacts.join(', ')}`);
+        if (r.errorsAndFixes) entryLines.push(`  - fix: ${r.errorsAndFixes}`);
+        if (r.nextSteps) entryLines.push(`  - next: ${r.nextSteps}`);
+        return entryLines.join(newline);
+      }).join(newline);
+
+      const newSectionLines = [
         MEMORY_INDEX_START_MARKER,
         MEMORY_INDEX_NON_AUTH_COMMENT,
         MEMORY_INDEX_HEADING,
-        recordsFormatted || 'No records logged yet.',
+        ...(recordsFormatted ? recordsFormatted.split(/\r?\n/) : ['No records logged yet.']),
         MEMORY_INDEX_END_MARKER
-      ].join(newline);
-
-      const lines = content.split(/\r?\n/);
-      let inFence = false;
-      let boundedStart = -1;
-      let boundedEnd = -1;
-      let unmarkedStart = -1;
-      let unmarkedEnd = lines.length;
-
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (FENCE_TOGGLE_RE.test(line)) {
-          inFence = !inFence;
-          continue;
-        }
-        if (inFence) continue;
-        const trimmed = line.trim();
-        if (boundedStart === -1 && trimmed === MEMORY_INDEX_START_MARKER) {
-          boundedStart = i;
-        } else if (boundedStart !== -1 && boundedEnd === -1 && trimmed === MEMORY_INDEX_END_MARKER) {
-          boundedEnd = i;
-          break;
-        } else if (unmarkedStart === -1 && trimmed === MEMORY_INDEX_HEADING) {
-          unmarkedStart = i;
-        } else if (unmarkedStart !== -1 && unmarkedEnd === lines.length && HEADING_L1_L2_RE.test(line)) {
-          unmarkedEnd = i;
-        }
-      }
+      ];
 
       let updated: string;
-      if (boundedStart !== -1 && boundedEnd !== -1) {
+      if (analysis.kind === 'single_bounded') {
         const nextLines = [
-          ...lines.slice(0, boundedStart),
-          ...newSection.split(newline),
-          ...lines.slice(boundedEnd + 1)
+          ...lines.slice(0, analysis.span.start),
+          ...newSectionLines,
+          ...lines.slice(analysis.span.end + 1)
         ];
-        updated = nextLines.join(newline);
-      } else if (unmarkedStart !== -1) {
-        const tail = lines.slice(unmarkedEnd);
-        const replacementLines = newSection.split(newline);
-        if (tail.length > 0 && tail[0].trim() !== '') {
-          replacementLines.push('');
-        }
-        const nextLines = [...lines.slice(0, unmarkedStart), ...replacementLines, ...tail];
         updated = nextLines.join(newline);
       } else {
         const trimmedEnd = content.trimEnd();
+        const newSection = newSectionLines.join(newline);
         updated = trimmedEnd
           ? `${trimmedEnd}${newline}${newline}${newSection}${newline}`
           : `${newSection}${newline}`;

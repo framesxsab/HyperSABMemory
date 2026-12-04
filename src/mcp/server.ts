@@ -13,7 +13,7 @@ import {
   ReadResourceRequestSchema
 } from '@modelcontextprotocol/sdk/types.js';
 
-import { TemporalMemoryEngine, sanitizeMemoryLogProjection } from '../memory/temporalMemory.js';
+import { TemporalMemoryEngine, sanitizeMemoryLogProjection, sanitizeWorkspaceMarkdownSource } from '../memory/temporalMemory.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
@@ -306,7 +306,7 @@ export class HyperSABMemoryMcpServer {
           },
           {
             name: 'hypersabmemory_context_block',
-            description: 'Return a token-packed Context Block of dated active facts for the context harness header.',
+            description: 'Return the authoritative token-packed Context Block of dated active facts for the context harness header.',
             inputSchema: {
               type: 'object',
               properties: {}
@@ -314,7 +314,7 @@ export class HyperSABMemoryMcpServer {
           },
           {
             name: 'hypersabmemory_inject_adapters',
-            description: 'Ingest native IDE rule files and safely inject HyperSABMemory plus the current Context Block (preserves Git-tracked instruction files by default).',
+            description: 'Ingest native IDE rule files and safely inject HyperSABMemory plus a non-authoritative point-in-time Context Block snapshot (preserves Git-tracked instruction files by default).',
             inputSchema: {
               type: 'object',
               properties: {
@@ -380,12 +380,7 @@ export class HyperSABMemoryMcpServer {
             if (filePath && fs.existsSync(filePath)) {
               try {
                 const rawActiveFile = fs.readFileSync(filePath, 'utf-8');
-                const rootMemoryPath = path.resolve(this.workspaceDir, 'Memory.md');
-                const resolvedActivePath = path.resolve(filePath);
-                const isRootMemoryLog = process.platform === 'win32'
-                  ? resolvedActivePath.toLowerCase() === rootMemoryPath.toLowerCase()
-                  : resolvedActivePath === rootMemoryPath;
-                const sanitized = isRootMemoryLog ? sanitizeMemoryLogProjection(rawActiveFile) : rawActiveFile;
+                const sanitized = sanitizeWorkspaceMarkdownSource(this.workspaceDir, filePath, rawActiveFile);
                 activeFileContent = sanitized.split('\n').slice(0, 200).join('\n');
               } catch {
                 activeFileContent = undefined;
@@ -502,7 +497,14 @@ export class HyperSABMemoryMcpServer {
           const docOrDecision = isDocOrDecisionQuery(query);
           const hasMissingCodeId = codeIds.some(id =>
             ![...preinspectedSources.values()].some(
-              item => item.status === 'current' && !staleKeys.has(sourceKey(item.path)) && item.content && sourceContainsIdentifier(item.content.toString('utf8'), id)
+              item =>
+                item.status === 'current' &&
+                !staleKeys.has(sourceKey(item.path)) &&
+                item.content &&
+                sourceContainsIdentifier(
+                  sanitizeWorkspaceMarkdownSource(this.workspaceDir, item.path, item.content.toString('utf8')),
+                  id
+                )
             )
           );
           const allowBackfill =
@@ -525,7 +527,7 @@ export class HyperSABMemoryMcpServer {
               if (included.has(reference.path) || staleKeys.has(refKey)) continue;
               const captured = preinspectedSources.get(refKey);
               if (!captured || captured.status !== 'current' || !captured.content) continue;
-              const text = captured.content.toString('utf8');
+              const text = sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, captured.content.toString('utf8'));
               const meta = candidateMeta.get(refKey);
               const { support, matchedTerms, queryTerms } = lexicalSupportBreakdown(query, text, meta?.queryTermEvidence);
               const qualifies = queryTerms >= 2 ? matchedTerms >= 2 && support >= 0.15 : matchedTerms >= 1 && support >= 0.25;
@@ -543,7 +545,7 @@ export class HyperSABMemoryMcpServer {
                 const { reference, excerpt } = pendingBackfill[index];
                 const checked = verified[index];
                 if (!checked || checked.status !== 'current' || !checked.content) continue;
-                const checkedText = checked.content.toString('utf8');
+                const checkedText = sanitizeWorkspaceMarkdownSource(this.workspaceDir, reference.path, checked.content.toString('utf8'));
                 const line = checkedText.indexOf(excerpt);
                 evidence.push({
                   excerpt,
@@ -705,14 +707,14 @@ export class HyperSABMemoryMcpServer {
           {
             uri: 'hypersabmemory://context-block',
             name: 'Context Block',
-            description: 'Token-packed Context Block of dated active facts (same content as the hypersabmemory_context_block tool).',
+            description: 'Authoritative live token-packed Context Block of dated active facts (same content as the hypersabmemory_context_block tool).',
             mimeType: 'text/plain'
           },
           {
             uri: 'hypersabmemory://memory-log',
             name: 'Memory Log',
             description:
-              'User-authored workspace history from Memory.md (non-authoritative cached generated index omitted; use hypersabmemory://context-block for authoritative current memory).',
+              'Historical or potentially outdated workspace notes from Memory.md (generated or ambiguous index sections withheld; query hypersabmemory://context-block for authoritative current memory).',
             mimeType: 'text/markdown'
           },
           TASK_LIST_RESOURCE

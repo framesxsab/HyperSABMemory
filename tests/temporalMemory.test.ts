@@ -6,7 +6,11 @@ import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
 import * as path from 'path';
 import { SqliteStore } from '../src/memory/sqliteStore.js';
-import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import {
+  MEMORY_INDEX_END_MARKER,
+  MEMORY_INDEX_START_MARKER,
+  TemporalMemoryEngine
+} from '../src/memory/temporalMemory.js';
 
 const dirs: string[] = [];
 
@@ -294,7 +298,7 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
     expect(freshLedger).toContain(successorTail);
   });
 
-  it('overwrites a previously synced Memory.md index cleanly with "No records logged yet." when the last active record is forgotten', () => {
+  it('overwrites a previously synced bounded Memory.md index cleanly with "No records logged yet." when the last active record is forgotten', () => {
     const workspace = tmpWorkspace();
     const memoryMdPath = path.join(workspace, 'Memory.md');
     const preSyncedForgotten = 'CANARY_PRESYNCED_FORGOTTEN_INDEX_LINE';
@@ -304,8 +308,10 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
       [
         '# Workspace Memory',
         '',
+        MEMORY_INDEX_START_MARKER,
         '## Persistent Memory Index',
         `- **[DECISION]** (12:00:00 PM) [forgotten]: ${preSyncedForgotten}`,
+        MEMORY_INDEX_END_MARKER,
         '',
         '## Footer',
         'Keep footer intact.',

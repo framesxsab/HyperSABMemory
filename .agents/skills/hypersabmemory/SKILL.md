@@ -4,7 +4,7 @@ description: Discover existing project scope, coordinate local agent tasks throu
 ---
 # HyperSABMemory AI Agent Harness Protocol
 - **Selective Use**: Use task tracking when work genuinely benefits from durable context — interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches. Do **not** create tasks for trivial single-turn edits.
-- **State Harness**: Keep context headers under 1500 tokens and task capsules under 600 tokens.
+- **State Harness**: Keep context headers under 1500 tokens and task capsules under 600 tokens. Query `hypersabmemory://context-block` or `hypersabmemory_get_context` for authoritative current memory; `Memory.md` contains historical or potentially outdated material, and any injected Context Block in instruction files is a non-authoritative point-in-time snapshot.
 - **Structural Knowledge**: Query the structural knowledge graph (`graph.json`) before writing new modules; re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default (no mandatory global hooks, background daemons, or automatic conversation capture).

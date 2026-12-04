@@ -430,7 +430,7 @@ export function registerTaskCommands(program: Command): void {
           (result.released ? ' — lease released' : '')
         );
         if (result.rememberedDecisions.length > 0) {
-          console.log(picocolors.gray(`  Remembered ${result.rememberedDecisions.length} decision(s) in Memory.md / store`));
+          console.log(picocolors.gray(`  Remembered ${result.rememberedDecisions.length} decision(s) in authoritative memory store`));
         }
         printFreshnessAndWarnings([], [], result.context.warnings);
       } catch (err) {

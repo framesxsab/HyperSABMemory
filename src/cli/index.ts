@@ -102,7 +102,7 @@ program
       console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
       const engine = new TemporalMemoryEngine(process.cwd());
       engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
-      console.log(picocolors.green('✔ Initialized .hypersabmemory/ store and Memory.md state log.'));
+      console.log(picocolors.green('✔ Initialized .hypersabmemory/ authoritative store and historical Memory.md projection.'));
     } catch (err) {
       const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
       console.error(picocolors.red(`✖ Init failed${code}: ${err instanceof Error ? err.message : String(err)}`));
@@ -265,7 +265,7 @@ program
 // Command: inject
 program
   .command('inject')
-  .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and safely sync HyperSABMemory')
+  .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and inject a non-authoritative point-in-time HyperSABMemory snapshot')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .action((options) => {
     try {

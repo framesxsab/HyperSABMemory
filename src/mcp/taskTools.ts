@@ -9,7 +9,7 @@ import { createTaskSourceContentInspector, discoverProjectSources, inspectTaskSo
 import { HybridSearchEngine, recordSearchText, tokenizeSearchQuery, tokenizeSearchText } from '../memory/hybridSearch.js';
 import { excerptFor, isExplicitGroundedQuery, searchGrounded, sourceKey, type GroundedResult } from '../memory/groundedSearch.js';
 import { FILE_EVENT_FACT_PATTERN } from '../memory/contextBlock.js';
-import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { sanitizeWorkspaceMarkdownSource, TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { MemoryStoreIntegrityError, type MemoryRecord } from '../memory/sqliteStore.js';
 import { findDecisionClaims } from '../memory/claimVerification.js';
 
@@ -265,7 +265,7 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
       if (!source || conflictKeys.has(sourceKey(source.path))) continue;
       const inspection = inspectTaskSourceContents(workspaceDir, [source])[0];
       if (inspection.status !== 'current' || !inspection.content) continue;
-      const content = inspection.content.toString('utf8');
+      const content = sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, inspection.content.toString('utf8'));
       if (item.role === 'configuration') {
         for (const assertion of grounded.assertions.filter(entry => entry.claim.startsWith('Configuration ') && sourceKey(entry.sourcePath) === sourceKey(source.path))) {
           const position = content.indexOf(assertion.excerpt);
@@ -664,7 +664,8 @@ export function executeTaskTool(
         seen.add(key);
         const { content, ...inspection } = inspect([source])[0];
         if (inspection.status !== 'current' || !content) { stale.push(inspection); continue; }
-        const excerpt = excerptFor(query, content.toString('utf8'), source.path) ?? '';
+        const sanitizedContent = sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, content.toString('utf8'));
+        const excerpt = excerptFor(query, sanitizedContent, source.path) ?? '';
         const excerptTerms = [...new Set(tokenizeSearchText(excerpt).filter(term => queryTerms.has(term)))];
         if (indexed.get(key)?.some(terms => excerptTerms.every(term => terms.has(term)))) continue;
         records.push({ id: `source_ref:${source.path}`, category: 'general', content: excerpt, artifacts: [source.path], status: 'active', timestamp: new Date().toISOString() });

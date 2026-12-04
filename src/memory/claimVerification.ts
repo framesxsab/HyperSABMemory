@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import ts from 'typescript';
 import { inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
 import { markdownProseLineIndices } from '../harness/taskContext.js';
+import { sanitizeWorkspaceMarkdownSource } from './temporalMemory.js';
 
 export interface ClaimSource {
   path: string;
@@ -279,7 +280,10 @@ export function verifyRecordedClaims(query: string, input: ClaimSourceSnapshot[]
 
 export function findDecisionClaims(workspace: string, sources: TaskSource[], query: string) {
   const inspected = inspectTaskSourceContents(workspace, sources);
-  const snapshots: ClaimSourceSnapshot[] = inspected.map(item => ({ ...item, content: item.content?.toString('utf8') }));
+  const snapshots: ClaimSourceSnapshot[] = inspected.map(item => ({
+    ...item,
+    content: item.content ? sanitizeWorkspaceMarkdownSource(workspace, item.path, item.content.toString('utf8')) : undefined
+  }));
   const result = verifyRecordedClaims(query, snapshots);
   if (result.status !== 'supported' || !result.relationships.length) return undefined;
   const supporting = [...new Map([...result.claims.map(item => item.source.path), ...result.relationships.map(item => item.evidence.path)].map(file => [keyOf(file), sources.find(source => keyOf(source.path) === keyOf(file))!])).values()];
