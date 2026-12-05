@@ -123,15 +123,20 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
     expect(payload.memories).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
+          evidenceOrigin: 'unknown_unhashed',
           guidance: 'Store provenance under record.annotations.artifacts and leave validateStateRecord untouched.'
         })
       ])
     );
     expect(payload.sources).toEqual(['src/exporter.mjs', 'src/store.mjs', 'src/metadata.mjs']);
     expect(payload.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'evaluated_with_matches',
       relevantReturned: true,
-      additionalRetrievalRecommended: false,
-      reasons: ['all_task_source_memories_returned']
+      historicalEvidenceStatus: 'unknown_unhashed',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['historical_memory_origin_unverified', 'task_linked_matches_returned']
     });
 
     // When task IS claimed, brief preserves active lease coordination fields!
@@ -169,28 +174,31 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
     });
 
     const compactPayload = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, compact: true })!
-      .structuredContent as { relatedMemories: unknown[]; coverage: TaskContextCoverage };
-    // compact returns 5 records yet MUST NOT equate returned count with relevance:
+      .structuredContent as { relatedMemories: unknown[]; coverage?: TaskContextCoverage };
+    // compact preserves Dev R10 shape with NO brief coverage contract attached:
     expect(compactPayload.relatedMemories).toHaveLength(5);
-    expect(compactPayload.coverage.relevantReturned).toBe(false);
-    expect(compactPayload.coverage.additionalRetrievalRecommended).toBe(false);
-    expect(compactPayload.coverage.reasons).toContain('returned_memories_low_relevance');
+    expect(compactPayload).not.toHaveProperty('coverage');
 
     const briefPayload = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, brief: true })!
       .structuredContent as { memories?: unknown[]; coverage: TaskContextCoverage };
     expect(briefPayload.memories).toBeUndefined();
     expect(briefPayload.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'evaluated_zero_matches',
       relevantReturned: false,
+      historicalEvidenceStatus: 'none',
       additionalRetrievalRecommended: false,
-      reasons: ['checked_task_source_memories_none_relevant']
+      reasons: ['evaluated_task_sources_no_relevant_matches']
     });
 
-    // Adding an unlinked workspace memory outside task sourceRefs triggers additionalRetrievalRecommended: true
+    // Adding an unlinked workspace memory outside task sourceRefs triggers partial_retrieval + additionalRetrievalRecommended: true
     mem.remember('decision', 'Parser buffer limit is documented in src/outside.mjs.', [], {
       artifacts: ['src/outside.mjs']
     });
     const withUnlinked = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, brief: true })!
       .structuredContent as { coverage: TaskContextCoverage };
+    expect(withUnlinked.coverage.evaluation).toBe('partial_retrieval');
+    expect(withUnlinked.coverage.historicalEvidenceStatus).toBe('none');
     expect(withUnlinked.coverage.additionalRetrievalRecommended).toBe(true);
     expect(withUnlinked.coverage.suggestedTools).toEqual(expect.arrayContaining(['query_evidence', 'get_context']));
     expect(withUnlinked.coverage.reasons).toContain('unlinked_workspace_memories_exist');
@@ -243,7 +251,15 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
         mode: 'brief',
         taskId: task.id,
         constraints: ['Never exceed 3 attempts'],
-        coverage: { relevantReturned: true, additionalRetrievalRecommended: false }
+        memories: [expect.objectContaining({ evidenceOrigin: 'unknown_unhashed' })],
+        coverage: {
+          scope: 'task_linked_memories_only',
+          evaluation: 'evaluated_with_matches',
+          relevantReturned: true,
+          historicalEvidenceStatus: 'unknown_unhashed',
+          additionalRetrievalRecommended: true,
+          suggestedTools: ['grounded_query']
+        }
       });
       expect(fs.existsSync(path.join(ws, 'Memory.md'))).toBe(false);
     } finally {
@@ -538,5 +554,231 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
         expect(bad, `${s.name} returned noise`).toHaveLength(0);
       }
     }
+  }, 15_000);
+
+  it('Finding 1: interprets negative constraints across phrasings and mixed clauses without promoting excluded paths into positive signals', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, {
+      'src/parser.mjs': 'export function parseCsv(x) { return x; }\n',
+      'src/escape.mjs': 'export function escapeFn() { return 1; }\n',
+      'src/schema.mjs': 'export function schemaFn() { return 2; }\n',
+      'src/banner.mjs': 'export function bannerFn() { return 3; }\n',
+      'src/legacy.mjs': 'export function legacyFn() { return 4; }\n',
+      'src/config.mjs': 'export function configFn() { return 5; }\n'
+    });
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'PARSER INVARIANT: handle RFC-4180 doubled quotes inside src/parser.mjs.', [], {
+      artifacts: ['src/parser.mjs']
+    });
+    mem.remember('decision', 'ESCAPE NOISE: quoteHeaderComment belongs to src/escape.mjs.', [], { artifacts: ['src/escape.mjs'] });
+    mem.remember('decision', 'SCHEMA NOISE: normalizeHeaderNames belongs to src/schema.mjs.', [], { artifacts: ['src/schema.mjs'] });
+    mem.remember('decision', 'BANNER NOISE: banner layout rule in src/banner.mjs.', [], { artifacts: ['src/banner.mjs'] });
+    mem.remember('decision', 'LEGACY NOISE: keep fallback helper in src/legacy.mjs.', [], { artifacts: ['src/legacy.mjs'] });
+    mem.remember('decision', 'CONFIG NOISE: default flags in src/config.mjs.', [], { artifacts: ['src/config.mjs'] });
+
+    const ledger = new TaskLedger(ws);
+    const task = ledger.create({
+      goal: "Fix quoting in src/parser.mjs; don't modify src/escape.mjs or avoid editing src/legacy.mjs",
+      constraints: [
+        'Update src/parser.mjs only; keep src/banner.mjs intact',
+        'No changes to src/config.mjs; do not touch src/schema.mjs'
+      ],
+      acceptanceCriteria: ['src/parser.mjs passes tests; must not alter src/escape.mjs without touching src/banner.mjs'],
+      nextAction: 'Edit src/parser.mjs and leave src/schema.mjs untouched; src/config.mjs remain unchanged.',
+      sourceRefs: ['src/parser.mjs', 'src/escape.mjs', 'src/schema.mjs', 'src/banner.mjs', 'src/legacy.mjs', 'src/config.mjs']
+    });
+
+    const brief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, brief: true })!
+      .structuredContent as Record<string, any>;
+
+    // All negative constraints are preserved verbatim in delivered output
+    expect(brief.goal).toContain("don't modify src/escape.mjs");
+    expect(brief.constraints).toEqual([
+      'Update src/parser.mjs only; keep src/banner.mjs intact',
+      'No changes to src/config.mjs; do not touch src/schema.mjs'
+    ]);
+    expect(brief.nextAction).toContain('leave src/schema.mjs untouched');
+
+    // Only the src/parser.mjs memory matches; excluded-file memories never become positive hits
+    expect(brief.memories).toHaveLength(1);
+    expect(brief.memories[0].statement).toContain('PARSER INVARIANT');
+    expect(brief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'partial_retrieval',
+      relevantReturned: true,
+      historicalEvidenceStatus: 'unknown_unhashed',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['historical_memory_origin_unverified', 'low_relevance_source_memories_omitted']
+    });
+
+    // Pure negative constraint with unrelated memories yields evaluated_zero_matches + additionalRetrievalRecommended: false
+    const negOnlyTask = ledger.create({
+      goal: 'Audit unrelated src/escape.mjs references without touching src/banner.mjs',
+      constraints: ['Leave src/banner.mjs untouched', 'Keep src/legacy.mjs intact', 'No changes to src/config.mjs'],
+      acceptanceCriteria: ['src/schema.mjs must remain unchanged', 'Avoid editing src/escape.mjs'],
+      sourceRefs: ['src/parser.mjs', 'src/escape.mjs', 'src/schema.mjs', 'src/banner.mjs', 'src/legacy.mjs', 'src/config.mjs'],
+      nextAction: 'Inspect src/parser.mjs without modifying src/escape.mjs.'
+    });
+    const negOnlyBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: negOnlyTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    // src/parser.mjs is positive in nextAction, so parser invariant matches while excluded modules never match
+    expect(negOnlyBrief.memories.map((m: { statement: string }) => m.statement)).toEqual([
+      'PARSER INVARIANT: handle RFC-4180 doubled quotes inside src/parser.mjs.'
+    ]);
+  });
+
+  it('Finding 2: distinguishes unavailable retrieval conditions while preserving fail-closed corrupt store integrity', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, { 'src/app.ts': 'export const app = 1;\n' });
+    const ledger = new TaskLedger(ws);
+    const noSourceTask = ledger.create({
+      goal: 'Check startup',
+      acceptanceCriteria: ['Confirm app boots']
+    });
+    const sourcedTask = ledger.create({
+      goal: 'Check src/app.ts startup',
+      acceptanceCriteria: ['Confirm app boots'],
+      sourceRefs: ['src/app.ts']
+    });
+
+    // 1. No memory store artifacts -> unavailable (clean, no extra retrieval recommended)
+    const noStoreBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: sourcedTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(noStoreBrief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'unavailable',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: false,
+      reasons: ['no_memory_store_artifacts']
+    });
+
+    // 2. Store exists, no captured task sources -> unavailable + get_context/query_evidence recommended
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'Boot check order matters.', [], { artifacts: ['src/app.ts'] });
+    const noSourceBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: noSourceTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(noSourceBrief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'unavailable',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['get_context', 'query_evidence'],
+      reasons: ['no_task_sources_captured']
+    });
+
+    // 3. Store exists, all captured task sources changed -> unavailable + stale_or_missing_sources
+    fs.writeFileSync(path.join(ws, 'src/app.ts'), 'export const app = 2;\n', 'utf8');
+    const allStaleBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: sourcedTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(allStaleBrief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'unavailable',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query', 'query_evidence'],
+      reasons: ['no_current_task_sources', 'stale_or_missing_sources']
+    });
+
+    // 4. Corrupt store artifact MUST still fail closed with MEMORY_STORE_UNREADABLE (preserving R6 integrity)
+    fs.writeFileSync(path.join(ws, 'src/app.ts'), 'export const app = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), '{not-valid-json', 'utf8');
+    fs.rmSync(path.join(ws, '.hypersabmemory', 'memory_store.json.bak'), { force: true });
+    const corruptBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: sourcedTask.id,
+      brief: true
+    })!;
+    expect(corruptBrief.isError).toBe(true);
+    expect(corruptBrief.structuredContent).toMatchObject({
+      error: { code: 'MEMORY_STORE_UNREADABLE' }
+    });
+  });
+
+  it('Finding 3: preserves R10 compact, full, and adaptive behavior including empty-source store short-circuit and corrupt-store fail-closed', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, { 'src/app.ts': 'export const app = 1;\n' });
+    const ledger = new TaskLedger(ws);
+    const noSourceTask = ledger.create({
+      goal: 'Task with no sourceRefs',
+      acceptanceCriteria: ['Proceed safely']
+    });
+    const withSourceTask = ledger.create({
+      goal: 'Task with sourceRefs',
+      acceptanceCriteria: ['Verify src/app.ts'],
+      sourceRefs: ['src/app.ts']
+    });
+
+    // Inject corrupt store artifact after creating tasks
+    fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), '{corrupt-store', 'utf8');
+
+    // Dev R10 short-circuit: when currentTaskSources is empty, compact/full/adaptive MUST NOT open TemporalMemoryEngine
+    for (const args of [
+      { taskId: noSourceTask.id, compact: true },
+      { taskId: noSourceTask.id, compact: false },
+      { taskId: noSourceTask.id, adaptive: true }
+    ]) {
+      const res = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', args)!;
+      expect(res.isError, JSON.stringify(args)).not.toBe(true);
+      expect(res.structuredContent).not.toHaveProperty('coverage');
+    }
+
+    // When captured sources ARE present, compact and full MUST fail closed with MEMORY_STORE_UNREADABLE just like Dev R10
+    for (const args of [
+      { taskId: withSourceTask.id, compact: true },
+      { taskId: withSourceTask.id, compact: false }
+    ]) {
+      const res = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', args)!;
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: { code: 'MEMORY_STORE_UNREADABLE' }
+      });
+    }
+  });
+
+  it('Finding 4 (C5 cross-task drift): never mistakes current Task B source hashes for historical memory verification', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, { 'src/rateLimiter.ts': 'export const MAX_RPS = 10;\n' });
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'Legacy Task A decision: hold MAX_RPS at 10 req/s in src/rateLimiter.ts.', [], {
+      artifacts: ['src/rateLimiter.ts']
+    });
+
+    // File changes later, BEFORE Task B captures current sources
+    fs.writeFileSync(path.join(ws, 'src/rateLimiter.ts'), 'export const MAX_RPS = 50;\n', 'utf8');
+    const ledger = new TaskLedger(ws);
+    const taskB = ledger.create({
+      goal: 'Audit rate limit setting in src/rateLimiter.ts',
+      acceptanceCriteria: ['Verify current MAX_RPS constant'],
+      sourceRefs: ['src/rateLimiter.ts'],
+      nextAction: 'Compare historical policy against current src/rateLimiter.ts.'
+    });
+
+    const brief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: taskB.id, brief: true })!
+      .structuredContent as Record<string, any>;
+
+    expect(brief.sources).toEqual(['src/rateLimiter.ts']);
+    expect(brief.staleSources).toBeUndefined();
+    expect(brief.memories).toHaveLength(1);
+    expect(brief.memories[0].evidenceOrigin).toBe('unknown_unhashed');
+    expect(brief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'evaluated_with_matches',
+      relevantReturned: true,
+      historicalEvidenceStatus: 'unknown_unhashed',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['historical_memory_origin_unverified', 'task_linked_matches_returned']
+    });
+    expect(brief.decisionsStatus).toBeUndefined();
+    expect(brief.warnings).toBeUndefined();
   });
 });

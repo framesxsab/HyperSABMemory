@@ -58,37 +58,48 @@ function crossFileAnswer(workspaceDir: string, task: TaskRecord, sources: TaskSo
   ], claims: verified.claims, relationships: verified.relationships, staleSources: [], requirements: [], answer: { text: verified.text, relationship: 'explicit_source_reference', sources: citations, limitation: verified.limitation } };
 }
 
-const HANDOFF_CATEGORY_RANK: Record<string, number> = {
+const HANDOFF_CATEGORY_RANK: Record<MemoryRecord['category'], number> = {
   decision: 0,
   bug: 1,
-  errors: 1,
   architecture: 2,
   symbol: 3,
   general: 4
 };
 
-function categoryRank(category: string): number {
-  return HANDOFF_CATEGORY_RANK[category] ?? 4;
+function briefCategoryRank(category: string): number {
+  if (category === 'errors') return 1;
+  return HANDOFF_CATEGORY_RANK[category as MemoryRecord['category']] ?? 4;
 }
 
 type TaskContextMode = 'full' | 'compact' | 'brief';
 
-interface CollectedTaskMemory {
+export type TaskLinkedMemoryEvaluation =
+  | 'evaluated_with_matches'
+  | 'evaluated_zero_matches'
+  | 'partial_retrieval'
+  | 'unavailable';
+
+export type HistoricalEvidenceStatus = 'unknown_unhashed' | 'none';
+
+export interface TaskContextCoverage {
+  scope: 'task_linked_memories_only';
+  evaluation: TaskLinkedMemoryEvaluation;
+  relevantReturned: boolean;
+  historicalEvidenceStatus: HistoricalEvidenceStatus;
+  additionalRetrievalRecommended: boolean;
+  suggestedTools?: Array<'query_evidence' | 'get_context' | 'grounded_query'>;
+  reasons: string[];
+}
+
+interface BriefCollectedMemory {
   id: string;
   category: MemoryRecord['category'];
   statement: string;
   matchedSources: string[];
   guidance?: string;
-  attribution: 'recorded_memory';
+  evidenceOrigin: 'unknown_unhashed';
   relevanceScore: number;
   relevant: boolean;
-}
-
-export interface TaskContextCoverage {
-  relevantReturned: boolean;
-  additionalRetrievalRecommended: boolean;
-  suggestedTools?: Array<'query_evidence' | 'get_context' | 'grounded_query'>;
-  reasons: string[];
 }
 
 const PATH_STOP_TERMS = new Set([
@@ -97,58 +108,118 @@ const PATH_STOP_TERMS = new Set([
   'before', 'after', 'while', 'when', 'until', 'unless', 'without', 'using', 'must', 'should', 'could', 'would',
   'stay', 'remain', 'wait', 'check', 'checks', 'all', 'any', 'every', 'each', 'other'
 ]);
-const NEGATIVE_SCOPE_CLAUSE = /\b(?:untouched|unrelated|unchanged|do not touch|do not modify)\b/i;
+
+const CLAUSE_SPLIT_RE =
+  /\s*(?:[;\n]+|(?<=\S)\.\s+(?=[A-Za-z])|(?:,\s+|\s+)(?=(?:while\s+(?:leaving|keeping)|but\s+(?:leave|keep|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|never|avoid|no\s+(?:edits?|changes?|modifications?))|without\s+(?:touching|modifying|editing|changing|altering)|rather\s+than\s+(?:touching|modifying|editing|changing)|instead\s+of\s+(?:touching|modifying|editing|changing)|and\s+(?:do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|never|avoid|leave|keep|no\s+(?:edits?|changes?|modifications?)))\b)|,\s+(?=(?:while|but|yet|rather\s+than|instead\s+of)\b))/i;
+
+const NEGATIVE_SCOPE_PATTERN =
+  /\b(?:untouched|unchanged|unrelated|as-is|off-limits|out\s+of\s+scope|(?:(?:do|must|should|can|will)\s+not|don't|mustn't|shouldn't|never|cannot)\s+(?:touch|modify|edit|change|alter)|must\s+not\s+be\s+(?:touched|modified|edited|changed|altered)|avoid\s+(?:touching|modifying|editing|changing|altering)|without\s+(?:touching|modifying|editing|changing|altering)|no\s+(?:edits?|changes?|modifications?)\s+(?:in|to)|(?:leave|keep)\s+(?:(?!\.\s|[;,\n]).){1,120}?\s+(?:untouched|unchanged|intact|as-is|alone)|(?:remain|remains|stay|stays)\s+(?:untouched|unchanged|intact|as-is))\b/i;
 
 function normalizeWordPath(word: string): string {
   return sourceKey(word.replace(/^[^/\w.]+|[.:!?]+$/g, ''));
 }
 
-function extractTaskFocusPaths(task: TaskRecord, knownSources: TaskSource[]): Set<string> {
-  const known = new Set(knownSources.map(source => sourceKey(source.path)));
-  const focus = new Set<string>();
-  const textInputs = [task.goal, task.nextAction, ...task.constraints].filter(Boolean).join(' ');
-  for (const token of textInputs.replace(/\\/g, '/').split(/[\s"'(),;]+/)) {
-    const key = normalizeWordPath(token);
-    if (key && known.has(key)) focus.add(key);
-  }
-  return focus;
+function splitScopeClauses(text: string): string[] {
+  return text
+    .split(CLAUSE_SPLIT_RE)
+    .map(part => part.trim())
+    .filter(Boolean);
 }
 
-function collectTaskMemoryAnalysis(
+function partitionBriefTaskScope(
+  task: TaskRecord,
+  knownSources: TaskSource[]
+): { positiveText: string; focusPaths: Set<string>; excludedPaths: Set<string> } {
+  const known = new Set(knownSources.map(source => sourceKey(source.path)));
+  const positiveClauses: string[] = [];
+  const negativeClauses: string[] = [];
+
+  for (const field of [task.goal, task.nextAction, ...task.constraints, ...task.acceptanceCriteria]) {
+    if (!field) continue;
+    for (const clause of splitScopeClauses(field)) {
+      if (NEGATIVE_SCOPE_PATTERN.test(clause)) {
+        negativeClauses.push(clause);
+      } else {
+        positiveClauses.push(clause);
+      }
+    }
+  }
+
+  const collectKnownPaths = (clauses: string[]): Set<string> => {
+    const matched = new Set<string>();
+    for (const token of clauses.join(' ').replace(/\\/g, '/').split(/[\s"'(),;]+/)) {
+      const key = normalizeWordPath(token);
+      if (key && known.has(key)) matched.add(key);
+    }
+    return matched;
+  };
+
+  const focusPaths = collectKnownPaths(positiveClauses);
+  const excludedPaths = collectKnownPaths(negativeClauses);
+  for (const positive of focusPaths) {
+    excludedPaths.delete(positive);
+  }
+  return {
+    positiveText: positiveClauses.join(' '),
+    focusPaths,
+    excludedPaths
+  };
+}
+
+function collectBriefTaskMemoryAnalysis(
   workspaceDir: string,
   task: TaskRecord,
   currentSources: TaskSource[],
   allKnownSources: TaskSource[]
 ): {
-  validMemories: CollectedTaskMemory[];
+  unavailableReason?: 'no_memory_store_artifacts' | 'no_task_sources_captured' | 'no_current_task_sources';
+  hasStoreArtifacts: boolean;
+  validMemories: BriefCollectedMemory[];
   workspaceActiveCount: number;
   unlinkedWorkspaceCount: number;
 } {
-  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) {
-    return { validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
+  const hasStoreArtifacts = TemporalMemoryEngine.hasStoreArtifacts(workspaceDir);
+  if (!hasStoreArtifacts) {
+    return {
+      unavailableReason: 'no_memory_store_artifacts',
+      hasStoreArtifacts: false,
+      validMemories: [],
+      workspaceActiveCount: 0,
+      unlinkedWorkspaceCount: 0
+    };
   }
+  const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
+  if (!currentMap.size) {
+    return {
+      unavailableReason: allKnownSources.length === 0 ? 'no_task_sources_captured' : 'no_current_task_sources',
+      hasStoreArtifacts: true,
+      validMemories: [],
+      workspaceActiveCount: 0,
+      unlinkedWorkspaceCount: 0
+    };
+  }
+
+  // Authoritative read required: let MemoryStoreIntegrityError propagate fail-closed.
   const active = new TemporalMemoryEngine(workspaceDir).getActive()
     .filter(record => record.source !== 'auto' && !FILE_EVENT_FACT_PATTERN.test(record.content));
   const workspaceActiveCount = active.length;
   if (!workspaceActiveCount) {
-    return { validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
+    return { hasStoreArtifacts: true, validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
   }
-  const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
+
   const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
-  const focusPaths = extractTaskFocusPaths(task, allKnownSources);
-  const positiveCriteria = task.acceptanceCriteria.filter(item => !NEGATIVE_SCOPE_CLAUSE.test(item));
-  const queryTerms = new Set(
-    tokenizeSearchQuery([task.goal, task.nextAction, ...task.constraints, ...positiveCriteria].join(' '))
-      .filter(term => !PATH_STOP_TERMS.has(term))
-  );
+  const { positiveText, focusPaths, excludedPaths } = partitionBriefTaskScope(task, allKnownSources);
+  const queryTerms = new Set(tokenizeSearchQuery(positiveText).filter(term => !PATH_STOP_TERMS.has(term)));
 
   let unlinkedWorkspaceCount = 0;
   const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
   for (const record of active) {
     const artifacts = record.artifacts ?? [];
-    const matchedSources = currentMap.size
-      ? [...new Set(artifacts.map(item => currentMap.get(sourceKey(item))).filter((item): item is string => Boolean(item)))]
-      : [];
+    const matchedSources = [...new Set(
+      artifacts
+        .map(item => currentMap.get(sourceKey(item)))
+        .filter((item): item is string => Boolean(item))
+    )];
     const touchesAnyKnown = artifacts.some(item => knownKeys.has(sourceKey(item)));
     if (!touchesAnyKnown) {
       unlinkedWorkspaceCount += 1;
@@ -156,8 +227,8 @@ function collectTaskMemoryAnalysis(
     if (!matchedSources.length) continue;
 
     const matchesFocusPath = focusPaths.size > 0 && matchedSources.some(item => focusPaths.has(sourceKey(item)));
-    // Strip path strings before counting content keyword overlap so non-focus filenames
-    // (e.g. src/escape.mjs) do not collide with unrelated domain prose (e.g. escaped quotes).
+    const onlyExcludedPaths = excludedPaths.size > 0 && matchedSources.every(item => excludedPaths.has(sourceKey(item)));
+
     let searchable = [record.content, (record.tags ?? []).join(' '), record.intent ?? '', record.errorsAndFixes ?? '', record.nextSteps ?? '']
       .filter(Boolean)
       .join(' ');
@@ -170,19 +241,23 @@ function collectTaskMemoryAnalysis(
     for (const term of new Set(tokenizeSearchText(searchable))) {
       if (queryTerms.has(term)) matchedTerms += 1;
     }
+
     const relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
-    const relevant = focusPaths.size > 0
-      ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
-      : (matchedTerms >= 1 || active.length <= 5);
+    const relevant = onlyExcludedPaths
+      ? matchedTerms >= 2
+      : focusPaths.size > 0
+        ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
+        : (matchedTerms >= 1 || active.length <= 5);
     candidates.push({ record, matchedSources, relevanceScore, relevant });
   }
 
   candidates.sort((a, b) =>
-    categoryRank(a.record.category) - categoryRank(b.record.category) ||
+    briefCategoryRank(a.record.category) - briefCategoryRank(b.record.category) ||
     b.record.timestamp.localeCompare(a.record.timestamp) ||
     a.record.id.localeCompare(b.record.id)
   );
   return {
+    hasStoreArtifacts: true,
     workspaceActiveCount,
     unlinkedWorkspaceCount,
     validMemories: candidates.map(({ record, matchedSources, relevanceScore, relevant }) => {
@@ -193,7 +268,7 @@ function collectTaskMemoryAnalysis(
         statement: record.content,
         matchedSources,
         ...(guidance && !record.content.includes(guidance) ? { guidance } : {}),
-        attribution: 'recorded_memory' as const,
+        evidenceOrigin: 'unknown_unhashed' as const,
         relevanceScore,
         relevant
       };
@@ -201,10 +276,10 @@ function collectTaskMemoryAnalysis(
   };
 }
 
+/** Exact Development R10 task memory collection preserved for compact, full, and adaptive modes. */
 function collectTaskMemories(
   workspaceDir: string,
-  currentSources: TaskSource[],
-  task?: TaskRecord
+  currentSources: TaskSource[]
 ): Array<{
   id: string;
   category: MemoryRecord['category'];
@@ -212,37 +287,34 @@ function collectTaskMemories(
   matchedSources: string[];
   attribution: 'recorded_memory';
 }> {
-  if (!currentSources.length) return [];
-  const placeholderTask: TaskRecord = task ?? {
-    id: '',
-    schemaVersion: 1,
-    goal: '',
-    constraints: [],
-    acceptanceCriteria: [],
-    sourceRefs: currentSources,
-    evidenceRefs: [],
-    decisions: [],
-    completedWork: [],
-    openIssues: [],
-    blockers: [],
-    checks: [],
-    summary: '',
-    nextAction: '',
-    revision: 0,
-    leaseGeneration: 0,
-    state: 'ready',
-    createdAt: '',
-    updatedAt: ''
-  };
-  return collectTaskMemoryAnalysis(workspaceDir, placeholderTask, currentSources, currentSources)
-    .validMemories
-    .map(({ id, category, statement, matchedSources, attribution }) => ({
-      id,
-      category,
-      statement,
-      matchedSources,
-      attribution
-    }));
+  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) {
+    return [];
+  }
+  const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
+  if (!currentMap.size) return [];
+  const active = new TemporalMemoryEngine(workspaceDir).getActive();
+  const candidates = active.flatMap(record => {
+    if (record.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(record.content)) return [];
+    const matchedSources = [...new Set(
+      (record.artifacts ?? [])
+        .map(item => currentMap.get(sourceKey(item)))
+        .filter((item): item is string => Boolean(item))
+    )];
+    if (!matchedSources.length) return [];
+    return [{ record, matchedSources }];
+  });
+  candidates.sort((a, b) =>
+    HANDOFF_CATEGORY_RANK[a.record.category] - HANDOFF_CATEGORY_RANK[b.record.category] ||
+    b.record.timestamp.localeCompare(a.record.timestamp) ||
+    a.record.id.localeCompare(b.record.id)
+  );
+  return candidates.map(({ record, matchedSources }) => ({
+    id: record.id,
+    category: record.category,
+    statement: record.content,
+    matchedSources,
+    attribution: 'recorded_memory' as const
+  }));
 }
 
 function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact: boolean | TaskContextMode = false) {
@@ -300,75 +372,112 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
   const currentTaskSources = [...context.sources, ...context.evidence]
     .filter(item => item.status === 'current')
     .map(item => ({ path: item.path, sha256: item.sha256 }));
-  const analysis = collectTaskMemoryAnalysis(workspaceDir, task, currentTaskSources, sources);
-  const candidatePool = mode === 'brief'
-    ? [...analysis.validMemories]
-        .filter(item => item.relevant)
-        .sort((a, b) => b.relevanceScore - a.relevanceScore)
-    : analysis.validMemories;
-  const toLegacyMemory = ({ id, category, statement, matchedSources, attribution }: CollectedTaskMemory) => ({
-    id, category, statement, matchedSources, attribution
-  });
-  const selectedCandidateMeta: CollectedTaskMemory[] = [];
-  for (const item of candidatePool) {
-    const legacy = toLegacyMemory(item);
-    if (
-      selectedCandidateMeta.length < 5 &&
-      TokenCompressor.estimateTokens(JSON.stringify({
-        linkedConstraints: selectedLinks,
-        relatedMemories: [...selectedCandidateMeta.map(toLegacyMemory), legacy]
-      })) <= TASK_CAPSULE_TOKEN_BUDGET
-    ) {
-      selectedCandidateMeta.push(item);
-    }
-  }
-  const selectedMemories = selectedCandidateMeta.map(toLegacyMemory);
-  const omittedLowRelevanceCount = analysis.validMemories.filter(item => !item.relevant).length;
-  const totalRelevantSourceMatched = analysis.validMemories.filter(item => item.relevant).length;
-  const returnedRelevantMemoryCount = selectedCandidateMeta.filter(item => item.relevant).length;
-  const missedRelevantMemories = totalRelevantSourceMatched - returnedRelevantMemoryCount;
-  const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
-  const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
-  const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
-  const suggestedToolsSet = new Set<'query_evidence' | 'get_context' | 'grounded_query'>();
-  const coverageReasons: string[] = [];
-  if (staleSourceItems.length > 0) {
-    coverageReasons.push('stale_or_missing_sources');
-    suggestedToolsSet.add('grounded_query');
-  }
-  if (context.conflicts.length > 0) {
-    coverageReasons.push('unresolved_conflicts');
-    suggestedToolsSet.add('grounded_query');
-  }
-  if (analysis.unlinkedWorkspaceCount > 0) {
-    coverageReasons.push('unlinked_workspace_memories_exist');
-    suggestedToolsSet.add('query_evidence');
-    suggestedToolsSet.add('get_context');
-  }
-  if (missedRelevantMemories > 0 || selectedLinks.length < validLinks.length) {
-    coverageReasons.push('relevant_items_truncated');
-    suggestedToolsSet.add('query_evidence');
-  }
-  if (selectedCandidateMeta.length > 0 && returnedRelevantMemoryCount === 0 && context.decisionEvidence.length === 0 && selectedLinks.length === 0) {
-    coverageReasons.push('returned_memories_low_relevance');
-  } else if (omittedLowRelevanceCount > 0) {
-    coverageReasons.push(relevantReturned ? 'low_relevance_source_memories_omitted' : 'checked_task_source_memories_none_relevant');
-  }
-  if (analysis.workspaceActiveCount === 0 && sources.length === 0) {
-    coverageReasons.push('no_task_sources_captured', 'no_active_workspace_memories');
-  } else if (analysis.workspaceActiveCount === 0) {
-    coverageReasons.push('no_active_workspace_memories');
-  } else if (coverageReasons.length === 0 && relevantReturned) {
-    coverageReasons.push('all_task_source_memories_returned');
-  }
-  const coverage: TaskContextCoverage = {
-    relevantReturned,
-    additionalRetrievalRecommended: suggestedToolsSet.size > 0,
-    ...(suggestedToolsSet.size ? { suggestedTools: [...suggestedToolsSet] } : {}),
-    reasons: coverageReasons
-  };
 
   if (mode === 'brief') {
+    const analysis = collectBriefTaskMemoryAnalysis(workspaceDir, task, currentTaskSources, sources);
+    const candidatePool = [...analysis.validMemories]
+      .filter(item => item.relevant)
+      .sort((a, b) => b.relevanceScore - a.relevanceScore);
+    const toBudgetShape = (item: BriefCollectedMemory) => ({
+      id: item.id,
+      category: item.category,
+      statement: item.statement,
+      matchedSources: item.matchedSources,
+      attribution: 'recorded_memory' as const
+    });
+    const selectedCandidateMeta: BriefCollectedMemory[] = [];
+    for (const item of candidatePool) {
+      if (
+        selectedCandidateMeta.length < 5 &&
+        TokenCompressor.estimateTokens(JSON.stringify({
+          linkedConstraints: selectedLinks,
+          relatedMemories: [...selectedCandidateMeta.map(toBudgetShape), toBudgetShape(item)]
+        })) <= TASK_CAPSULE_TOKEN_BUDGET
+      ) {
+        selectedCandidateMeta.push(item);
+      }
+    }
+
+    const omittedLowRelevanceCount = analysis.validMemories.filter(item => !item.relevant).length;
+    const totalRelevantSourceMatched = candidatePool.length;
+    const returnedRelevantMemoryCount = selectedCandidateMeta.length;
+    const missedRelevantMemories = totalRelevantSourceMatched - returnedRelevantMemoryCount;
+    const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
+    const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
+    const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
+    const historicalEvidenceStatus: HistoricalEvidenceStatus = selectedCandidateMeta.length > 0 ? 'unknown_unhashed' : 'none';
+
+    const suggestedToolsSet = new Set<'query_evidence' | 'get_context' | 'grounded_query'>();
+    const coverageReasons: string[] = [];
+
+    if (analysis.unavailableReason) {
+      coverageReasons.push(analysis.unavailableReason);
+      if (analysis.unavailableReason === 'no_task_sources_captured') {
+        suggestedToolsSet.add('get_context');
+        if (analysis.hasStoreArtifacts) suggestedToolsSet.add('query_evidence');
+      } else if (analysis.unavailableReason === 'no_current_task_sources') {
+        suggestedToolsSet.add('grounded_query');
+        suggestedToolsSet.add('query_evidence');
+      }
+    }
+
+    if (staleSourceItems.length > 0) {
+      coverageReasons.push('stale_or_missing_sources');
+      suggestedToolsSet.add('grounded_query');
+    }
+    if (context.conflicts.length > 0) {
+      coverageReasons.push('unresolved_conflicts');
+      suggestedToolsSet.add('grounded_query');
+    }
+    if (analysis.unlinkedWorkspaceCount > 0) {
+      coverageReasons.push('unlinked_workspace_memories_exist');
+      suggestedToolsSet.add('query_evidence');
+      suggestedToolsSet.add('get_context');
+    }
+    if (missedRelevantMemories > 0 || selectedLinks.length < validLinks.length) {
+      coverageReasons.push('relevant_items_truncated');
+      suggestedToolsSet.add('query_evidence');
+    }
+    if (historicalEvidenceStatus === 'unknown_unhashed') {
+      coverageReasons.push('historical_memory_origin_unverified');
+      suggestedToolsSet.add('grounded_query');
+    }
+    if (omittedLowRelevanceCount > 0) {
+      coverageReasons.push(
+        returnedRelevantMemoryCount > 0
+          ? 'low_relevance_source_memories_omitted'
+          : 'evaluated_task_sources_no_relevant_matches'
+      );
+    } else if (!analysis.unavailableReason && analysis.workspaceActiveCount === 0) {
+      coverageReasons.push('evaluated_task_sources_store_empty');
+    } else if (!analysis.unavailableReason && coverageReasons.length === 1 && historicalEvidenceStatus === 'unknown_unhashed') {
+      coverageReasons.push('task_linked_matches_returned');
+    }
+
+    const evaluation: TaskLinkedMemoryEvaluation = analysis.unavailableReason
+      ? 'unavailable'
+      : (
+          staleSourceItems.length > 0 ||
+          analysis.unlinkedWorkspaceCount > 0 ||
+          missedRelevantMemories > 0 ||
+          selectedLinks.length < validLinks.length ||
+          (omittedLowRelevanceCount > 0 && returnedRelevantMemoryCount > 0)
+        )
+          ? 'partial_retrieval'
+          : relevantReturned
+            ? 'evaluated_with_matches'
+            : 'evaluated_zero_matches';
+
+    const coverage: TaskContextCoverage = {
+      scope: 'task_linked_memories_only',
+      evaluation,
+      relevantReturned,
+      historicalEvidenceStatus,
+      additionalRetrievalRecommended: suggestedToolsSet.size > 0,
+      ...(suggestedToolsSet.size ? { suggestedTools: [...suggestedToolsSet] } : {}),
+      reasons: coverageReasons
+    };
+
     const staleSources = staleSourceItems.map(source => ({
       path: source.path,
       status: source.status,
@@ -384,6 +493,7 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       return {
         category: item.category,
         statement: item.statement,
+        evidenceOrigin: item.evidenceOrigin,
         ...(item.guidance ? { guidance: item.guidance } : {}),
         ...(unnamedRefs.length ? { refs: unnamedRefs } : {})
       };
@@ -441,6 +551,19 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
     };
   }
 
+  // Exact Development R10 compact and full path.
+  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources);
+  const selectedMemories: typeof validMemories = [];
+  for (const item of validMemories) {
+    if (
+      selectedMemories.length < 5 &&
+      TokenCompressor.estimateTokens(JSON.stringify({ linkedConstraints: selectedLinks, relatedMemories: [...selectedMemories, item] })) <= TASK_CAPSULE_TOKEN_BUDGET
+    ) {
+      selectedMemories.push(item);
+    }
+  }
+  const truncated = selectedLinks.length < validLinks.length || selectedMemories.length < validMemories.length;
+
   if (mode === 'compact') {
     const projectSource = (source: TaskSourceInspection) => source.status === 'current'
       ? { path: source.path, sha256: source.sha256, status: source.status }
@@ -489,7 +612,6 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       ...(context.warnings.length ? { warnings: context.warnings } : {}),
       ...(context.conflicts.length ? { conflicts: context.conflicts } : {}),
       ...(context.unsupportedAssumptions.length ? { unsupportedAssumptions: context.unsupportedAssumptions } : {}),
-      coverage,
       attribution: {
         task: 'agent_reported' as const,
         decisionEvidence: 'source_recorded' as const,
@@ -500,7 +622,7 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       limitation: 'Recorded task/memory statements are unverified; source links match text and SHA-256 only, not compliance.'
     };
   }
-  return { ...context, coverage, answerBundle: {
+  return { ...context, answerBundle: {
     recordedTask: { attribution: 'agent_reported', provenance: { path: '.hypersabmemory/tasks.json', taskId: task.id, revision: task.revision, updatedAt: task.updatedAt }, state: task.state, goal: task.goal, acceptanceCriteria: task.acceptanceCriteria, constraints: task.constraints, decisions: task.decisions, summary: task.summary || null, completedWork: task.completedWork, openIssues: task.openIssues, blockers: task.blockers, checks: task.checks, nextAction: task.nextAction || null },
     linkedConstraints: selectedLinks,
     relatedMemories: selectedMemories,
@@ -720,7 +842,7 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_context',
-    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and coverage while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot, coverage indicator, and verification warnings.',
+    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and task-linked coverage semantics while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot and verification warnings (plus explicit brief coverage semantics when brief: true).',
     inputSchema: {
       type: 'object',
       properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
@@ -908,7 +1030,7 @@ export function executeTaskTool(
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
         return result(adaptiveTaskContext(workspaceDir, task, focus ?? '',
-          current => collectTaskMemories(workspaceDir, current, task), includeExperience === true, undefined,
+          current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
           { selection }), false, true);
       }
       const mode: TaskContextMode = brief === true ? 'brief' : compact === true ? 'compact' : 'full';
