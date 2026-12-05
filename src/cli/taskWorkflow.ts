@@ -14,6 +14,13 @@ import {
 } from '../memory/taskLedger.js';
 import { inspectTaskSources, type TaskSource } from '../harness/taskSources.js';
 import {
+  buildPromotionEvidenceRefs,
+  resolveAndValidateExplicitPromotionPaths,
+  resolveScopedPromotionArtifacts,
+  validatePromotionItems,
+  type CheckpointPromotionItem
+} from '../harness/experiencePromotion.js';
+import {
   restoreTaskContext,
   type RestoredTaskContext
 } from '../harness/taskContext.js';
@@ -76,6 +83,9 @@ export interface AdaptiveContextOptions {
   selection?: TaskContextSelection;
   focus?: string;
   includeExperience?: boolean;
+  brief?: boolean;
+  includePaths?: string[];
+  excludePaths?: string[];
 }
 
 export interface ShowTaskResult {
@@ -83,7 +93,10 @@ export interface ShowTaskResult {
   shortId: string;
   context: RestoredTaskContext;
   adaptive?: Record<string, unknown>;
+  brief?: Record<string, unknown>;
 }
+
+export type { CheckpointPromotionItem };
 
 export interface CheckpointTaskWorkflowInput {
   agent?: string;
@@ -103,6 +116,7 @@ export interface CheckpointTaskWorkflowInput {
   clearBlockers?: boolean;
   replace?: boolean;
   rememberDecisions?: boolean;
+  rememberItems?: CheckpointPromotionItem[];
   /** Release the lease atomically in the same TaskLedger mutation (via checkpointAndRelease). */
   release?: boolean;
 }
@@ -113,6 +127,7 @@ export interface CheckpointTaskWorkflowResult {
   context: RestoredTaskContext;
   agentId: string;
   rememberedDecisions: string[];
+  rememberedItems?: Array<{ id: string; category: string; statement: string; artifacts: string[]; evidenceCount: number }>;
 }
 
 export interface ResumeTaskInput extends AdaptiveContextOptions {
@@ -125,6 +140,7 @@ export interface ResumeTaskResult {
   shortId: string;
   context: RestoredTaskContext;
   adaptive?: Record<string, unknown>;
+  brief?: Record<string, unknown>;
   agentId: string;
   agentIdGenerated: boolean;
   action: 'acquired' | 'renewed';
@@ -397,6 +413,12 @@ export function listTasks(workspaceDir: string, options: { all?: boolean; state?
 }
 
 function validateAdaptiveOptions(options: AdaptiveContextOptions): void {
+  if (options.brief && options.adaptive) {
+    throw new TaskWorkflowError('INVALID_INPUT', '--brief and --adaptive cannot be combined.');
+  }
+  if ((options.includePaths !== undefined || options.excludePaths !== undefined) && !options.brief) {
+    throw new TaskWorkflowError('INVALID_INPUT', '--include and --exclude require --brief.');
+  }
   if (options.selection !== undefined) {
     if (!options.adaptive) {
       throw new TaskWorkflowError('INVALID_INPUT', '--selection requires --adaptive.');
@@ -416,6 +438,29 @@ function validateAdaptiveOptions(options: AdaptiveContextOptions): void {
   if (options.includeExperience && !options.adaptive) {
     throw new TaskWorkflowError('INVALID_INPUT', '--include-experience requires --adaptive.');
   }
+}
+
+function loadBriefTaskView(
+  workspaceDir: string,
+  ledger: TaskLedger,
+  task: TaskRecord,
+  options: AdaptiveContextOptions
+): Record<string, unknown> | undefined {
+  if (!options.brief) return undefined;
+  const res = executeTaskTool(workspaceDir, ledger, 'hypersabmemory_task_context', {
+    taskId: task.id,
+    brief: true,
+    ...(options.includePaths !== undefined ? { includePaths: options.includePaths } : {}),
+    ...(options.excludePaths !== undefined ? { excludePaths: options.excludePaths } : {})
+  });
+  if (!res || res.isError) {
+    const errPayload = res?.structuredContent?.error as { code?: string; message?: string } | undefined;
+    throw new TaskWorkflowError(
+      errPayload?.code || 'BRIEF_CONTEXT_FAILED',
+      errPayload?.message || 'Failed to build brief task context.'
+    );
+  }
+  return res.structuredContent;
 }
 
 function loadAdaptiveTaskView(
@@ -452,11 +497,13 @@ export function showTask(
   const ledger = new TaskLedger(workspaceDir);
   const task = resolveTask(ledger, selector);
   const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, task, options);
+  const brief = loadBriefTaskView(workspaceDir, ledger, task, options);
   return {
     task,
     shortId: shortTaskId(task.id),
     context: restoreTaskContext(workspaceDir, task),
-    ...(adaptive ? { adaptive } : {})
+    ...(adaptive ? { adaptive } : {}),
+    ...(brief ? { brief } : {})
   };
 }
 
@@ -489,6 +536,7 @@ export function checkpointTask(
     input.checks !== undefined ||
     input.sourcePaths !== undefined ||
     input.evidencePaths !== undefined ||
+    (input.rememberItems !== undefined && input.rememberItems.length > 0) ||
     input.clearIssues === true ||
     input.clearBlockers === true ||
     input.state !== undefined ||
@@ -538,9 +586,22 @@ export function checkpointTask(
     }
   }
 
+  let validatedItems: CheckpointPromotionItem[] | undefined;
+  if (input.rememberItems !== undefined) {
+    try {
+      validatedItems = validatePromotionItems(input.rememberItems, 'rememberItems');
+    } catch (err) {
+      throw new TaskWorkflowError(
+        'INVALID_INPUT',
+        err instanceof Error ? err.message : String(err),
+        { taskId: current.id, shortId }
+      );
+    }
+  }
+
   const cleanedDecisionsToPromote = (input.decisions ?? []).map((item) => item.trim()).filter(Boolean);
-  if (input.rememberDecisions) {
-    if (cleanedDecisionsToPromote.length === 0) {
+  if (input.rememberDecisions || validatedItems?.length) {
+    if (input.rememberDecisions && cleanedDecisionsToPromote.length === 0) {
       throw new TaskWorkflowError(
         'INVALID_INPUT',
         '--remember-decisions requires at least one non-empty --decision entry.',
@@ -559,6 +620,62 @@ export function checkpointTask(
           `Cannot promote decisions to durable memory while pinned source(s) are stale (${staleForPromotion.join(', ')}); re-read and re-pin them with --source before using --remember-decisions.`,
           { taskId: current.id, shortId, stalePaths: staleForPromotion }
         );
+      }
+    }
+    if (validatedItems?.length) {
+      const normKey = (p: string) => {
+        const clean = p.replace(/\\/g, '/').replace(/^\.\//, '');
+        return process.platform === 'win32' ? clean.toLowerCase() : clean;
+      };
+      const projectedKeys = new Set<string>([
+        ...(replace ? [] : [...current.sourceRefs.map((r) => normKey(r.path)), ...current.evidenceRefs.map((r) => normKey(r.path))]),
+        ...(input.sourcePaths ?? []).map(normKey),
+        ...(input.evidencePaths ?? []).map(normKey)
+      ]);
+      const targetSupersedeIds = validatedItems.flatMap((item) => item.supersedesIds ?? []);
+      const preMemoryMap = targetSupersedeIds.length
+        ? new Map(new TemporalMemoryEngine(workspaceDir).getAll().map((rec) => [rec.id, rec]))
+        : undefined;
+      for (const item of validatedItems) {
+        for (const p of item.evidencePaths ?? []) {
+          if (!projectedKeys.has(normKey(p))) {
+            throw new TaskWorkflowError(
+              'INVALID_INPUT',
+              `rememberItems evidencePath "${p}" must match a captured current task source or evidence reference.`,
+              { taskId: current.id, shortId, uncapturedPath: p }
+            );
+          }
+        }
+        for (const sid of item.supersedesIds ?? []) {
+          const target = preMemoryMap?.get(sid);
+          if (!target || (target.status ?? 'active') !== 'active') {
+            throw new TaskWorkflowError(
+              'INVALID_INPUT',
+              `rememberItems supersedesIds target "${sid}" must reference an active existing memory ID.`,
+              { taskId: current.id, shortId, targetId: sid }
+            );
+          }
+        }
+      }
+      const existingByKey = new Map<string, TaskSource>();
+      for (const ref of [...current.evidenceRefs, ...current.sourceRefs]) {
+        existingByKey.set(normKey(ref.path), ref);
+      }
+      const unrefreshedExplicit = validatedItems
+        .flatMap((item) => item.evidencePaths ?? [])
+        .map((p) => existingByKey.get(normKey(p)))
+        .filter((ref): ref is TaskSource => Boolean(ref));
+      if (unrefreshedExplicit.length > 0) {
+        const inspected = inspectTaskSources(workspaceDir, unrefreshedExplicit);
+        const rePinned = new Set([...(input.sourcePaths ?? []), ...(input.evidencePaths ?? [])].map(normKey));
+        const staleExplicit = inspected.filter((s) => s.status !== 'current' && !rePinned.has(normKey(s.path))).map((s) => s.path);
+        if (staleExplicit.length > 0) {
+          throw new TaskWorkflowError(
+            'STALE_SOURCES_FOR_PROMOTION',
+            `Cannot promote scoped item while supporting file(s) are stale (${staleExplicit.join(', ')}); re-read and re-pin them first.`,
+            { taskId: current.id, shortId, stalePaths: staleExplicit }
+          );
+        }
       }
     }
   }
@@ -601,32 +718,81 @@ export function checkpointTask(
 
   const postContext = restoreTaskContext(workspaceDir, updated);
   const rememberedDecisions: string[] = [];
-  if (input.rememberDecisions && cleanedDecisionsToPromote.length > 0) {
+  const rememberedItems: Array<{ id: string; category: string; statement: string; artifacts: string[]; evidenceCount: number }> = [];
+  if ((input.rememberDecisions && cleanedDecisionsToPromote.length > 0) || validatedItems?.length) {
     const memory = new TemporalMemoryEngine(workspaceDir);
-    const artifactPaths = [
-      ...new Set([
-        ...updated.evidenceRefs.map((ref) => ref.path),
-        ...updated.sourceRefs.map((ref) => ref.path)
-      ])
-    ];
+    const totalExpected =
+      (input.rememberDecisions ? cleanedDecisionsToPromote.length : 0) + (validatedItems?.length ?? 0);
+    const capturedAt = new Date().toISOString();
     try {
-      for (const cleaned of cleanedDecisionsToPromote) {
-        memory.remember(
-          'decision',
-          cleaned,
-          ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
-          {
-            intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
-            ...(artifactPaths.length > 0 ? { artifacts: artifactPaths.slice(0, 8) } : {}),
-            ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+      if (input.rememberDecisions) {
+        for (const cleaned of cleanedDecisionsToPromote) {
+          const scopedArtifacts = resolveScopedPromotionArtifacts(cleaned, updated, postContext);
+          const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+          memory.remember(
+            'decision',
+            cleaned,
+            ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
+            {
+              intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
+              ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+              ...(evidence.length > 0 ? { evidence } : {}),
+              ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+            }
+          );
+          rememberedDecisions.push(cleaned);
+        }
+      }
+      for (const item of validatedItems ?? []) {
+        let scopedArtifacts: string[];
+        if (item.evidencePaths?.length) {
+          const check = resolveAndValidateExplicitPromotionPaths(item.evidencePaths, postContext);
+          if (check.uncapturedPaths.length > 0 || check.stalePaths.length > 0) {
+            throw new TaskWorkflowError(
+              check.stalePaths.length > 0 ? 'STALE_SOURCES_FOR_PROMOTION' : 'INVALID_INPUT',
+              `Scoped promotion item "${item.statement}" failed validation (${[...check.uncapturedPaths, ...check.stalePaths].join(', ')}).`,
+              { taskId: updated.id, shortId, uncapturedPaths: check.uncapturedPaths, stalePaths: check.stalePaths }
+            );
           }
-        );
-        rememberedDecisions.push(cleaned);
+          scopedArtifacts = check.resolvedPaths;
+        } else {
+          scopedArtifacts = resolveScopedPromotionArtifacts(item.statement, updated, postContext, item.errorsAndFixes);
+        }
+        const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+        const category = item.category ?? 'decision';
+        const isFailure = category === 'bug' || Boolean(item.errorsAndFixes);
+        const tags = [
+          ...new Set([
+            'agent-reported',
+            isFailure ? 'rejected-approach' : 'task-decision',
+            shortId,
+            `agent:${agentId}`,
+            ...(item.tags ?? [])
+          ])
+        ];
+        const saved = memory.remember(category, item.statement, tags, {
+          ...(item.rationale
+            ? { intent: item.rationale }
+            : { intent: `Agent-reported experience by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}` }),
+          ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+          ...(evidence.length > 0 ? { evidence } : {}),
+          ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
+          ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
+          ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
+          ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+        });
+        rememberedItems.push({
+          id: saved.id,
+          category: saved.category,
+          statement: saved.content,
+          artifacts: saved.artifacts ?? [],
+          evidenceCount: saved.evidence?.length ?? 0
+        });
       }
     } catch (error) {
       throw new TaskWorkflowError(
         'PARTIAL_DECISION_PROMOTION',
-        `Task ${shortId} persisted at r${updated.revision}, but durable memory promotion failed after ${rememberedDecisions.length}/${cleanedDecisionsToPromote.length} decision(s): ${error instanceof Error ? error.message : String(error)}`,
+        `Task ${shortId} persisted at r${updated.revision}, but durable memory promotion failed after ${rememberedDecisions.length + rememberedItems.length}/${totalExpected} item(s): ${error instanceof Error ? error.message : String(error)}`,
         {
           taskId: updated.id,
           shortId,
@@ -634,6 +800,7 @@ export function checkpointTask(
           promotedCount: rememberedDecisions.length,
           totalDecisions: cleanedDecisionsToPromote.length,
           rememberedDecisions,
+          ...(rememberedItems.length ? { rememberedItems } : {}),
           recovery: `Task ${shortId} is saved at r${updated.revision}; inspect active memories via \`hypersabmemory list\` or \`hypersabmemory://context-block\` and run \`hypersabmemory remember\` only for unpromoted decisions.`
         }
       );
@@ -645,7 +812,8 @@ export function checkpointTask(
     shortId,
     context: postContext,
     agentId,
-    rememberedDecisions
+    rememberedDecisions,
+    ...(rememberedItems.length ? { rememberedItems } : {})
   };
 }
 
@@ -675,12 +843,14 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
       });
 
   const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, updated, input);
+  const brief = loadBriefTaskView(workspaceDir, ledger, updated, input);
 
   return {
     task: updated,
     shortId: shortTaskId(updated.id),
     context: restoreTaskContext(workspaceDir, updated),
     ...(adaptive ? { adaptive } : {}),
+    ...(brief ? { brief } : {}),
     agentId,
     agentIdGenerated: identity.generated,
     action: isSameOwnerActive ? 'renewed' : 'acquired',

@@ -9,6 +9,7 @@ import {
   applyWorkspaceSourcePolicy,
   isProtectedMemoryFilePath
 } from '../harness/safeWorkspaceSource.js';
+import { normalizeMemoryEvidenceInput } from '../harness/memoryEvidence.js';
 import { buildContextBlock } from './contextBlock.js';
 import {
   type MemoryStoreStateClassification,
@@ -40,6 +41,15 @@ const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 export interface LineSpan {
   start: number;
   end: number;
+}
+
+export interface InvalidationHistoryEntry {
+  record: MemoryRecord;
+  status: 'forgotten' | 'superseded';
+  invalidAt?: string;
+  supersededBy?: string;
+  invalidationReason?: string;
+  replacedBy?: MemoryRecord;
 }
 
 export type MalformedProjectionReason =
@@ -349,9 +359,11 @@ export function sanitizeWorkspaceMarkdownSource(workspaceDir: string, sourcePath
 }
 
 export class TemporalMemoryEngine {
+  private workspaceDir: string;
   private store: SqliteStore;
 
   constructor(workspaceDir: string = '.') {
+    this.workspaceDir = workspaceDir;
     const memoryDir = path.join(workspaceDir, '.hypersabmemory');
     this.store = new SqliteStore(memoryDir, true);
   }
@@ -365,11 +377,24 @@ export class TemporalMemoryEngine {
     content: string,
     tags: string[] = [],
     structured?: StructuredMemory,
-    _options?: { syncMemoryFile?: boolean }
+    options?: { syncMemoryFile?: boolean; exactDedupeOnly?: boolean }
   ): MemoryRecord {
     if (!content || !content.trim()) {
       throw new Error('content must be a non-empty string');
     }
+    const normalizedEvidence = structured?.evidence !== undefined
+      ? normalizeMemoryEvidenceInput(this.workspaceDir, structured.evidence)
+      : undefined;
+    if (structured?.supersedesIds !== undefined) {
+      if (!Array.isArray(structured.supersedesIds) || structured.supersedesIds.some((item) => typeof item !== 'string' || !item.trim())) {
+        throw new Error('supersedesIds must be an array of non-empty memory ID strings');
+      }
+    }
+    const explicitIds = structured?.supersedesIds?.length
+      ? [...new Set(structured.supersedesIds.map((item) => item.trim()))]
+      : undefined;
+    const useExactOnly = Boolean(options?.exactDedupeOnly || explicitIds?.length);
+    const reason = structured?.invalidationReason?.trim();
     const id = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     return this.store.setAndSupersede({
       id,
@@ -379,13 +404,93 @@ export class TemporalMemoryEngine {
       status: 'active',
       ...(structured?.intent ? { intent: structured.intent } : {}),
       ...(structured?.artifacts?.length ? { artifacts: structured.artifacts } : {}),
+      ...(normalizedEvidence?.length ? { evidence: normalizedEvidence } : {}),
       ...(structured?.errorsAndFixes ? { errorsAndFixes: structured.errorsAndFixes } : {}),
       ...(structured?.nextSteps ? { nextSteps: structured.nextSteps } : {})
-    }, (existing, incoming) =>
-      existing.category === incoming.category &&
-      !(existing.tags ?? []).includes(SEED_TAG) &&
-      this.isDuplicateOrContradiction(existing.content, incoming.content)
+    }, (existing, incoming) => this.shouldAutoSupersede(existing, incoming, useExactOnly), {
+      ...(explicitIds?.length ? { explicitSupersedeIds: explicitIds } : {}),
+      ...(reason ? { invalidationReason: reason } : {})
+    });
+  }
+
+  /**
+   * Explicitly replace one or more outdated active decisions/records with an acknowledged
+   * successor, atomically superseding target IDs and preserving full invalidation history.
+   */
+  public supersedeDecision(
+    targetIds: string | string[],
+    replacement: {
+      category?: MemoryRecord['category'];
+      content: string;
+      tags?: string[];
+      structured?: Omit<StructuredMemory, 'supersedesIds' | 'invalidationReason'>;
+      reason?: string;
+    }
+  ): MemoryRecord {
+    const ids = (Array.isArray(targetIds) ? targetIds : [targetIds]).map((id) => id.trim()).filter(Boolean);
+    if (!ids.length) {
+      throw new Error('supersedeDecision requires at least one target memory ID');
+    }
+    return this.remember(
+      replacement.category ?? 'decision',
+      replacement.content,
+      replacement.tags ?? [],
+      {
+        ...(replacement.structured ?? {}),
+        supersedesIds: ids,
+        ...(replacement.reason ? { invalidationReason: replacement.reason } : {})
+      }
     );
+  }
+
+  /**
+   * Returns preserved invalidation history (`superseded` and `forgotten` records with replacement links).
+   * When `recordId` is provided, follows the replacement chain originating from or reaching `recordId`.
+   */
+  public getInvalidationHistory(recordId?: string): InvalidationHistoryEntry[] {
+    const all = this.store.getAll();
+    const byId = new Map(all.map((rec) => [rec.id, rec]));
+    const resolveSupersededBy = (rec: MemoryRecord): string | undefined => {
+      if (rec.supersededBy) return rec.supersededBy;
+      const tag = rec.tags?.find((item) => item.startsWith('superseded-by:'));
+      return tag ? tag.slice('superseded-by:'.length) : undefined;
+    };
+    const toEntry = (rec: MemoryRecord): InvalidationHistoryEntry => {
+      const supersededBy = rec.status === 'superseded' ? resolveSupersededBy(rec) : undefined;
+      return {
+        record: rec,
+        status: rec.status as 'forgotten' | 'superseded',
+        ...(rec.invalidAt ? { invalidAt: rec.invalidAt } : {}),
+        ...(supersededBy ? { supersededBy, ...(byId.get(supersededBy) ? { replacedBy: byId.get(supersededBy) } : {}) } : {}),
+        ...(rec.invalidationReason ? { invalidationReason: rec.invalidationReason } : {})
+      };
+    };
+
+    if (!recordId) {
+      return all
+        .filter((rec) => rec.status === 'superseded' || rec.status === 'forgotten')
+        .map(toEntry);
+    }
+
+    const visited = new Set<string>();
+    const chain: InvalidationHistoryEntry[] = [];
+    const queue = [recordId];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const rec = byId.get(id);
+      if (!rec) continue;
+      if (rec.status === 'superseded' || rec.status === 'forgotten') {
+        chain.push(toEntry(rec));
+      }
+      const nextId = rec.status === 'superseded' ? resolveSupersededBy(rec) : undefined;
+      if (nextId && !visited.has(nextId)) queue.push(nextId);
+      for (const prevId of rec.supersedesIds ?? (rec.supersedes ? [rec.supersedes] : [])) {
+        if (!visited.has(prevId)) queue.push(prevId);
+      }
+    }
+    return chain;
   }
 
   public forget(id: string): MemoryRecord | undefined {
@@ -502,6 +607,54 @@ export class TemporalMemoryEngine {
 
   public getContextBlock(): string {
     return this.getContextSnapshot().contextBlock;
+  }
+
+  private shouldAutoSupersede(existing: MemoryRecord, incoming: MemoryRecord, exactOnly: boolean): boolean {
+    if (existing.category !== incoming.category) return false;
+    if ((existing.tags ?? []).includes(SEED_TAG)) return false;
+
+    const normField = (value?: string) => (value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const exactContent = normField(existing.content) === normField(incoming.content);
+    if (exactOnly ? !exactContent : !this.isDuplicateOrContradiction(existing.content, incoming.content)) {
+      return false;
+    }
+
+    // Preserve materially distinct creation-time evidence digests/paths unless replaced explicitly.
+    const normEvidence = (refs?: MemoryRecord['evidence']) =>
+      (refs ?? [])
+        .map((ref) => `${ref.path.replace(/\\/g, '/').toLowerCase()}\0${ref.sha256.toLowerCase()}`)
+        .sort()
+        .join('\n');
+    if (normEvidence(existing.evidence) !== normEvidence(incoming.evidence)) {
+      return false;
+    }
+
+    const normArtifacts = (items?: string[]) =>
+      [...(items ?? [])].map((item) => item.replace(/\\/g, '/').trim().toLowerCase()).sort().join('\0');
+
+    if (exactContent) {
+      if (
+        normField(existing.nextSteps) !== normField(incoming.nextSteps) ||
+        normField(existing.errorsAndFixes) !== normField(incoming.errorsAndFixes) ||
+        normField(existing.intent) !== normField(incoming.intent) ||
+        normArtifacts(existing.artifacts) !== normArtifacts(incoming.artifacts)
+      ) {
+        return false;
+      }
+    } else {
+      const incNext = normField(incoming.nextSteps);
+      const incErr = normField(incoming.errorsAndFixes);
+      const incIntent = normField(incoming.intent);
+      if (
+        (incNext && incNext !== normField(existing.nextSteps)) ||
+        (incErr && incErr !== normField(existing.errorsAndFixes)) ||
+        (incIntent && incIntent !== normField(existing.intent))
+      ) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   private isDuplicateOrContradiction(existing: string, incoming: string): boolean {

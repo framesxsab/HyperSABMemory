@@ -95,6 +95,48 @@ function printFreshnessAndWarnings(
   }
 }
 
+function printBriefView(brief: Record<string, unknown> | undefined): void {
+  if (!brief) return;
+  console.log(picocolors.cyan('\n  --- Brief Continuation View (read-only, unverified) ---'));
+  const coverage = brief.coverage as {
+    scopeMode?: string;
+    evaluation?: string;
+    historicalEvidenceStatus?: string;
+    additionalRetrievalRecommended?: boolean;
+    suggestedTools?: string[];
+    reasons?: string[];
+  } | undefined;
+  if (coverage) {
+    console.log(
+      `  Coverage: scope=${coverage.scopeMode ?? 'unknown'} eval=${coverage.evaluation ?? 'unknown'} ` +
+      `history=${coverage.historicalEvidenceStatus ?? 'none'} followUp=${coverage.additionalRetrievalRecommended ? (coverage.suggestedTools?.join(',') || 'yes') : 'none'}`
+    );
+    if (coverage.reasons?.length) {
+      console.log(picocolors.gray(`  Reasons: ${coverage.reasons.join(', ')}`));
+    }
+  }
+  const memories = Array.isArray(brief.memories)
+    ? brief.memories as Array<{
+        category?: string;
+        statement?: string;
+        evidenceOrigin?: string;
+        evidenceState?: string;
+        rationale?: string;
+        guidance?: string;
+        supersedesIds?: string[];
+      }>
+    : [];
+  if (memories.length > 0) {
+    console.log(picocolors.cyan('  Scoped Memories:'));
+    for (const mem of memories) {
+      const sup = mem.supersedesIds?.length ? ` supersedes=[${mem.supersedesIds.join(',')}]` : '';
+      console.log(`    - [${mem.category ?? 'general'} | ${mem.evidenceState ?? 'unknown'}]${sup} ${mem.statement ?? ''}`);
+      if (mem.rationale) console.log(picocolors.gray(`      rationale: ${mem.rationale}`));
+      if (mem.guidance) console.log(picocolors.yellow(`      guidance: ${mem.guidance}`));
+    }
+  }
+}
+
 function printAdaptiveView(adaptive: Record<string, unknown> | undefined): void {
   if (!adaptive) return;
   console.log(picocolors.cyan('\n  --- Adaptive Context (opt-in) ---'));
@@ -286,6 +328,9 @@ export function registerTaskCommands(program: Command): void {
     .description('Inspect task details, lease status, source freshness, and warnings (read-only)')
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
     .option('--capsule', 'Include full compact task capsule text', false)
+    .option('--brief', 'Include lean read-only continuation view with historical freshness and scoped experience', false)
+    .option('--include <path>', 'Explicit retrieval include path with --brief (repeatable)', collect, [])
+    .option('--exclude <path>', 'Explicit retrieval exclude path with --brief (repeatable)', collect, [])
     .option('--adaptive', 'Include opt-in adaptive ranked context projection (read-only)', false)
     .option('--selection <mode>', 'Context selection mode with --adaptive: lightweight | git')
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
@@ -293,6 +338,9 @@ export function registerTaskCommands(program: Command): void {
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       capsule?: boolean;
+      brief?: boolean;
+      include: string[];
+      exclude: string[];
       adaptive?: boolean;
       selection?: string;
       focus?: string;
@@ -301,6 +349,9 @@ export function registerTaskCommands(program: Command): void {
     }) => {
       try {
         const result = showTask(process.cwd(), id, {
+          brief: options.brief === true,
+          ...(options.include.length ? { includePaths: options.include } : {}),
+          ...(options.exclude.length ? { excludePaths: options.exclude } : {}),
           adaptive: options.adaptive === true,
           selection: options.selection as TaskContextSelection | undefined,
           focus: options.focus,
@@ -328,6 +379,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.cyan('\n  --- Capsule ---'));
           console.log(c.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
         }
+        printBriefView(result.brief);
         printAdaptiveView(result.adaptive);
         console.log('');
       } catch (err) {
@@ -432,6 +484,9 @@ export function registerTaskCommands(program: Command): void {
         if (result.rememberedDecisions.length > 0) {
           console.log(picocolors.gray(`  Remembered ${result.rememberedDecisions.length} decision(s) in authoritative memory store`));
         }
+        if (result.rememberedItems?.length) {
+          console.log(picocolors.gray(`  Promoted ${result.rememberedItems.length} scoped item(s) with creation-time evidence`));
+        }
         printFreshnessAndWarnings([], [], result.context.warnings);
       } catch (err) {
         handleFailure(err, id, options.json);
@@ -445,6 +500,9 @@ export function registerTaskCommands(program: Command): void {
     .option('--agent <id>', 'Agent ID claiming/renewing the task (defaults to HYPERSABMEMORY_AGENT or a unique session ID)')
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--capsule', 'Print compact capsule text on resume', false)
+    .option('--brief', 'Include lean read-only continuation view with historical freshness and scoped experience', false)
+    .option('--include <path>', 'Explicit retrieval include path with --brief (repeatable)', collect, [])
+    .option('--exclude <path>', 'Explicit retrieval exclude path with --brief (repeatable)', collect, [])
     .option('--adaptive', 'Include opt-in adaptive ranked context projection', false)
     .option('--selection <mode>', 'Context selection mode with --adaptive: lightweight | git')
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
@@ -454,6 +512,9 @@ export function registerTaskCommands(program: Command): void {
       agent?: string;
       lease: string;
       capsule?: boolean;
+      brief?: boolean;
+      include: string[];
+      exclude: string[];
       adaptive?: boolean;
       selection?: string;
       focus?: string;
@@ -465,6 +526,9 @@ export function registerTaskCommands(program: Command): void {
         const result = resumeTask(process.cwd(), id, {
           agent: options.agent,
           leaseMinutes,
+          brief: options.brief === true,
+          ...(options.include.length ? { includePaths: options.include } : {}),
+          ...(options.exclude.length ? { excludePaths: options.exclude } : {}),
           adaptive: options.adaptive === true,
           selection: options.selection as TaskContextSelection | undefined,
           focus: options.focus,
@@ -487,6 +551,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.cyan('\n  --- Capsule ---'));
           console.log(result.context.capsule.split('\n').map((line) => `  ${line}`).join('\n'));
         }
+        printBriefView(result.brief);
         printAdaptiveView(result.adaptive);
       } catch (err) {
         handleFailure(err, id, options.json);

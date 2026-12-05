@@ -132,6 +132,16 @@ function resolveSource(
   return { absolute, relative: path.relative(root, absolute).split(path.sep).join('/') };
 }
 
+/** Validate and normalize a single workspace-relative path without reading file bytes. */
+export function normalizeWorkspaceSourcePath(
+  workspaceDir: string,
+  sourcePath: string,
+  parentRealCache?: Map<string, string>
+): string {
+  const root = fs.realpathSync.native(workspaceDir);
+  return resolveSource(workspaceDir, sourcePath, root, parentRealCache).relative;
+}
+
 const EXPERIENCE_FILE = /^\.hypersabmemory\/experience\/task_[a-f0-9-]+\.json$/i;
 const MAX_EXPERIENCE_BYTES = 4096;
 

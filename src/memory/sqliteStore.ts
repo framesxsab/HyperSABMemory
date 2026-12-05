@@ -35,11 +35,23 @@ import {
 
 export type MemoryStatus = 'active' | 'forgotten' | 'superseded';
 
+export type MemoryEvidenceOrigin = 'task_source' | 'task_evidence' | 'workspace_capture' | 'caller_pinned';
+
+export interface MemoryEvidenceRef {
+  path: string;
+  sha256: string;
+  capturedAt: string;
+  sourceKind?: MemoryEvidenceOrigin;
+}
+
 export interface StructuredMemory {
   intent?: string;
   artifacts?: string[];
+  evidence?: MemoryEvidenceRef[];
   errorsAndFixes?: string;
   nextSteps?: string;
+  supersedesIds?: string[];
+  invalidationReason?: string;
 }
 
 export interface MemoryRecord extends StructuredMemory {
@@ -51,6 +63,7 @@ export interface MemoryRecord extends StructuredMemory {
   status?: MemoryStatus;
   invalidAt?: string;
   supersedes?: string;
+  supersededBy?: string;
   source?: 'seed' | 'auto' | 'user';
 }
 
@@ -187,10 +200,73 @@ function isValidPendingMarker(parsed: unknown): parsed is PendingSupersessionMar
   return true;
 }
 
+const VALID_EVIDENCE_ORIGINS = new Set<MemoryEvidenceOrigin>([
+  'task_source',
+  'task_evidence',
+  'workspace_capture',
+  'caller_pinned'
+]);
+
+function isValidMemoryEvidenceRef(parsed: unknown): parsed is MemoryEvidenceRef {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const ref = parsed as Partial<MemoryEvidenceRef>;
+  if (typeof ref.path !== 'string' || !ref.path.trim() || ref.path.includes('\0')) return false;
+  if (typeof ref.sha256 !== 'string' || (ref.sha256 !== '' && !SHA256_HEX_RE.test(ref.sha256))) return false;
+  if (typeof ref.capturedAt !== 'string' || !ref.capturedAt.trim() || Number.isNaN(Date.parse(ref.capturedAt))) return false;
+  if (ref.sourceKind !== undefined && !VALID_EVIDENCE_ORIGINS.has(ref.sourceKind)) return false;
+  return true;
+}
+
+function assertValidMemoryRecordWrite(record: Partial<MemoryRecord>): void {
+  if (typeof record.id !== 'string' || !record.id.trim()) {
+    throw new Error('Memory record id must be a non-empty string');
+  }
+  if (typeof record.content !== 'string') {
+    throw new Error('Memory record content must be a string');
+  }
+  if (record.evidence !== undefined) {
+    if (!Array.isArray(record.evidence)) {
+      throw new Error('Memory record evidence must be an array of MemoryEvidenceRef objects');
+    }
+    for (const ref of record.evidence) {
+      if (!isValidMemoryEvidenceRef(ref)) {
+        throw new Error(`Invalid MemoryEvidenceRef on record "${record.id}": check path, 64-char hex/empty sha256, capturedAt, and sourceKind`);
+      }
+    }
+  }
+  if (record.supersedesIds !== undefined) {
+    if (!Array.isArray(record.supersedesIds) || record.supersedesIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error(`Invalid supersedesIds on record "${record.id}": must be an array of non-empty strings`);
+    }
+  }
+  if (record.invalidationReason !== undefined && typeof record.invalidationReason !== 'string') {
+    throw new Error(`Invalid invalidationReason on record "${record.id}": must be a string`);
+  }
+}
+
 function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   const candidate = parsed as Partial<MemoryRecord>;
-  return typeof candidate.id === 'string' && candidate.id.length > 0 && typeof candidate.content === 'string';
+  if (typeof candidate.id !== 'string' || candidate.id.length === 0 || typeof candidate.content !== 'string') {
+    return false;
+  }
+  if (candidate.evidence !== undefined) {
+    if (!Array.isArray(candidate.evidence) || !candidate.evidence.every(isValidMemoryEvidenceRef)) {
+      return false;
+    }
+  }
+  if (candidate.supersedesIds !== undefined) {
+    if (!Array.isArray(candidate.supersedesIds) || candidate.supersedesIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      return false;
+    }
+  }
+  if (candidate.supersededBy !== undefined && typeof candidate.supersededBy !== 'string') {
+    return false;
+  }
+  if (candidate.invalidationReason !== undefined && typeof candidate.invalidationReason !== 'string') {
+    return false;
+  }
+  return true;
 }
 
 type StoreCandidateInspection =
@@ -1446,6 +1522,7 @@ export class SqliteStore {
   }
 
   public set(record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string }): MemoryRecord {
+    assertValidMemoryRecordWrite(record);
     return withFileLock(this.lockPath, () => {
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
@@ -1460,16 +1537,17 @@ export class SqliteStore {
   }
 
   private applySetUnderLock(record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string }): MemoryRecord {
-    const fullRecord: MemoryRecord = {
+    assertValidMemoryRecordWrite(record);
+    const fullRecord: MemoryRecord = this.cloneRecord({
       ...record,
       status: record.status ?? 'active',
       timestamp: record.timestamp ?? new Date().toISOString()
-    };
+    });
     const nextRecords = new Map(this.memoryMap);
     nextRecords.set(fullRecord.id, fullRecord);
     this.writeRecords(nextRecords.values());
     this.memoryMap = nextRecords;
-    return fullRecord;
+    return this.cloneRecord(fullRecord);
   }
 
   private applyForgetPrimaryUnderLock(record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string }): MemoryRecord {
@@ -1494,16 +1572,59 @@ export class SqliteStore {
   /** Persist a new fact and all matching supersedes as one locked, crash-recoverable update. */
   public setAndSupersede(
     record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string },
-    shouldSupersede: (existing: MemoryRecord, incoming: MemoryRecord) => boolean
+    shouldSupersede: (existing: MemoryRecord, incoming: MemoryRecord) => boolean,
+    options?: { explicitSupersedeIds?: string[]; invalidationReason?: string }
   ): MemoryRecord {
+    assertValidMemoryRecordWrite(record);
     return withFileLock(this.lockPath, () => {
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
-      const incoming: MemoryRecord = {
+
+      const dedupedExplicitIds: string[] = [];
+      if (options?.explicitSupersedeIds?.length) {
+        const seenExplicit = new Set<string>();
+        for (const rawId of options.explicitSupersedeIds) {
+          if (typeof rawId !== 'string' || !rawId.trim()) {
+            throw new Error('supersedesIds entries must be non-empty strings');
+          }
+          const targetId = rawId.trim();
+          if (targetId === record.id) {
+            throw new Error(`Memory record "${record.id}" cannot supersede itself`);
+          }
+          if (seenExplicit.has(targetId)) continue;
+          seenExplicit.add(targetId);
+
+          const target = this.memoryMap.get(targetId);
+          if (!target) {
+            throw new Error(`Cannot supersede non-existent memory ID "${targetId}"`);
+          }
+          if (target.status === 'forgotten') {
+            throw new Error(`Cannot supersede forgotten memory ID "${targetId}"`);
+          }
+          if (target.status === 'superseded') {
+            const byTag = target.tags?.find((t) => t.startsWith('superseded-by:'))?.slice('superseded-by:'.length);
+            const priorBy = target.supersededBy ?? byTag;
+            throw new Error(
+              `Memory ID "${targetId}" is already superseded${priorBy ? ` by "${priorBy}"` : ''}; supersede the active replacement instead`
+            );
+          }
+          dedupedExplicitIds.push(targetId);
+        }
+      }
+      const explicitTargetSet = new Set(dedupedExplicitIds);
+      const reason = options?.invalidationReason?.trim();
+
+      const incoming: MemoryRecord = this.cloneRecord({
         ...record,
+        ...(dedupedExplicitIds.length > 0
+          ? {
+              supersedes: dedupedExplicitIds[0],
+              supersedesIds: dedupedExplicitIds
+            }
+          : {}),
         status: record.status ?? 'active',
         timestamp: record.timestamp ?? new Date().toISOString()
-      };
+      });
       const nextRecords = new Map(this.memoryMap);
       nextRecords.set(incoming.id, incoming);
       const invalidAt = new Date().toISOString();
@@ -1513,14 +1634,20 @@ export class SqliteStore {
         if (
           existing.id === incoming.id ||
           (existing.status ?? 'active') !== 'active' ||
-          !shouldSupersede(existing, incoming)
+          (!explicitTargetSet.has(existing.id) && !shouldSupersede(existing, incoming))
         ) continue;
 
+        const supersededByTag = `superseded-by:${incoming.id}`;
+        const nextTags = existing.tags?.includes(supersededByTag)
+          ? [...existing.tags]
+          : [...(existing.tags ?? []), supersededByTag];
         nextRecords.set(existing.id, {
           ...existing,
           status: 'superseded',
           invalidAt,
-          tags: [...(existing.tags ?? []), `superseded-by:${incoming.id}`]
+          supersededBy: incoming.id,
+          ...(reason ? { invalidationReason: reason } : {}),
+          tags: nextTags
         });
         supersededEntries.push({
           id: existing.id,
@@ -1535,11 +1662,11 @@ export class SqliteStore {
         this.writePrimary(nextRecords.values());
         this.updateBackup();
         this.memoryMap = nextRecords;
-        return incoming;
+        return this.cloneRecord(incoming);
       }
 
       this.commitSupersessionUnderLock('setAndSupersede', nextRecords, supersededEntries, invalidAt);
-      return incoming;
+      return this.cloneRecord(incoming);
     });
   }
 
@@ -1547,7 +1674,9 @@ export class SqliteStore {
     return {
       ...rec,
       ...(rec.tags !== undefined ? { tags: [...rec.tags] } : {}),
-      ...(rec.artifacts !== undefined ? { artifacts: [...rec.artifacts] } : {})
+      ...(rec.artifacts !== undefined ? { artifacts: [...rec.artifacts] } : {}),
+      ...(rec.evidence !== undefined ? { evidence: rec.evidence.map((ref) => ({ ...ref })) } : {}),
+      ...(rec.supersedesIds !== undefined ? { supersedesIds: [...rec.supersedesIds] } : {})
     };
   }
 
@@ -1658,7 +1787,7 @@ export class SqliteStore {
     });
   }
 
-  public supersede(id: string, successorId: string): MemoryRecord | undefined {
+  public supersede(id: string, successorId: string, reason?: string): MemoryRecord | undefined {
     return withFileLock(this.lockPath, () => {
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
@@ -1667,15 +1796,19 @@ export class SqliteStore {
       if (existing.status === 'forgotten') {
         // Terminal forgetting invariant: never downgrade a forgotten record to superseded.
         this.reconcileTombstonesUnderLock();
-        return existing;
+        return this.cloneRecord(existing);
       }
       const invalidAt = new Date().toISOString();
       const nextRecords = new Map(this.memoryMap);
+      const supersededByTag = `superseded-by:${successorId}`;
+      const trimmedReason = reason?.trim();
       const updated: MemoryRecord = {
         ...existing,
         status: 'superseded',
         invalidAt,
-        tags: [...(existing.tags ?? []), `superseded-by:${successorId}`]
+        supersededBy: successorId,
+        ...(trimmedReason ? { invalidationReason: trimmedReason } : {}),
+        tags: existing.tags?.includes(supersededByTag) ? [...existing.tags] : [...(existing.tags ?? []), supersededByTag]
       };
       nextRecords.set(existing.id, updated);
       this.commitSupersessionUnderLock(
@@ -1684,7 +1817,7 @@ export class SqliteStore {
         [{ id: existing.id, status: 'superseded', invalidAt, supersededBy: successorId }],
         invalidAt
       );
-      return updated;
+      return this.cloneRecord(updated);
     });
   }
 

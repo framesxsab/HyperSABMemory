@@ -89,8 +89,21 @@ export function tokenizeSearchQuery(text: string): string[] {
   return tokenizeSearchText(text).filter(token => token.length > 2 && !COMMON_QUERY_TERMS.has(token));
 }
 
+function collectRecordPaths(record: MemoryRecord): string[] {
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  for (const item of [...(record.artifacts ?? []), ...((record.evidence ?? []).map(ref => ref.path))]) {
+    if (typeof item === 'string' && item && !seen.has(item)) {
+      seen.add(item);
+      combined.push(item);
+    }
+  }
+  return combined;
+}
+
 export function recordSearchText(record: MemoryRecord): string {
-  return [record.content, (record.tags ?? []).join(' '), record.category, record.intent ?? '', (record.artifacts ?? []).join(' '), record.errorsAndFixes ?? '', record.nextSteps ?? ''].filter(Boolean).join(' ');
+  const paths = collectRecordPaths(record);
+  return [record.content, (record.tags ?? []).join(' '), record.category, record.intent ?? '', paths.join(' '), record.errorsAndFixes ?? '', record.nextSteps ?? ''].filter(Boolean).join(' ');
 }
 
 export function queryIdentifiers(text: string): string[] {
@@ -228,7 +241,7 @@ export class HybridSearchEngine {
     const indexStarted = timing ? performance.now() : 0;
     const documents = records.map(record => {
       const tagsKey = record.tags?.length ? record.tags.join('\0') : '';
-      const artifacts = record.artifacts ?? [];
+      const artifacts = collectRecordPaths(record);
       const artifactsKey = artifacts.length ? artifacts.join('\0') : '';
       const intent = record.intent ?? '';
       const errorsAndFixes = record.errorsAndFixes ?? '';

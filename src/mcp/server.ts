@@ -25,7 +25,9 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
-import { captureTaskSourceContents, inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
+import { captureTaskSourceContents, createTaskSourceContentInspector, inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
+import { evaluateMemoryEvidence } from '../harness/memoryEvidence.js';
+import { extractNonBoilerplateRationale } from '../harness/experiencePromotion.js';
 import {
   distinctiveCodeIdentifiers,
   excerptFor,
@@ -36,7 +38,7 @@ import {
   sourceKey
 } from '../memory/groundedSearch.js';
 import { TASK_TOOLS, TASK_LIST_RESOURCE, executeTaskTool, listActiveTasks } from './taskTools.js';
-import { MemoryRecord, MemoryStoreIntegrityError, StructuredMemory } from '../memory/sqliteStore.js';
+import { MemoryEvidenceRef, MemoryRecord, MemoryStoreIntegrityError, StructuredMemory } from '../memory/sqliteStore.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
@@ -136,19 +138,35 @@ export interface ParsedRememberArgs {
 export function parseRememberArgs(args: Record<string, unknown> | undefined): ParsedRememberArgs {
   const category = ((args?.category as string) || 'general') as MemoryRecord['category'];
   const content = (args?.content as string) || '';
-  const tags = (args?.tags as string[]) || [];
+  const tags = Array.isArray(args?.tags) ? [...(args.tags as string[])] : [];
   const intent = args?.intent as string | undefined;
-  const artifacts = args?.artifacts as string[] | undefined;
+  const rawArtifacts = args?.artifacts as string[] | undefined;
+  const artifacts = Array.isArray(rawArtifacts) ? [...rawArtifacts] : rawArtifacts;
+  const rawEvidence = args?.evidence as MemoryEvidenceRef[] | undefined;
+  const evidence = Array.isArray(rawEvidence)
+    ? rawEvidence.map(ref => (ref && typeof ref === 'object' && !Array.isArray(ref) ? { ...ref } : ref)) as MemoryEvidenceRef[]
+    : rawEvidence;
+  const rawSupersedesIds = args?.supersedesIds as string[] | undefined;
+  const supersedesIds = Array.isArray(rawSupersedesIds) ? [...rawSupersedesIds] : rawSupersedesIds;
+  const invalidationReason = args?.invalidationReason as string | undefined;
   const errorsAndFixes = args?.errorsAndFixes as string | undefined;
   const nextSteps = args?.nextSteps as string | undefined;
   const hasStructured = Boolean(
-    intent || (artifacts && artifacts.length > 0) || errorsAndFixes || nextSteps
+    intent ||
+      (artifacts && artifacts.length > 0) ||
+      evidence !== undefined ||
+      supersedesIds !== undefined ||
+      invalidationReason ||
+      errorsAndFixes ||
+      nextSteps
   );
   return {
     category,
     content,
     tags,
-    structured: hasStructured ? { intent, artifacts, errorsAndFixes, nextSteps } : undefined
+    structured: hasStructured
+      ? { intent, artifacts, evidence, supersedesIds, invalidationReason, errorsAndFixes, nextSteps }
+      : undefined
   };
 }
 
@@ -254,6 +272,26 @@ export class HyperSABMemoryMcpServer {
                 tags: { type: 'array', items: { type: 'string' }, description: 'Searchable tags' },
                 intent: { type: 'string', description: 'Why the work/decision happened' },
                 artifacts: { type: 'array', items: { type: 'string' }, description: 'Files/modules involved' },
+                evidence: {
+                  type: 'array',
+                  description: 'Optional immutable creation-time file evidence references pinned when the memory is recorded',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      path: { type: 'string', description: 'Workspace-relative file path' },
+                      sha256: { type: 'string', description: '64-char hex SHA-256 captured at memory creation time (or empty string if unreadable)' },
+                      capturedAt: { type: 'string', description: 'ISO-8601 capture timestamp' },
+                      sourceKind: {
+                        type: 'string',
+                        enum: ['task_source', 'task_evidence', 'workspace_capture', 'caller_pinned'],
+                        description: 'Origin of the evidence capture'
+                      }
+                    },
+                    required: ['path', 'sha256', 'capturedAt']
+                  }
+                },
+                supersedesIds: { type: 'array', items: { type: 'string' }, description: 'Optional prior active memory IDs explicitly replaced by this memory' },
+                invalidationReason: { type: 'string', description: 'Optional reason recorded in invalidation history for replaced memory IDs' },
                 errorsAndFixes: { type: 'string', description: 'What broke and how it was fixed' },
                 nextSteps: { type: 'string', description: 'What remains open' }
               },
@@ -413,7 +451,10 @@ export class HyperSABMemoryMcpServer {
         if (name === 'hypersabmemory_remember') {
           const parsed = parseRememberArgs(args as Record<string, unknown> | undefined);
           const record = this.memory.remember(parsed.category, parsed.content, parsed.tags, parsed.structured);
-          return { content: [{ type: 'text', text: `Saved memory ID [${record.id}]: ${record.content}` }] };
+          const replacedSuffix = record.supersedesIds?.length
+            ? ` (supersedes: ${record.supersedesIds.join(', ')})`
+            : '';
+          return { content: [{ type: 'text', text: `Saved memory ID [${record.id}]${replacedSuffix}: ${record.content}` }] };
         }
 
         if (name === 'hypersabmemory_checkpoint') {
@@ -441,26 +482,45 @@ export class HyperSABMemoryMcpServer {
           const limit = Number.isInteger(args?.limit) ? Math.min(Math.max(args?.limit as number, 1), 5) : 5;
           const allRanked = this.hybridSearch.searchRecordsWithScores(query, 50);
           const ranked = allRanked.slice(0, 20);
-          const records = ranked.slice(0, limit).map(({ record, score }) => ({
-            id: record.id,
-            category: record.category,
-            statement: record.content.slice(0, 320),
-            timestamp: record.timestamp,
-            artifacts: (record.artifacts ?? []).slice(0, 5),
-            rankScore: score,
-            attribution: 'recorded_memory'
-          }));
+          const sharedParentRealCache = new Map<string, string>();
+          const inspectEvidence = createTaskSourceContentInspector(this.workspaceDir, undefined, sharedParentRealCache);
+          const records = ranked.slice(0, limit).map(({ record, score }) => {
+            const assessment = evaluateMemoryEvidence(this.workspaceDir, record, inspectEvidence);
+            const recordArtifacts = [
+              ...new Set([
+                ...(record.artifacts ?? []),
+                ...((record.evidence ?? []).map(ref => ref.path))
+              ])
+            ].slice(0, 5);
+            const replacedIds = record.supersedesIds ?? (record.supersedes ? [record.supersedes] : undefined);
+            const rationale = extractNonBoilerplateRationale(record.intent, record.content);
+            const guidance = record.errorsAndFixes?.trim();
+            return {
+              id: record.id,
+              category: record.category,
+              statement: record.content.slice(0, 320),
+              timestamp: record.timestamp,
+              artifacts: recordArtifacts,
+              ...(replacedIds?.length ? { supersedesIds: replacedIds } : {}),
+              ...(rationale ? { rationale } : {}),
+              ...(guidance && !record.content.includes(guidance) ? { guidance } : {}),
+              rankScore: score,
+              attribution: 'recorded_memory',
+              evidenceOrigin: assessment.evidenceOrigin,
+              evidenceState: assessment.evidenceState,
+              ...(assessment.evidenceSources ? { evidenceSources: assessment.evidenceSources } : {})
+            };
+          });
           const candidatePaths: string[] = [];
           const seenRawPaths = new Set<string>();
           for (const { record } of ranked) {
-            for (const sourcePath of record.artifacts ?? []) {
+            for (const sourcePath of [...(record.artifacts ?? []), ...((record.evidence ?? []).map(ref => ref.path))]) {
               if (typeof sourcePath === 'string' && !seenRawPaths.has(sourcePath)) {
                 seenRawPaths.add(sourcePath);
                 candidatePaths.push(sourcePath);
               }
             }
           }
-          const sharedParentRealCache = new Map<string, string>();
           const references = new Map<string, TaskSource>();
           const preinspectedSources = new Map<string, TaskSourceContentInspection>();
           for (let offset = 0; offset < candidatePaths.length && references.size < 64; offset += 64) {
@@ -518,7 +578,7 @@ export class HyperSABMemoryMcpServer {
           if (allowBackfill) {
             const candidateMeta = new Map<string, (typeof ranked)[number]>();
             for (const item of ranked) {
-              for (const artifact of item.record.artifacts ?? []) {
+              for (const artifact of [...(item.record.artifacts ?? []), ...((item.record.evidence ?? []).map(ref => ref.path))]) {
                 const key = sourceKey(artifact);
                 if (!candidateMeta.has(key)) candidateMeta.set(key, item);
               }
@@ -568,6 +628,9 @@ export class HyperSABMemoryMcpServer {
             'Freshness is checked against bytes captured for this request; this does not establish when a memory statement was originally recorded.'
           ];
           if (!grounded.assertions.length) limitations.push('No supported assertion was established by the deterministic verifier.');
+          if (records.some(r => r.evidenceState === 'modified' || r.evidenceState === 'missing' || r.evidenceState === 'unavailable')) {
+            limitations.push('One or more matched memories reference creation-time evidence whose source file has since changed, disappeared, or become unavailable.');
+          }
           if (compound) limitations.push(compound.limitation);
           const groundedSourceExcerpts = evidence.filter(item => item.supportType === 'retrieved_source_excerpt').length;
           const weakCandidateExcerpts = evidence.filter(item => item.supportType === 'candidate_excerpt').length;

@@ -14,6 +14,7 @@ import {
   type CheckpointTaskWorkflowInput,
   type CheckpointTaskWorkflowResult
 } from './taskWorkflow.js';
+import { validatePromotionItems, type CheckpointPromotionItem } from '../harness/experiencePromotion.js';
 
 export const MAX_CHECKPOINT_INPUT_BYTES = 64 * 1024;
 const MAX_ITEMS = 64;
@@ -22,7 +23,7 @@ const MAX_TEXT = 2400;
 const STRING_FIELDS = { task: 100, agent: 128, summary: MAX_TEXT, next: MAX_TEXT } as const;
 const ARRAY_FIELDS = ['decisions', 'done', 'issues', 'blockers', 'checks', 'sources', 'evidence'] as const;
 const BOOLEAN_FIELDS = ['clearIssues', 'clearBlockers', 'complete', 'replace', 'rememberDecisions', 'release'] as const;
-const ALLOWED_FIELDS = [...Object.keys(STRING_FIELDS), ...ARRAY_FIELDS, ...BOOLEAN_FIELDS, 'revision', 'state'];
+const ALLOWED_FIELDS = [...Object.keys(STRING_FIELDS), ...ARRAY_FIELDS, ...BOOLEAN_FIELDS, 'revision', 'state', 'rememberItems'];
 const STATES = ['claimed', 'blocked', 'reported_complete'] as const;
 
 export interface StructuredCheckpoint {
@@ -204,6 +205,15 @@ export function parseCheckpointInput(text: string): StructuredCheckpoint {
     state = record.state as CheckpointTaskWorkflowInput['state'];
   }
 
+  let rememberItems: CheckpointPromotionItem[] | undefined;
+  if (record.rememberItems !== undefined) {
+    try {
+      rememberItems = validatePromotionItems(record.rememberItems, 'rememberItems');
+    } catch (err) {
+      throw invalid(err instanceof Error ? err.message : String(err), { field: 'rememberItems' });
+    }
+  }
+
   const input: CheckpointTaskWorkflowInput = {
     summary: readString(record, 'summary'),
     nextAction: readString(record, 'next'),
@@ -219,6 +229,7 @@ export function parseCheckpointInput(text: string): StructuredCheckpoint {
     complete: readBoolean(record, 'complete') === true,
     replace: readBoolean(record, 'replace') === true,
     rememberDecisions: readBoolean(record, 'rememberDecisions') === true,
+    ...(rememberItems !== undefined ? { rememberItems } : {}),
     state
   };
 

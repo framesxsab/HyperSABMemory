@@ -2,7 +2,8 @@ import * as path from 'path';
 import { Command } from 'commander';
 import picocolors from 'picocolors';
 import { inspectFileLock, recoverStaleFileLock } from '../memory/fileLock.js';
-import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
+import { captureTaskSources } from '../harness/taskSources.js';
+import { MemoryStoreIntegrityError, type MemoryEvidenceRef } from '../memory/sqliteStore.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 
 function formatCliMemoryError(err: unknown): string {
@@ -15,6 +16,19 @@ function collectArtifacts(value: string, previous: string[]): string[] {
   return previous.concat([value]);
 }
 
+function captureCliEvidence(workspaceDir: string, artifacts: string[]): MemoryEvidenceRef[] {
+  if (!artifacts.length) {
+    throw new Error('--pin-evidence requires at least one --artifact <path>.');
+  }
+  const capturedAt = new Date().toISOString();
+  return captureTaskSources(workspaceDir, artifacts).map((src) => ({
+    path: src.path,
+    sha256: src.sha256,
+    capturedAt,
+    sourceKind: 'workspace_capture'
+  }));
+}
+
 export function registerMemoryCommands(program: Command): void {
   program
     .command('remember')
@@ -24,6 +38,9 @@ export function registerMemoryCommands(program: Command): void {
     .option('-t, --tag <tags...>', 'Searchable tags')
     .option('--intent <text>', 'Why the work/decision happened')
     .option('--artifact <path>', 'File/module involved (repeatable)', collectArtifacts, [])
+    .option('--pin-evidence', 'Capture current workspace SHA-256 hashes for --artifact files onto immutable memory evidence', false)
+    .option('--supersede <ids...>', 'Explicit prior active memory ID(s) replaced by this memory')
+    .option('--reason <text>', 'Reason recorded in invalidation history for replaced IDs')
     .option('--fixes <text>', 'What broke and how it was fixed')
     .option('--next <text>', 'What remains open')
     .action((content: string, options: {
@@ -31,11 +48,17 @@ export function registerMemoryCommands(program: Command): void {
       tag?: string[];
       intent?: string;
       artifact?: string[];
+      pinEvidence?: boolean;
+      supersede?: string[];
+      reason?: string;
       fixes?: string;
       next?: string;
     }) => {
       try {
-        const engine = new TemporalMemoryEngine(process.cwd());
+        const ws = process.cwd();
+        const engine = new TemporalMemoryEngine(ws);
+        const evidence = options.pinEvidence ? captureCliEvidence(ws, options.artifact ?? []) : undefined;
+        const supersedesIds = options.supersede?.flatMap((id) => id.split(',')).map((id) => id.trim()).filter(Boolean);
         const record = engine.remember(
           options.category as 'architecture' | 'decision' | 'bug' | 'symbol' | 'general',
           content,
@@ -43,11 +66,88 @@ export function registerMemoryCommands(program: Command): void {
           {
             intent: options.intent,
             artifacts: options.artifact,
+            ...(evidence ? { evidence } : {}),
+            ...(supersedesIds?.length ? { supersedesIds } : {}),
+            ...(options.reason ? { invalidationReason: options.reason } : {}),
             errorsAndFixes: options.fixes,
             nextSteps: options.next
           }
         );
-        console.log(picocolors.green(`✔ Saved memory [${record.id}]: ${record.content}`));
+        const supNote = record.supersedesIds?.length ? ` (supersedes: ${record.supersedesIds.join(', ')})` : '';
+        console.log(picocolors.green(`✔ Saved memory [${record.id}]${supNote}: ${record.content}`));
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('supersede')
+    .description('Explicitly replace one or more outdated decisions while preserving full invalidation history')
+    .argument('<targetIds>', 'Outdated active memory ID (or comma-separated IDs)')
+    .argument('<replacement>', 'Acknowledged replacement statement')
+    .option('-c, --category <category>', 'architecture | decision | bug | symbol | general', 'decision')
+    .option('--reason <text>', 'Why the older decision(s) were replaced')
+    .option('--intent <text>', 'Rationale for the replacement')
+    .option('--artifact <path>', 'File/module involved (repeatable)', collectArtifacts, [])
+    .option('--pin-evidence', 'Capture current workspace SHA-256 hashes for --artifact files', false)
+    .option('--fixes <text>', 'Rejected approach / remediation details')
+    .option('--next <text>', 'What remains open')
+    .action((targetIds: string, replacement: string, options: {
+      category: string;
+      reason?: string;
+      intent?: string;
+      artifact?: string[];
+      pinEvidence?: boolean;
+      fixes?: string;
+      next?: string;
+    }) => {
+      try {
+        const ws = process.cwd();
+        const ids = targetIds.split(',').map((id) => id.trim()).filter(Boolean);
+        const evidence = options.pinEvidence ? captureCliEvidence(ws, options.artifact ?? []) : undefined;
+        const engine = new TemporalMemoryEngine(ws);
+        const saved = engine.supersedeDecision(ids, {
+          category: options.category as 'architecture' | 'decision' | 'bug' | 'symbol' | 'general',
+          content: replacement,
+          reason: options.reason,
+          structured: {
+            intent: options.intent,
+            artifacts: options.artifact,
+            ...(evidence ? { evidence } : {}),
+            errorsAndFixes: options.fixes,
+            nextSteps: options.next
+          }
+        });
+        console.log(picocolors.green(`✔ Superseded [${ids.join(', ')}] -> [${saved.id}]: ${saved.content}`));
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('memory-history')
+    .description('Inspect preserved invalidation history (superseded and forgotten records)')
+    .argument('[id]', 'Optional memory ID to trace its replacement chain')
+    .option('--json', 'Output JSON', false)
+    .action((id: string | undefined, options: { json?: boolean }) => {
+      try {
+        const engine = new TemporalMemoryEngine(process.cwd());
+        const entries = engine.getInvalidationHistory(id);
+        if (options.json) {
+          console.log(JSON.stringify(entries, null, 2));
+          return;
+        }
+        if (entries.length === 0) {
+          console.log(picocolors.yellow('ℹ No invalidated (superseded/forgotten) memory records found.'));
+          return;
+        }
+        for (const entry of entries) {
+          const next = entry.supersededBy ? ` -> replaced by [${entry.supersededBy}]` : '';
+          const reason = entry.invalidationReason ? ` (${entry.invalidationReason})` : '';
+          console.log(`  ${picocolors.gray(entry.record.id)} [${entry.status}]${next}${reason}: ${entry.record.content}`);
+        }
       } catch (err) {
         console.error(picocolors.red(formatCliMemoryError(err)));
         process.exitCode = 1;

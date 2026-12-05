@@ -10,10 +10,25 @@ import {
   createTaskSourceContentInspector,
   discoverProjectSources,
   inspectTaskSourceContents,
+  inspectTaskSources,
   TaskSourceError,
   type TaskSource,
   type TaskSourceInspection
 } from '../harness/taskSources.js';
+import {
+  aggregateMemoryFreshness,
+  evaluateMemoryEvidence,
+  type HistoricalFreshnessState,
+  type MemoryEvidenceSourceStatus
+} from '../harness/memoryEvidence.js';
+import {
+  buildPromotionEvidenceRefs,
+  extractNonBoilerplateRationale,
+  resolveAndValidateExplicitPromotionPaths,
+  resolveScopedPromotionArtifacts,
+  validatePromotionItems,
+  type CheckpointPromotionItem
+} from '../harness/experiencePromotion.js';
 import { HybridSearchEngine, recordSearchText, tokenizeSearchQuery, tokenizeSearchText } from '../memory/hybridSearch.js';
 import { excerptFor, isExplicitGroundedQuery, searchGrounded, sourceKey, type GroundedResult } from '../memory/groundedSearch.js';
 import { FILE_EVENT_FACT_PATTERN } from '../memory/contextBlock.js';
@@ -87,7 +102,13 @@ export type TaskLinkedMemoryEvaluation =
   | 'partial_retrieval'
   | 'unavailable';
 
-export type HistoricalEvidenceStatus = 'unknown_unhashed' | 'none';
+export type HistoricalEvidenceStatus =
+  | 'current'
+  | 'modified'
+  | 'missing'
+  | 'unavailable'
+  | 'unknown_unhashed'
+  | 'none';
 
 export type RetrievalScopeMode = 'explicit' | 'explicit_empty' | 'inferred' | 'unspecified';
 
@@ -117,7 +138,11 @@ interface BriefCollectedMemory {
   statement: string;
   matchedSources: string[];
   guidance?: string;
-  evidenceOrigin: 'unknown_unhashed';
+  rationale?: string;
+  supersedesIds?: string[];
+  evidenceOrigin: 'captured_evidence' | 'unknown_unhashed';
+  evidenceState: HistoricalFreshnessState;
+  evidenceSources?: MemoryEvidenceSourceStatus[];
   relevanceScore: number;
   relevant: boolean;
 }
@@ -218,7 +243,8 @@ function collectBriefTaskMemoryAnalysis(
   task: TaskRecord,
   currentSources: TaskSource[],
   allKnownSources: TaskSource[],
-  explicitScope?: NormalizedExplicitScope
+  explicitScope?: NormalizedExplicitScope,
+  inspect?: (sources: TaskSource[]) => TaskSourceInspection[]
 ): {
   unavailableReason?: 'no_memory_store_artifacts' | 'no_task_sources_captured' | 'no_current_task_sources';
   hasStoreArtifacts: boolean;
@@ -267,11 +293,17 @@ function collectBriefTaskMemoryAnalysis(
 
   const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
   const queryTerms = new Set(tokenizeSearchQuery(scopeSpec.queryText).filter(term => !PATH_STOP_TERMS.has(term)));
+  const runInspect = inspect ?? createTaskSourceContentInspector(workspaceDir);
 
   let unlinkedWorkspaceCount = 0;
   const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
   for (const record of active) {
-    const artifacts = record.artifacts ?? [];
+    const artifacts = [
+      ...new Set([
+        ...(record.artifacts ?? []),
+        ...((record.evidence ?? []).map(ref => ref.path))
+      ])
+    ];
     const matchedSources = [...new Set(
       artifacts
         .map(item => currentMap.get(sourceKey(item)))
@@ -299,6 +331,11 @@ function collectBriefTaskMemoryAnalysis(
 
     let relevant: boolean;
     let relevanceScore: number;
+    const isFailedApproach =
+      record.category === 'bug' ||
+      Boolean(record.errorsAndFixes?.trim()) ||
+      (record.tags ?? []).includes('rejected-approach');
+    const genuineRationale = extractNonBoilerplateRationale(record.intent, record.content);
     if (scopeSpec.mode === 'explicit') {
       if (scopeSpec.includeKeys) {
         const matchesInclude = matchedSources.some(item => scopeSpec.includeKeys!.has(sourceKey(item)));
@@ -314,7 +351,11 @@ function collectBriefTaskMemoryAnalysis(
       relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
       relevant = scopeSpec.focusPaths.size > 0
         ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
-        : (matchedTerms >= 1 || active.length <= 5);
+        : (matchedTerms >= 1);
+    }
+    if (relevant) {
+      if (isFailedApproach) relevanceScore += 2;
+      if (genuineRationale) relevanceScore += 1;
     }
     candidates.push({ record, matchedSources, relevanceScore, relevant });
   }
@@ -330,14 +371,25 @@ function collectBriefTaskMemoryAnalysis(
     unlinkedWorkspaceCount,
     scopeSpec,
     validMemories: candidates.map(({ record, matchedSources, relevanceScore, relevant }) => {
+      const assessment = evaluateMemoryEvidence(workspaceDir, record, runInspect);
       const guidance = record.errorsAndFixes?.trim();
+      const rationale = extractNonBoilerplateRationale(record.intent, record.content);
+      const supersedesIds = record.supersedesIds?.length
+        ? record.supersedesIds
+        : record.supersedes
+          ? [record.supersedes]
+          : undefined;
       return {
         id: record.id,
         category: record.category,
         statement: record.content,
         matchedSources,
         ...(guidance && !record.content.includes(guidance) ? { guidance } : {}),
-        evidenceOrigin: 'unknown_unhashed' as const,
+        ...(rationale ? { rationale } : {}),
+        ...(supersedesIds ? { supersedesIds } : {}),
+        evidenceOrigin: assessment.evidenceOrigin,
+        evidenceState: assessment.evidenceState,
+        ...(assessment.evidenceSources ? { evidenceSources: assessment.evidenceSources } : {}),
         relevanceScore,
         relevant
       };
@@ -473,7 +525,8 @@ function taskAnswerBundle(
       task,
       currentTaskSources,
       sources,
-      briefOptions?.explicitScope
+      briefOptions?.explicitScope,
+      inspect
     );
     const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
@@ -484,6 +537,7 @@ function taskAnswerBundle(
       category: item.category,
       statement: item.statement,
       matchedSources: item.matchedSources,
+      evidenceState: item.evidenceState,
       attribution: 'recorded_memory' as const
     });
     const selectedCandidateMeta: BriefCollectedMemory[] = [];
@@ -506,7 +560,11 @@ function taskAnswerBundle(
     const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
     const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
     const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
-    const historicalEvidenceStatus: HistoricalEvidenceStatus = selectedCandidateMeta.length > 0 ? 'unknown_unhashed' : 'none';
+    let historicalEvidenceStatus: HistoricalEvidenceStatus = 'none';
+    if (selectedCandidateMeta.length > 0) {
+      const aggregated = aggregateMemoryFreshness(selectedCandidateMeta.map(item => item.evidenceState));
+      historicalEvidenceStatus = aggregated === 'unknown' ? 'unknown_unhashed' : aggregated;
+    }
     const isExplicit = scopeSpec.mode === 'explicit' || scopeSpec.mode === 'explicit_empty';
 
     const suggestedToolsSet = new Set<'query_evidence' | 'get_context' | 'grounded_query'>();
@@ -556,6 +614,17 @@ function taskAnswerBundle(
     if (historicalEvidenceStatus === 'unknown_unhashed') {
       coverageReasons.push('historical_memory_origin_unverified');
       suggestedToolsSet.add('grounded_query');
+    } else if (historicalEvidenceStatus === 'modified') {
+      coverageReasons.push('historical_evidence_modified');
+      suggestedToolsSet.add('grounded_query');
+    } else if (historicalEvidenceStatus === 'missing') {
+      coverageReasons.push('historical_evidence_missing');
+      suggestedToolsSet.add('grounded_query');
+    } else if (historicalEvidenceStatus === 'unavailable') {
+      coverageReasons.push('historical_evidence_unavailable');
+      suggestedToolsSet.add('grounded_query');
+    } else if (historicalEvidenceStatus === 'current') {
+      coverageReasons.push('historical_evidence_hashes_current');
     }
     if ((!analysis.unavailableReason || analysis.unavailableReason === 'no_memory_store_artifacts') && !isExplicit) {
       coverageReasons.push(scopeSpec.mode === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope');
@@ -572,7 +641,11 @@ function taskAnswerBundle(
     } else if (!analysis.unavailableReason && scopeSpec.mode === 'explicit') {
       if (!relevantReturned && suggestedToolsSet.size === 0 && coverageReasons.length === 0) {
         coverageReasons.push('explicit_scope_no_matches');
-      } else if (relevantReturned && historicalEvidenceStatus === 'unknown_unhashed' && coverageReasons.length === 1) {
+      } else if (
+        relevantReturned &&
+        (historicalEvidenceStatus === 'unknown_unhashed' || historicalEvidenceStatus === 'current') &&
+        coverageReasons.length === 1
+      ) {
         coverageReasons.push('explicit_scope_matches_returned');
       }
     } else if (!analysis.unavailableReason && !isExplicit && omittedLowRelevanceCount > 0) {
@@ -583,10 +656,15 @@ function taskAnswerBundle(
       );
     }
 
+    const hasStaleHistoricalEvidence =
+      historicalEvidenceStatus === 'modified' ||
+      historicalEvidenceStatus === 'missing' ||
+      historicalEvidenceStatus === 'unavailable';
     const hasUncertainty =
       scopeSpec.nonexistentPaths.length > 0 ||
       scopeSpec.uncapturedPaths.length > 0 ||
       staleSourceItems.length > 0 ||
+      hasStaleHistoricalEvidence ||
       analysis.unlinkedWorkspaceCount > 0 ||
       missedRelevantMemories > 0 ||
       selectedLinks.length < validLinks.length ||
@@ -634,14 +712,38 @@ function taskAnswerBundle(
     }));
     const currentPaths = context.sources.filter(item => item.status === 'current').map(item => item.path);
     const currentEvidencePaths = context.evidence.filter(item => item.status === 'current').map(item => item.path);
+    const briefWarnings = [...context.warnings];
+    for (const item of selectedCandidateMeta) {
+      for (const src of item.evidenceSources ?? []) {
+        if (src.status !== 'current') {
+          const msg = `Historical memory evidence ${src.path}: ${src.status}; re-read current source before relying on this memory`;
+          if (!briefWarnings.includes(msg)) briefWarnings.push(msg);
+        }
+      }
+    }
     const briefMemories = selectedCandidateMeta.map(item => {
       const unnamedRefs = item.matchedSources.filter(
-        ref => !item.statement.includes(ref) && !(item.guidance && item.guidance.includes(ref))
+        ref =>
+          !item.statement.includes(ref) &&
+          !(item.guidance && item.guidance.includes(ref)) &&
+          !(item.rationale && item.rationale.includes(ref))
       );
+      const projectedSources =
+        item.evidenceSources && (item.evidenceState !== 'current' || item.evidenceSources.length > 1)
+          ? item.evidenceSources.map(({ path: srcPath, status, detail }) => ({
+              path: srcPath,
+              status,
+              ...(detail ? { detail } : {})
+            }))
+          : undefined;
       return {
         category: item.category,
         statement: item.statement,
         evidenceOrigin: item.evidenceOrigin,
+        evidenceState: item.evidenceState,
+        ...(projectedSources ? { evidenceSources: projectedSources } : {}),
+        ...(item.supersedesIds ? { supersedesIds: item.supersedesIds } : {}),
+        ...(item.rationale ? { rationale: item.rationale } : {}),
         ...(item.guidance ? { guidance: item.guidance } : {}),
         ...(unnamedRefs.length ? { refs: unnamedRefs } : {})
       };
@@ -689,7 +791,7 @@ function taskAnswerBundle(
       ...(currentPaths.length ? { sources: currentPaths } : {}),
       ...(currentEvidencePaths.length ? { evidence: currentEvidencePaths } : {}),
       ...(staleSources.length ? { staleSources } : {}),
-      ...(context.warnings.length ? { warnings: context.warnings } : {}),
+      ...(briefWarnings.length ? { warnings: briefWarnings } : {}),
       ...(context.conflicts.length ? { conflicts: context.conflicts } : {}),
       ...(context.unsupportedAssumptions.length ? { unsupportedAssumptions: context.unsupportedAssumptions } : {}),
       ...(retrievalScope ? { retrievalScope } : {}),
@@ -973,6 +1075,26 @@ export const TASK_TOOLS: Tool[] = [
         leaseGeneration: { type: 'integer', minimum: 1 },
         state: { type: 'string', enum: ['claimed', 'blocked', 'reported_complete'] },
         release: { type: 'boolean' },
+        rememberDecisions: { type: 'boolean' },
+        rememberItems: {
+          type: 'array',
+          description: 'Optional scoped decisions, failed approaches, and rationale bound to current evidencePaths (and optional supersedesIds)',
+          items: {
+            type: 'object',
+            properties: {
+              category: { type: 'string', enum: ['decision', 'bug', 'architecture'] },
+              statement: nonemptyText,
+              rationale: nonemptyText,
+              errorsAndFixes: nonemptyText,
+              evidencePaths: textList,
+              supersedesIds: textList,
+              invalidationReason: nonemptyText,
+              tags: textList
+            },
+            required: ['statement'],
+            additionalProperties: false
+          }
+        },
         ...progressProperties
       },
       required: ['taskId', 'agentId', 'expectedRevision', 'leaseGeneration'],
@@ -1286,6 +1408,76 @@ export function executeTaskTool(
     if (release !== undefined && typeof release !== 'boolean') {
       throw new TaskError('INVALID_ARGUMENT', 'release must be a boolean');
     }
+    const rememberDecisions = args.rememberDecisions;
+    if (rememberDecisions !== undefined && typeof rememberDecisions !== 'boolean') {
+      throw new TaskError('INVALID_ARGUMENT', 'rememberDecisions must be a boolean');
+    }
+    let validatedRememberItems: CheckpointPromotionItem[] | undefined;
+    if (args.rememberItems !== undefined) {
+      try {
+        validatedRememberItems = validatePromotionItems(args.rememberItems, 'rememberItems');
+      } catch (err) {
+        throw new TaskError('INVALID_ARGUMENT', err instanceof Error ? err.message : String(err));
+      }
+    }
+    const decisions = listArg(args, 'decisions');
+    const sourcePaths = listArg(args, 'sourcePaths');
+    const evidencePaths = listArg(args, 'evidencePaths');
+    if (rememberDecisions === true && (!decisions || decisions.length === 0)) {
+      throw new TaskError('INVALID_ARGUMENT', 'rememberDecisions requires at least one entry in decisions');
+    }
+
+    if (rememberDecisions === true || validatedRememberItems?.length) {
+      const preTask = ledger.get(taskId);
+      const repinnedKeys = new Set([...(sourcePaths ?? []), ...(evidencePaths ?? [])].map(sourceKey));
+      const existingRefs = [...preTask.sourceRefs, ...preTask.evidenceRefs].filter(
+        ref => !repinnedKeys.has(sourceKey(ref.path))
+      );
+      if (existingRefs.length > 0) {
+        const inspected = inspectTaskSources(workspaceDir, existingRefs);
+        const stale = inspected.filter(item => item.status !== 'current').map(item => item.path);
+        if (stale.length > 0) {
+          throw new TaskError(
+            'STALE_SOURCES_FOR_PROMOTION',
+            `Cannot promote decisions/experience while task sources are stale (${stale.join(', ')}); re-read and re-pin them first.`,
+            { stalePaths: stale }
+          );
+        }
+      }
+      if (validatedRememberItems?.length) {
+        const projectedKeys = new Set<string>([
+          ...preTask.sourceRefs.map(ref => sourceKey(ref.path)),
+          ...preTask.evidenceRefs.map(ref => sourceKey(ref.path)),
+          ...(sourcePaths ?? []).map(sourceKey),
+          ...(evidencePaths ?? []).map(sourceKey)
+        ]);
+        const targetSupersedeIds = validatedRememberItems.flatMap(item => item.supersedesIds ?? []);
+        const preMemoryMap = targetSupersedeIds.length
+          ? new Map(new TemporalMemoryEngine(workspaceDir).getAll().map(rec => [rec.id, rec]))
+          : undefined;
+        for (const item of validatedRememberItems) {
+          for (const p of item.evidencePaths ?? []) {
+            if (!projectedKeys.has(sourceKey(p))) {
+              throw new TaskError(
+                'INVALID_ARGUMENT',
+                `rememberItems evidencePath "${p}" must reference a captured current task source or evidence path`,
+                { uncapturedPath: p }
+              );
+            }
+          }
+          for (const sid of item.supersedesIds ?? []) {
+            const target = preMemoryMap?.get(sid);
+            if (!target || (target.status ?? 'active') !== 'active') {
+              throw new TaskError(
+                'INVALID_ARGUMENT',
+                `rememberItems supersedesIds target "${sid}" must reference an active existing memory ID`
+              );
+            }
+          }
+        }
+      }
+    }
+
     const checkpointInput = {
       taskId,
       agentId,
@@ -1293,19 +1485,97 @@ export function executeTaskTool(
       leaseGeneration: args.leaseGeneration as number,
       state: state as 'claimed' | 'blocked' | 'reported_complete' | undefined,
       summary: stringArg(args, 'summary'),
-      decisions: listArg(args, 'decisions'),
+      decisions,
       completedWork: listArg(args, 'completedWork'),
-      evidencePaths: listArg(args, 'evidencePaths'),
+      evidencePaths,
       openIssues: listArg(args, 'openIssues'),
       blockers: listArg(args, 'blockers'),
       nextAction: stringArg(args, 'nextAction'),
       checks: listArg(args, 'checks'),
-      sourcePaths: listArg(args, 'sourcePaths')
+      sourcePaths
     };
     const updated = release === true
       ? ledger.checkpointAndRelease(checkpointInput)
       : ledger.checkpoint(checkpointInput);
-    return result(taskMetadata(updated));
+
+    const rememberedDecisions: string[] = [];
+    const rememberedItems: Array<{ id: string; category: string; statement: string; artifacts: string[]; evidenceCount: number }> = [];
+    if ((rememberDecisions === true && decisions?.length) || validatedRememberItems?.length) {
+      const postContext = restoreTaskContext(workspaceDir, updated);
+      const memory = new TemporalMemoryEngine(workspaceDir);
+      const shortId = updated.id.replace(/^task_/, '').slice(0, 8);
+      const capturedAt = new Date().toISOString();
+      if (rememberDecisions === true && decisions?.length) {
+        for (const cleaned of decisions) {
+          const scopedArtifacts = resolveScopedPromotionArtifacts(cleaned, updated, postContext);
+          const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+          memory.remember(
+            'decision',
+            cleaned,
+            ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
+            {
+              intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
+              ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+              ...(evidence.length > 0 ? { evidence } : {}),
+              ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+            }
+          );
+          rememberedDecisions.push(cleaned);
+        }
+      }
+      for (const item of validatedRememberItems ?? []) {
+        let scopedArtifacts: string[];
+        if (item.evidencePaths?.length) {
+          const check = resolveAndValidateExplicitPromotionPaths(item.evidencePaths, postContext);
+          if (check.uncapturedPaths.length > 0 || check.stalePaths.length > 0) {
+            throw new TaskError(
+              check.stalePaths.length > 0 ? 'STALE_SOURCES_FOR_PROMOTION' : 'INVALID_ARGUMENT',
+              `Scoped promotion item "${item.statement}" failed validation (${[...check.uncapturedPaths, ...check.stalePaths].join(', ')})`,
+              { uncapturedPaths: check.uncapturedPaths, stalePaths: check.stalePaths }
+            );
+          }
+          scopedArtifacts = check.resolvedPaths;
+        } else {
+          scopedArtifacts = resolveScopedPromotionArtifacts(item.statement, updated, postContext, item.errorsAndFixes);
+        }
+        const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+        const category = item.category ?? 'decision';
+        const isFailure = category === 'bug' || Boolean(item.errorsAndFixes);
+        const tags = [
+          ...new Set([
+            'agent-reported',
+            isFailure ? 'rejected-approach' : 'task-decision',
+            shortId,
+            `agent:${agentId}`,
+            ...(item.tags ?? [])
+          ])
+        ];
+        const saved = memory.remember(category, item.statement, tags, {
+          ...(item.rationale
+            ? { intent: item.rationale }
+            : { intent: `Agent-reported experience by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}` }),
+          ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+          ...(evidence.length > 0 ? { evidence } : {}),
+          ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
+          ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
+          ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
+          ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+        });
+        rememberedItems.push({
+          id: saved.id,
+          category: saved.category,
+          statement: saved.content,
+          artifacts: saved.artifacts ?? [],
+          evidenceCount: saved.evidence?.length ?? 0
+        });
+      }
+    }
+
+    return result({
+      ...taskMetadata(updated),
+      ...(rememberedDecisions.length ? { rememberedDecisions } : {}),
+      ...(rememberedItems.length ? { rememberedItems } : {})
+    });
   } catch (error) {
     if (error instanceof TaskError) {
       const { currentTask: _currentTask, ...details } = error.details;
