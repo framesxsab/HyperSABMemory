@@ -614,7 +614,7 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
 
     // Pure negative constraint with unrelated memories yields evaluated_zero_matches + additionalRetrievalRecommended: false
     const negOnlyTask = ledger.create({
-      goal: 'Audit unrelated src/escape.mjs references without touching src/banner.mjs',
+      goal: 'Skip unrelated src/escape.mjs references without touching src/banner.mjs',
       constraints: ['Leave src/banner.mjs untouched', 'Keep src/legacy.mjs intact', 'No changes to src/config.mjs'],
       acceptanceCriteria: ['src/schema.mjs must remain unchanged', 'Avoid editing src/escape.mjs'],
       sourceRefs: ['src/parser.mjs', 'src/escape.mjs', 'src/schema.mjs', 'src/banner.mjs', 'src/legacy.mjs', 'src/config.mjs'],
@@ -780,5 +780,213 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
     });
     expect(brief.decisionsStatus).toBeUndefined();
     expect(brief.warnings).toBeUndefined();
+  });
+});
+
+describe('Lean Context V3 — Mixed-Instruction Scope Interpretation & Conservative Fallback', () => {
+  it('reproduces and fixes V2 blocker ("Align src/glyph.ts but src/press.ts must remain unchanged") alongside reverse/declarative/imperative forms', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, {
+      'src/glyph.ts': 'export const GLYPH = 1;\n',
+      'src/press.ts': 'export const PRESS = 1;\n'
+    });
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'GLYPH RULE: Align baseline kerning metrics in src/glyph.ts.', [], { artifacts: ['src/glyph.ts'] });
+    mem.remember('decision', 'PRESS RULE: Keep 300dpi CMYK output inside src/press.ts.', [], { artifacts: ['src/press.ts'] });
+
+    const ledger = new TaskLedger(ws);
+    const mixedCases = [
+      {
+        name: 'positive-then-declarative-but',
+        goal: 'Align src/glyph.ts but src/press.ts must remain unchanged',
+        constraints: ['src/press.ts must remain unchanged'],
+        nextAction: 'Update src/glyph.ts.'
+      },
+      {
+        name: 'negative-then-positive-semicolon',
+        goal: 'src/press.ts must remain unchanged; align src/glyph.ts',
+        constraints: ['Leave src/press.ts untouched'],
+        nextAction: 'Edit src/glyph.ts.'
+      },
+      {
+        name: 'negative-then-positive-comma',
+        goal: 'Do not modify src/press.ts, align src/glyph.ts',
+        constraints: ['Do not modify src/press.ts'],
+        nextAction: 'Update src/glyph.ts.'
+      },
+      {
+        name: 'imperative-leave-untouched-and-wrapper-stasis',
+        goal: 'Align src/glyph.ts and leave src/press.ts untouched',
+        constraints: ['Verify that src/press.ts remains unchanged'],
+        nextAction: 'Align src/glyph.ts while keeping src/press.ts intact.'
+      }
+    ];
+
+    for (const c of mixedCases) {
+      const task = ledger.create({
+        goal: c.goal,
+        constraints: c.constraints,
+        acceptanceCriteria: ['All constraints preserved'],
+        nextAction: c.nextAction,
+        sourceRefs: ['src/glyph.ts', 'src/press.ts']
+      });
+      const brief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, brief: true })!
+        .structuredContent as Record<string, any>;
+
+      expect(brief.constraints, c.name).toEqual(c.constraints);
+      expect(brief.memories.map((m: { statement: string }) => m.statement), c.name).toEqual([
+        'GLYPH RULE: Align baseline kerning metrics in src/glyph.ts.'
+      ]);
+      expect(brief.coverage.relevantReturned, c.name).toBe(true);
+      expect(brief.coverage.evaluation, c.name).not.toBe('evaluated_zero_matches');
+    }
+  });
+
+  it('handles multiple positive and negative paths, negative-only instructions, and filenames with punctuation cleanly', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, {
+      'src/alpha.ts': 'export const A = 1;\n',
+      'src/beta.ts': 'export const B = 1;\n',
+      'src/press.ts': 'export const P = 1;\n',
+      'src/gamma.ts': 'export const G = 1;\n',
+      'src/v1.2/parser.config.ts': 'export const PC = 1;\n',
+      'src/v1.2/legacy.config.ts': 'export const LC = 1;\n'
+    });
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'ALPHA RULE: Validate framing in src/alpha.ts.', [], { artifacts: ['src/alpha.ts'] });
+    mem.remember('decision', 'BETA RULE: Emit sequence numbers in src/beta.ts.', [], { artifacts: ['src/beta.ts'] });
+    mem.remember('decision', 'PRESS RULE: Hold press calibration in src/press.ts.', [], { artifacts: ['src/press.ts'] });
+    mem.remember('decision', 'GAMMA RULE: Keep gamma table fixed in src/gamma.ts.', [], { artifacts: ['src/gamma.ts'] });
+    mem.remember('decision', 'PARSER CONFIG: Strip UTF-8 BOM in src/v1.2/parser.config.ts.', [], {
+      artifacts: ['src/v1.2/parser.config.ts']
+    });
+    mem.remember('decision', 'LEGACY CONFIG: Preserve v1.2 fallback in src/v1.2/legacy.config.ts.', [], {
+      artifacts: ['src/v1.2/legacy.config.ts']
+    });
+
+    const ledger = new TaskLedger(ws);
+
+    // 1. Multiple positive + multiple negative paths
+    const multiTask = ledger.create({
+      goal: 'Align src/alpha.ts and src/beta.ts but src/press.ts and src/gamma.ts must remain unchanged',
+      constraints: ['Leave src/press.ts and src/gamma.ts untouched'],
+      acceptanceCriteria: ['src/alpha.ts and src/beta.ts pass unit checks'],
+      sourceRefs: ['src/alpha.ts', 'src/beta.ts', 'src/press.ts', 'src/gamma.ts']
+    });
+    const multiBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: multiTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    const multiStatements = multiBrief.memories.map((m: { statement: string }) => m.statement);
+    expect(multiStatements).toEqual(expect.arrayContaining([
+      'ALPHA RULE: Validate framing in src/alpha.ts.',
+      'BETA RULE: Emit sequence numbers in src/beta.ts.'
+    ]));
+    expect(multiStatements).toHaveLength(2);
+    expect(multiBrief.coverage.relevantReturned).toBe(true);
+
+    // 2. Negative-only instruction (unambiguous): excludes negative-scope memories cleanly without false positives
+    const negOnlyTask = ledger.create({
+      goal: 'Do not modify src/press.ts or src/gamma.ts',
+      constraints: ['src/press.ts and src/gamma.ts must remain unchanged'],
+      acceptanceCriteria: ['Leave src/press.ts untouched'],
+      sourceRefs: ['src/press.ts', 'src/gamma.ts']
+    });
+    const negOnlyBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: negOnlyTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    expect(negOnlyBrief.constraints).toEqual(['src/press.ts and src/gamma.ts must remain unchanged']);
+    expect(negOnlyBrief.memories).toBeUndefined();
+    expect(negOnlyBrief.coverage.relevantReturned).toBe(false);
+    expect(negOnlyBrief.coverage.evaluation).toBe('partial_retrieval'); // unlinked workspace memories exist on alpha/beta/v1.2
+
+    // Fresh workspace with ONLY negative-only task + its excluded-path memory -> evaluated_zero_matches (not uncertain)
+    const negWs = makeWorkspace('hm-v3-negonly-');
+    writeFiles(negWs, { 'src/press.ts': 'export const P = 1;\n', 'src/gamma.ts': 'export const G = 1;\n' });
+    const negMem = new TemporalMemoryEngine(negWs);
+    negMem.remember('decision', 'PRESS ONLY: Unrelated press detail in src/press.ts.', [], { artifacts: ['src/press.ts'] });
+    const negLedger = new TaskLedger(negWs);
+    const pureNegTask = negLedger.create({
+      goal: 'Leave src/press.ts untouched; src/gamma.ts must remain unchanged',
+      constraints: ['No edits to src/press.ts or src/gamma.ts'],
+      acceptanceCriteria: ['src/press.ts and src/gamma.ts remain intact'],
+      sourceRefs: ['src/press.ts', 'src/gamma.ts']
+    });
+    const pureNegBrief = executeTaskTool(negWs, negLedger, 'hypersabmemory_task_context', { taskId: pureNegTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    expect(pureNegBrief.memories).toBeUndefined();
+    expect(pureNegBrief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      evaluation: 'evaluated_zero_matches',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: false,
+      reasons: ['evaluated_task_sources_no_relevant_matches']
+    });
+
+    // 3. Ordinary filenames and punctuation (`v1.2`, `parser.config.ts`, `e.g.`, parentheses, colons)
+    const dottedTask = ledger.create({
+      goal: 'Fix src/v1.2/parser.config.ts (step 1): handle foo.bar, e.g. UTF-8 BOM, then run checks.',
+      constraints: ['Keep src/v1.2/legacy.config.ts intact (step 2): e.g. no breaking changes.'],
+      acceptanceCriteria: ['`src/v1.2/parser.config.ts` strips UTF-8 BOM'],
+      sourceRefs: ['src/v1.2/parser.config.ts', 'src/v1.2/legacy.config.ts']
+    });
+    const dottedBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: dottedTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    expect(dottedBrief.memories.map((m: { statement: string }) => m.statement)).toEqual([
+      'PARSER CONFIG: Strip UTF-8 BOM in src/v1.2/parser.config.ts.'
+    ]);
+  });
+
+  it('uses conservative fallback and partial_retrieval coverage (never evaluated_zero_matches) on ambiguous conjunctions', () => {
+    const ws = makeWorkspace();
+    writeFiles(ws, {
+      'src/glyph.ts': 'export const GLYPH = 1;\n',
+      'src/press.ts': 'export const PRESS = 1;\n'
+    });
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'GLYPH RULE: Kerning offset stored in src/glyph.ts.', [], { artifacts: ['src/glyph.ts'] });
+    mem.remember('decision', 'PRESS RULE: Margin calibration in src/press.ts.', [], { artifacts: ['src/press.ts'] });
+
+    const ledger = new TaskLedger(ws);
+    const ambiguousGoals = [
+      'Align src/glyph.ts or src/press.ts must remain unchanged',
+      'Update src/glyph.ts and/or avoid touching src/press.ts',
+      'Keep src/press.ts untouched and src/glyph.ts'
+    ];
+
+    for (const goal of ambiguousGoals) {
+      const task = ledger.create({
+        goal,
+        constraints: [goal],
+        acceptanceCriteria: ['Scope uncertainty is never masked as zero matches'],
+        sourceRefs: ['src/glyph.ts', 'src/press.ts']
+      });
+      const brief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, brief: true })!
+        .structuredContent as Record<string, any>;
+
+      expect(brief.constraints, goal).toEqual([goal]);
+      expect(brief.memories.some((m: { statement: string }) => m.statement.includes('src/glyph.ts')), goal).toBe(true);
+      expect(brief.coverage.evaluation, goal).toBe('partial_retrieval');
+      expect(brief.coverage.evaluation, goal).not.toBe('evaluated_zero_matches');
+      expect(brief.coverage.additionalRetrievalRecommended, goal).toBe(true);
+      expect(brief.coverage.reasons, goal).toContain('scope_interpretation_uncertain');
+      expect(brief.coverage.suggestedTools, goal).toEqual(expect.arrayContaining(['query_evidence', 'get_context']));
+    }
+
+    // Even if NO candidate memory matches heuristically, uncertain scope MUST report partial_retrieval (NEVER evaluated_zero_matches)
+    const emptyMatchWs = makeWorkspace('hm-v3-uncertain-nomatch-');
+    writeFiles(emptyMatchWs, { 'src/glyph.ts': 'export const G = 1;\n', 'src/press.ts': 'export const P = 1;\n' });
+    new TemporalMemoryEngine(emptyMatchWs).remember('decision', 'Calibration constant 42.', [], { artifacts: ['src/glyph.ts'] });
+    const emLedger = new TaskLedger(emptyMatchWs);
+    const uncertainNoMatchTask = emLedger.create({
+      goal: 'Keep src/press.ts untouched and/or src/glyph.ts',
+      acceptanceCriteria: ['Confirm calibration'],
+      sourceRefs: ['src/glyph.ts', 'src/press.ts']
+    });
+    const uncertainBrief = executeTaskTool(emptyMatchWs, emLedger, 'hypersabmemory_task_context', {
+      taskId: uncertainNoMatchTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(uncertainBrief.coverage.evaluation).toBe('partial_retrieval');
+    expect(uncertainBrief.coverage.additionalRetrievalRecommended).toBe(true);
+    expect(uncertainBrief.coverage.reasons).toContain('scope_interpretation_uncertain');
   });
 });

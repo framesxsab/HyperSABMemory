@@ -109,60 +109,146 @@ const PATH_STOP_TERMS = new Set([
   'stay', 'remain', 'wait', 'check', 'checks', 'all', 'any', 'every', 'each', 'other'
 ]);
 
-const CLAUSE_SPLIT_RE =
-  /\s*(?:[;\n]+|(?<=\S)\.\s+(?=[A-Za-z])|(?:,\s+|\s+)(?=(?:while\s+(?:leaving|keeping)|but\s+(?:leave|keep|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|never|avoid|no\s+(?:edits?|changes?|modifications?))|without\s+(?:touching|modifying|editing|changing|altering)|rather\s+than\s+(?:touching|modifying|editing|changing)|instead\s+of\s+(?:touching|modifying|editing|changing)|and\s+(?:do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|never|avoid|leave|keep|no\s+(?:edits?|changes?|modifications?)))\b)|,\s+(?=(?:while|but|yet|rather\s+than|instead\s+of)\b))/i;
+const STRONG_CLAUSE_SPLIT_RE =
+  /\s*(?:[;\n]+|(?<!\be\.g|\bi\.e|\betc)(?<=\S)\.\s+(?=[A-Za-z])|(?:,\s+|\s+)(?=(?:but|yet|however|whereas|while|although|though|except(?:\s+for)?|without|unless|rather\s+than|instead\s+of)\b))\s*/i;
 
-const NEGATIVE_SCOPE_PATTERN =
-  /\b(?:untouched|unchanged|unrelated|as-is|off-limits|out\s+of\s+scope|(?:(?:do|must|should|can|will)\s+not|don't|mustn't|shouldn't|never|cannot)\s+(?:touch|modify|edit|change|alter)|must\s+not\s+be\s+(?:touched|modified|edited|changed|altered)|avoid\s+(?:touching|modifying|editing|changing|altering)|without\s+(?:touching|modifying|editing|changing|altering)|no\s+(?:edits?|changes?|modifications?)\s+(?:in|to)|(?:leave|keep)\s+(?:(?!\.\s|[;,\n]).){1,120}?\s+(?:untouched|unchanged|intact|as-is|alone)|(?:remain|remains|stay|stays)\s+(?:untouched|unchanged|intact|as-is))\b/i;
+const ACTION_VERB_PATTERN =
+  'touch(?:ing|ed)?|modif(?:y|ying|ied)|edit(?:ing|ed)?|chang(?:e|ing|ed)|alter(?:ing|ed)?|updat(?:e|ing|ed)|rewrit(?:e|ing|ten)|refactor(?:ing|ed)?|break(?:ing)?';
+
+const NEGATED_SPAN_RE = new RegExp(
+  `\\b(?:(?:do|does|did|must|should|can|will|may|need)\\s+not|don't|doesn't|mustn't|shouldn't|cannot|can't|won't|never|avoid|without)\\s+(?:to\\s+)?(?:be\\s+)?(?:${ACTION_VERB_PATTERN})(?:\\s+(?:and\\/or|and|or)\\s+(?:${ACTION_VERB_PATTERN}))*\\b|\\b(?:no|zero)\\s+(?:further\\s+|new\\s+|additional\\s+)?(?:edits?|changes?|modifications?|updates?)\\b`,
+  'gi'
+);
+
+const NEGATIVE_PREDICATE_RE = new RegExp(
+  `\\b(?:untouched|unchanged|unmodified|unrelated|as-is|off-limits|out\\s+of\\s+scope|(?:remain|remains|remaining|stay|stays|staying|keep|keeps|keeping|leave|leaves|leaving|left)\\b(?:(?![;\\n]|\\.\\s).){0,120}?\\b(?:untouched|unchanged|unmodified|intact|as-is|alone))\\b|${NEGATED_SPAN_RE.source}`,
+  'i'
+);
+
+const POST_NOMINAL_NEG_END_RE =
+  /\b(?:untouched|unchanged|unmodified|intact|as-is|alone|unrelated|off-limits|out\s+of\s+scope)[.)`"']*$/i;
+
+const POSITIVE_ACTION_RE =
+  /\b(?:align|fix|update|edit|modify|change|alter|refactor|implement|add|remove|delete|wire|create|build|write|verify|test|check|review|inspect|audit|support|handle|resolve|reconcile|restore|enforce|compute|record|attach)\b/i;
+
+const WRAPPER_STASIS_RE =
+  /^\s*(?:verify|check|ensure|confirm|make\s+sure)\s+(?:that\s+)?(?:(?![;,\n]|\.\s).){1,120}?\b(?:remain|remains|stay|stays)\s+(?:untouched|unchanged|unmodified|intact|as-is)\b/i;
 
 function normalizeWordPath(word: string): string {
-  return sourceKey(word.replace(/^[^/\w.]+|[.:!?]+$/g, ''));
+  return sourceKey(word.replace(/^[^/\w.]+|[.:!?`]+$/g, ''));
 }
 
 function splitScopeClauses(text: string): string[] {
   return text
-    .split(CLAUSE_SPLIT_RE)
+    .split(STRONG_CLAUSE_SPLIT_RE)
     .map(part => part.trim())
     .filter(Boolean);
+}
+
+function hasUnnegatedPositiveAction(clause: string): boolean {
+  if (WRAPPER_STASIS_RE.test(clause)) return false;
+  const withoutNegated = clause.replace(NEGATED_SPAN_RE, ' ');
+  return POSITIVE_ACTION_RE.test(withoutNegated);
+}
+
+function collectKnownPaths(clauses: string[], known: Set<string>): Set<string> {
+  const matched = new Set<string>();
+  for (const token of clauses.join(' ').replace(/\\/g, '/').split(/[\s"'`(),;\[\]]+/)) {
+    const key = normalizeWordPath(token);
+    if (key && known.has(key)) matched.add(key);
+  }
+  return matched;
 }
 
 function partitionBriefTaskScope(
   task: TaskRecord,
   knownSources: TaskSource[]
-): { positiveText: string; focusPaths: Set<string>; excludedPaths: Set<string> } {
+): { positiveText: string; focusPaths: Set<string>; excludedPaths: Set<string>; uncertainScope: boolean } {
   const known = new Set(knownSources.map(source => sourceKey(source.path)));
   const positiveClauses: string[] = [];
   const negativeClauses: string[] = [];
+  let uncertainScope = false;
 
   for (const field of [task.goal, task.nextAction, ...task.constraints, ...task.acceptanceCriteria]) {
     if (!field) continue;
     for (const clause of splitScopeClauses(field)) {
-      if (NEGATIVE_SCOPE_PATTERN.test(clause)) {
-        negativeClauses.push(clause);
-      } else {
+      const hasNegative = NEGATIVE_PREDICATE_RE.test(clause);
+      if (!hasNegative) {
         positiveClauses.push(clause);
+        continue;
+      }
+
+      const hasPositive = hasUnnegatedPositiveAction(clause);
+      if (!hasPositive) {
+        const negParts = clause
+          .split(/(?:\s*,\s*(?:and\s+)?|\s+\b(?:and\/or|and|or)\b\s+)/i)
+          .map(part => part.trim())
+          .filter(Boolean);
+        let sawPostNominalNeg = false;
+        let trailingUncertain = false;
+        for (const part of negParts) {
+          if (sawPostNominalNeg && !NEGATIVE_PREDICATE_RE.test(part) && collectKnownPaths([part], known).size > 0) {
+            trailingUncertain = true;
+            positiveClauses.push(part);
+          } else {
+            negativeClauses.push(part);
+            if (POST_NOMINAL_NEG_END_RE.test(part)) sawPostNominalNeg = true;
+          }
+        }
+        if (trailingUncertain) uncertainScope = true;
+        continue;
+      }
+
+      if (/\b(?:and\/or|or)\b/i.test(clause)) {
+        uncertainScope = true;
+        positiveClauses.push(clause);
+        continue;
+      }
+
+      const subParts = clause
+        .split(/(?:\s*,\s*(?:and\s+)?|\s+\band\b\s+)/i)
+        .map(part => part.trim())
+        .filter(Boolean);
+
+      if (subParts.length <= 1) {
+        uncertainScope = true;
+        positiveClauses.push(clause);
+        continue;
+      }
+
+      const classified = subParts.map(part => ({
+        part,
+        pos: hasUnnegatedPositiveAction(part),
+        neg: NEGATIVE_PREDICATE_RE.test(part),
+        hasKnownPath: collectKnownPaths([part], known).size > 0
+      }));
+      const cleanSplit = classified.every(item => (item.pos && !item.neg) || (item.neg && !item.pos) || !item.hasKnownPath);
+      if (!cleanSplit) {
+        uncertainScope = true;
+      }
+      for (const item of classified) {
+        if (item.neg && !item.pos) {
+          negativeClauses.push(item.part);
+        } else {
+          positiveClauses.push(item.part);
+        }
       }
     }
   }
 
-  const collectKnownPaths = (clauses: string[]): Set<string> => {
-    const matched = new Set<string>();
-    for (const token of clauses.join(' ').replace(/\\/g, '/').split(/[\s"'(),;]+/)) {
-      const key = normalizeWordPath(token);
-      if (key && known.has(key)) matched.add(key);
-    }
-    return matched;
-  };
-
-  const focusPaths = collectKnownPaths(positiveClauses);
-  const excludedPaths = collectKnownPaths(negativeClauses);
+  const focusPaths = collectKnownPaths(positiveClauses, known);
+  const excludedPaths = collectKnownPaths(negativeClauses, known);
   for (const positive of focusPaths) {
-    excludedPaths.delete(positive);
+    if (excludedPaths.has(positive)) {
+      uncertainScope = true;
+      excludedPaths.delete(positive);
+    }
   }
   return {
     positiveText: positiveClauses.join(' '),
     focusPaths,
-    excludedPaths
+    excludedPaths,
+    uncertainScope
   };
 }
 
@@ -177,6 +263,7 @@ function collectBriefTaskMemoryAnalysis(
   validMemories: BriefCollectedMemory[];
   workspaceActiveCount: number;
   unlinkedWorkspaceCount: number;
+  uncertainScope: boolean;
 } {
   const hasStoreArtifacts = TemporalMemoryEngine.hasStoreArtifacts(workspaceDir);
   if (!hasStoreArtifacts) {
@@ -185,7 +272,8 @@ function collectBriefTaskMemoryAnalysis(
       hasStoreArtifacts: false,
       validMemories: [],
       workspaceActiveCount: 0,
-      unlinkedWorkspaceCount: 0
+      unlinkedWorkspaceCount: 0,
+      uncertainScope: false
     };
   }
   const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
@@ -195,7 +283,8 @@ function collectBriefTaskMemoryAnalysis(
       hasStoreArtifacts: true,
       validMemories: [],
       workspaceActiveCount: 0,
-      unlinkedWorkspaceCount: 0
+      unlinkedWorkspaceCount: 0,
+      uncertainScope: false
     };
   }
 
@@ -204,11 +293,18 @@ function collectBriefTaskMemoryAnalysis(
     .filter(record => record.source !== 'auto' && !FILE_EVENT_FACT_PATTERN.test(record.content));
   const workspaceActiveCount = active.length;
   if (!workspaceActiveCount) {
-    return { hasStoreArtifacts: true, validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
+    const scopeCheck = partitionBriefTaskScope(task, allKnownSources);
+    return {
+      hasStoreArtifacts: true,
+      validMemories: [],
+      workspaceActiveCount: 0,
+      unlinkedWorkspaceCount: 0,
+      uncertainScope: scopeCheck.uncertainScope
+    };
   }
 
   const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
-  const { positiveText, focusPaths, excludedPaths } = partitionBriefTaskScope(task, allKnownSources);
+  const { positiveText, focusPaths, excludedPaths, uncertainScope } = partitionBriefTaskScope(task, allKnownSources);
   const queryTerms = new Set(tokenizeSearchQuery(positiveText).filter(term => !PATH_STOP_TERMS.has(term)));
 
   let unlinkedWorkspaceCount = 0;
@@ -244,7 +340,7 @@ function collectBriefTaskMemoryAnalysis(
 
     const relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
     const relevant = onlyExcludedPaths
-      ? matchedTerms >= 2
+      ? false
       : focusPaths.size > 0
         ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
         : (matchedTerms >= 1 || active.length <= 5);
@@ -260,6 +356,7 @@ function collectBriefTaskMemoryAnalysis(
     hasStoreArtifacts: true,
     workspaceActiveCount,
     unlinkedWorkspaceCount,
+    uncertainScope,
     validMemories: candidates.map(({ record, matchedSources, relevanceScore, relevant }) => {
       const guidance = record.errorsAndFixes?.trim();
       return {
@@ -442,6 +539,11 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       coverageReasons.push('historical_memory_origin_unverified');
       suggestedToolsSet.add('grounded_query');
     }
+    if (analysis.uncertainScope) {
+      coverageReasons.push('scope_interpretation_uncertain');
+      suggestedToolsSet.add('query_evidence');
+      suggestedToolsSet.add('get_context');
+    }
     if (omittedLowRelevanceCount > 0) {
       coverageReasons.push(
         returnedRelevantMemoryCount > 0
@@ -450,13 +552,14 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       );
     } else if (!analysis.unavailableReason && analysis.workspaceActiveCount === 0) {
       coverageReasons.push('evaluated_task_sources_store_empty');
-    } else if (!analysis.unavailableReason && coverageReasons.length === 1 && historicalEvidenceStatus === 'unknown_unhashed') {
+    } else if (!analysis.unavailableReason && !analysis.uncertainScope && coverageReasons.length === 1 && historicalEvidenceStatus === 'unknown_unhashed') {
       coverageReasons.push('task_linked_matches_returned');
     }
 
     const evaluation: TaskLinkedMemoryEvaluation = analysis.unavailableReason
       ? 'unavailable'
       : (
+          analysis.uncertainScope ||
           staleSourceItems.length > 0 ||
           analysis.unlinkedWorkspaceCount > 0 ||
           missedRelevantMemories > 0 ||
