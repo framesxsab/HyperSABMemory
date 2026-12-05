@@ -38,6 +38,14 @@ export const MEMORY_LOG_MALFORMED_OMITTED_NOTICE =
 
 const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 
+export interface ActiveMemorySnapshotToken {
+  epoch: number;
+  storeSize: number;
+  storeMtimeMs: number;
+  tombstoneSize: number | null;
+  tombstoneMtimeMs: number | null;
+}
+
 export interface LineSpan {
   start: number;
   end: number;
@@ -541,6 +549,14 @@ export class TemporalMemoryEngine {
    */
   public getActive(): MemoryRecord[] {
     return this.store.getActive();
+  }
+
+  public getActiveSnapshot(prev?: ActiveMemorySnapshotToken): {
+    reused: boolean;
+    records: MemoryRecord[];
+    token?: ActiveMemorySnapshotToken;
+  } {
+    return this.store.getActiveSnapshot(prev);
   }
 
   private formatSummary(active: MemoryRecord[]): string {

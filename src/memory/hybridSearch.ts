@@ -4,7 +4,7 @@
  * and BM25 token matching into a unified Reciprocal Rank Fusion (RRF) search pipeline.
  */
 
-import { TemporalMemoryEngine } from './temporalMemory.js';
+import { TemporalMemoryEngine, type ActiveMemorySnapshotToken } from './temporalMemory.js';
 import { StructuralGraphEngine } from './structuralGraph.js';
 import { MemoryRecord } from './sqliteStore.js';
 import { performance } from 'node:perf_hooks';
@@ -90,6 +90,7 @@ export function tokenizeSearchQuery(text: string): string[] {
 }
 
 function collectRecordPaths(record: MemoryRecord): string[] {
+  if (!record.artifacts?.length && !record.evidence?.length) return [];
   const seen = new Set<string>();
   const combined: string[] = [];
   for (const item of [...(record.artifacts ?? []), ...((record.evidence ?? []).map(ref => ref.path))]) {
@@ -185,11 +186,27 @@ export class HybridSearchEngine {
   private memory: Pick<TemporalMemoryEngine, 'getActive'>;
   private graph: StructuralGraphEngine;
   private cachePrefix: string;
+  private lastActiveRecords?: MemoryRecord[];
+  private lastSnapshotToken?: ActiveMemorySnapshotToken;
 
   constructor(workspaceDir: string = process.cwd(), memory?: Pick<TemporalMemoryEngine, 'getActive'>, graph?: StructuralGraphEngine) {
     this.memory = memory ?? new TemporalMemoryEngine(workspaceDir);
     this.graph = graph ?? new StructuralGraphEngine(workspaceDir);
     this.cachePrefix = `${path.resolve(workspaceDir)}\0`;
+  }
+
+  private getActiveRecords(): MemoryRecord[] {
+    const snapshotFn = (this.memory as Partial<TemporalMemoryEngine>).getActiveSnapshot;
+    if (typeof snapshotFn !== 'function') {
+      return this.memory.getActive();
+    }
+    const snapshot = snapshotFn.call(this.memory, this.lastActiveRecords ? this.lastSnapshotToken : undefined);
+    if (snapshot.reused && this.lastActiveRecords !== undefined) {
+      return this.lastActiveRecords;
+    }
+    this.lastActiveRecords = snapshot.token ? snapshot.records : undefined;
+    this.lastSnapshotToken = snapshot.token;
+    return snapshot.records;
   }
 
   /**
@@ -228,7 +245,7 @@ export class HybridSearchEngine {
     if (!qLower) return [];
 
     let started = timing ? performance.now() : 0;
-    const records = this.memory.getActive();
+    const records = this.getActiveRecords();
     const queryTokens = tokenizeSearchQuery(trimmed);
     const queryTerms = new Set(queryTokens);
     const identifiers = queryIdentifiers(trimmed);

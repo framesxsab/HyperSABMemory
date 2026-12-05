@@ -16,6 +16,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+const LOCAL_HOSTNAME = os.hostname();
+
 export interface LockSentinel {
   pid: number;
   acquiredAt: number;
@@ -341,7 +343,7 @@ function tryAcquire(lockPath: string): TryAcquireResult {
     pid: lease.pid,
     token: lease.token,
     acquiredAt: lease.acquiredAt,
-    hostname: os.hostname()
+    hostname: LOCAL_HOSTNAME
   };
   const payloadBuf = Buffer.from(JSON.stringify(sentinel), 'utf-8');
 
@@ -358,7 +360,6 @@ function tryAcquire(lockPath: string): TryAcquireResult {
 
   try {
     writeBufferCompletely(fd, payloadBuf);
-    fs.fsyncSync(fd);
     fs.closeSync(fd);
   } catch (err) {
     try {
@@ -422,17 +423,24 @@ export function releaseFileLock(lockPath: string, leaseOrToken?: FileLockLease |
     activeLeases.delete(resolvedPath);
   }
 
-  const inspection = inspectFileLock(lockPath);
-  if (!inspection.exists) {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(lockPath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
     return false;
   }
-  if (inspection.status === 'corrupt') {
+
+  const sentinel = parseSentinel(raw);
+  if (!sentinel) {
     return false;
   }
-  if (inspection.sentinel.pid !== process.pid) {
+  if (sentinel.pid !== process.pid) {
     return false;
   }
-  if (expectedToken !== undefined && inspection.sentinel.token !== expectedToken) {
+  if (expectedToken !== undefined && sentinel.token !== expectedToken) {
     return false;
   }
 

@@ -334,6 +334,7 @@ export class SqliteStore {
   private failedTemporaryContents?: string;
   private lastStateClassification?: MemoryStoreStateClassification;
   private initialized = false;
+  private cacheEpoch = 0;
 
   constructor(baseDir: string = '.hypersabmemory', deferLoad = false) {
     this.storagePath = path.join(baseDir, 'memory_store.json');
@@ -374,6 +375,11 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = undefined;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = undefined;
+    this.cacheEpoch += 1;
+  }
+
+  public getCacheEpoch(): number {
+    return this.cacheEpoch;
   }
 
   private applyLoadedCandidate(
@@ -395,6 +401,7 @@ export class SqliteStore {
     this.loadedPendingBuffer = undefined;
     this.cachedActive = undefined;
     this.lastStateClassification = classification;
+    this.cacheEpoch += 1;
   }
 
   private inspectStoreCandidate(
@@ -1782,6 +1789,83 @@ export class SqliteStore {
         }
       );
     }
+  }
+
+  public getActiveSnapshot(prev?: {
+    epoch: number;
+    storeSize: number;
+    storeMtimeMs: number;
+    tombstoneSize: number | null;
+    tombstoneMtimeMs: number | null;
+  }): {
+    reused: boolean;
+    records: MemoryRecord[];
+    token?: {
+      epoch: number;
+      storeSize: number;
+      storeMtimeMs: number;
+      tombstoneSize: number | null;
+      tombstoneMtimeMs: number | null;
+    };
+  } {
+    if (
+      prev !== undefined &&
+      prev.epoch === this.cacheEpoch &&
+      this.cachedActive !== undefined &&
+      this.lastStateClassification === 'valid_primary' &&
+      !fs.existsSync(this.lockPath) &&
+      !fs.existsSync(this.pendingPath)
+    ) {
+      try {
+        const st = fs.statSync(this.storagePath);
+        const tombExists = fs.existsSync(this.tombstonePath);
+        const tombMatches =
+          (!tombExists && prev.tombstoneSize === null) ||
+          (tombExists &&
+            prev.tombstoneSize !== null &&
+            (() => {
+              const tst = fs.statSync(this.tombstonePath);
+              return tst.size === prev.tombstoneSize && tst.mtimeMs === prev.tombstoneMtimeMs;
+            })());
+        if (
+          st.size === prev.storeSize &&
+          st.mtimeMs === prev.storeMtimeMs &&
+          tombMatches &&
+          !fs.existsSync(this.lockPath) &&
+          !fs.existsSync(this.pendingPath)
+        ) {
+          return { reused: true, records: [], token: prev };
+        }
+      } catch {
+        // Fall through to full locked read on any stat error or concurrent change.
+      }
+    }
+
+    const records = this.getActive();
+    try {
+      if (
+        this.lastStateClassification === 'valid_primary' &&
+        !fs.existsSync(this.lockPath) &&
+        !fs.existsSync(this.pendingPath)
+      ) {
+        const st = fs.statSync(this.storagePath);
+        const tombStat = fs.existsSync(this.tombstonePath) ? fs.statSync(this.tombstonePath) : null;
+        return {
+          reused: false,
+          records,
+          token: {
+            epoch: this.cacheEpoch,
+            storeSize: st.size,
+            storeMtimeMs: st.mtimeMs,
+            tombstoneSize: tombStat ? tombStat.size : null,
+            tombstoneMtimeMs: tombStat ? tombStat.mtimeMs : null
+          }
+        };
+      }
+    } catch {
+      // Omit token when stat fails.
+    }
+    return { reused: false, records };
   }
 
   public getActive(): MemoryRecord[] {
