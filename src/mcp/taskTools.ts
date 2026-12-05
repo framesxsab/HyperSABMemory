@@ -557,10 +557,14 @@ function taskAnswerBundle(
       coverageReasons.push('historical_memory_origin_unverified');
       suggestedToolsSet.add('grounded_query');
     }
-    if (!analysis.unavailableReason && !isExplicit && (analysis.workspaceActiveCount > 0 || relevantReturned)) {
+    if (!analysis.unavailableReason && !isExplicit) {
       coverageReasons.push(scopeSpec.mode === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope');
-      suggestedToolsSet.add('query_evidence');
-      suggestedToolsSet.add('get_context');
+      if (analysis.workspaceActiveCount > 0) {
+        suggestedToolsSet.add('query_evidence');
+        suggestedToolsSet.add('get_context');
+      } else {
+        suggestedToolsSet.add('grounded_query');
+      }
     }
     if (!analysis.unavailableReason && analysis.workspaceActiveCount === 0 && scopeSpec.mode !== 'explicit_empty') {
       coverageReasons.push('evaluated_task_sources_store_empty');
@@ -585,7 +589,7 @@ function taskAnswerBundle(
       analysis.unlinkedWorkspaceCount > 0 ||
       missedRelevantMemories > 0 ||
       selectedLinks.length < validLinks.length ||
-      (!isExplicit && (analysis.workspaceActiveCount > 0 || relevantReturned));
+      !isExplicit;
 
     const evaluation: TaskLinkedMemoryEvaluation = analysis.unavailableReason
       ? 'unavailable'

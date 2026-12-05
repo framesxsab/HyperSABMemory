@@ -1088,4 +1088,179 @@ describe('Explicit Retrieval Scope Architecture (brief includePaths / excludePat
       expect(nlBrief.coverage.suggestedTools, prompt).toEqual(expect.arrayContaining(['query_evidence', 'get_context']));
     }
   });
+
+  it('decouples scope certainty from memory availability across 4x4 scope-by-store matrix including valid empty store paired negation', () => {
+    const setupWorkspace = (storeState: 'empty_valid' | 'populated' | 'absent' | 'unreadable') => {
+      const ws = makeWorkspace(`hm-v2-matrix-${storeState}-`);
+      writeFiles(ws, {
+        'src/glyph.ts': 'export const G = 1;\n',
+        'src/press.ts': 'export const P = 1;\n'
+      });
+      if (storeState === 'populated') {
+        const mem = new TemporalMemoryEngine(ws);
+        mem.remember('decision', 'GLYPH RULE: Baseline 2px in src/glyph.ts.', [], { artifacts: ['src/glyph.ts'] });
+        mem.remember('decision', 'PRESS RULE: CMYK in src/press.ts.', [], { artifacts: ['src/press.ts'] });
+      }
+      const ledger = new TaskLedger(ws);
+      const inferredTask = ledger.create({
+        goal: 'Do not modify neither src/glyph.ts nor src/press.ts',
+        constraints: ['Do not modify neither src/glyph.ts nor src/press.ts'],
+        acceptanceCriteria: ['Confirm constraints remain verbatim'],
+        sourceRefs: ['src/glyph.ts', 'src/press.ts']
+      });
+      const unspecifiedTask = ledger.create({
+        goal: 'Continue pending task cleanly',
+        constraints: ['Preserve public contract'],
+        acceptanceCriteria: ['Pass checks'],
+        sourceRefs: ['src/glyph.ts', 'src/press.ts']
+      });
+      if (storeState === 'empty_valid') {
+        // Initialize a valid empty store (memory_store.json = [])
+        fs.mkdirSync(path.join(ws, '.hypersabmemory'), { recursive: true });
+        fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), '[]\n', 'utf8');
+      } else if (storeState === 'unreadable') {
+        fs.mkdirSync(path.join(ws, '.hypersabmemory'), { recursive: true });
+        fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), '{invalid-json', 'utf8');
+      }
+      return { ws, ledger, inferredTask, unspecifiedTask };
+    };
+
+    const scopeCases = [
+      { key: 'explicit', useTask: 'inferred' as const, args: { includePaths: ['src/glyph.ts'], excludePaths: ['src/press.ts'] } },
+      { key: 'explicit_empty', useTask: 'unspecified' as const, args: { includePaths: [] as string[] } },
+      { key: 'inferred', useTask: 'inferred' as const, args: {} },
+      { key: 'unspecified', useTask: 'unspecified' as const, args: {} }
+    ];
+
+    // 1. Valid empty store: inferred & unspecified preserve partial_retrieval + additionalRetrievalRecommended=true WITHOUT recommending query_evidence/get_context on empty store
+    const emptyCtx = setupWorkspace('empty_valid');
+    for (const sc of scopeCases) {
+      const taskId = sc.useTask === 'inferred' ? emptyCtx.inferredTask.id : emptyCtx.unspecifiedTask.id;
+      const res = executeTaskTool(emptyCtx.ws, emptyCtx.ledger, 'hypersabmemory_task_context', {
+        taskId,
+        brief: true,
+        ...sc.args
+      })!;
+      expect(res.isError, `empty_valid:${sc.key}`).not.toBe(true);
+      const body = res.structuredContent as Record<string, any>;
+      expect(body.coverage.scopeMode, sc.key).toBe(sc.key);
+      if (sc.key === 'explicit') {
+        expect(body.coverage).toEqual({
+          scope: 'task_linked_memories_only',
+          scopeMode: 'explicit',
+          evaluation: 'evaluated_zero_matches',
+          relevantReturned: false,
+          historicalEvidenceStatus: 'none',
+          additionalRetrievalRecommended: false,
+          reasons: ['evaluated_task_sources_store_empty']
+        });
+      } else if (sc.key === 'explicit_empty') {
+        expect(body.coverage).toEqual({
+          scope: 'task_linked_memories_only',
+          scopeMode: 'explicit_empty',
+          evaluation: 'evaluated_zero_matches',
+          relevantReturned: false,
+          historicalEvidenceStatus: 'none',
+          additionalRetrievalRecommended: false,
+          reasons: ['explicit_empty_include_scope']
+        });
+      } else {
+        const expectedReason = sc.key === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope';
+        expect(body.coverage, sc.key).toEqual({
+          scope: 'task_linked_memories_only',
+          scopeMode: sc.key,
+          evaluation: 'partial_retrieval',
+          relevantReturned: false,
+          historicalEvidenceStatus: 'none',
+          additionalRetrievalRecommended: true,
+          suggestedTools: ['grounded_query'],
+          reasons: [expectedReason, 'evaluated_task_sources_store_empty']
+        });
+        expect(body.coverage.suggestedTools).not.toContain('query_evidence');
+        expect(body.coverage.suggestedTools).not.toContain('get_context');
+      }
+    }
+
+    // Also verify empty store formed by forgetting all previously recorded facts behaves identically
+    const forgottenWs = makeWorkspace('hm-v2-forgotten-empty-');
+    writeFiles(forgottenWs, { 'src/glyph.ts': 'export const G = 1;\n', 'src/press.ts': 'export const P = 1;\n' });
+    const fMem = new TemporalMemoryEngine(forgottenWs);
+    const fRec = fMem.remember('decision', 'Stale note', [], { artifacts: ['src/glyph.ts'] });
+    fMem.forget(fRec.id);
+    const fLedger = new TaskLedger(forgottenWs);
+    const fTask = fLedger.create({
+      goal: 'Do not modify neither src/glyph.ts nor src/press.ts',
+      acceptanceCriteria: ['Verify constraints'],
+      sourceRefs: ['src/glyph.ts', 'src/press.ts']
+    });
+    const fBrief = executeTaskTool(forgottenWs, fLedger, 'hypersabmemory_task_context', { taskId: fTask.id, brief: true })!
+      .structuredContent as Record<string, any>;
+    expect(fBrief.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      scopeMode: 'inferred',
+      evaluation: 'partial_retrieval',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['inferred_scope_best_effort', 'evaluated_task_sources_store_empty']
+    });
+
+    // 2. Populated store across all 4 scope modes
+    const popCtx = setupWorkspace('populated');
+    for (const sc of scopeCases) {
+      const taskId = sc.useTask === 'inferred' ? popCtx.inferredTask.id : popCtx.unspecifiedTask.id;
+      const body = executeTaskTool(popCtx.ws, popCtx.ledger, 'hypersabmemory_task_context', {
+        taskId,
+        brief: true,
+        ...sc.args
+      })!.structuredContent as Record<string, any>;
+      expect(body.coverage.scopeMode, `populated:${sc.key}`).toBe(sc.key);
+      if (sc.key === 'explicit') {
+        expect(body.coverage.evaluation).toBe('evaluated_with_matches');
+        expect(body.coverage.historicalEvidenceStatus).toBe('unknown_unhashed');
+        expect(body.memories.map((m: { statement: string }) => m.statement)).toEqual([
+          'GLYPH RULE: Baseline 2px in src/glyph.ts.'
+        ]);
+      } else if (sc.key === 'explicit_empty') {
+        expect(body.memories).toBeUndefined();
+        expect(body.coverage.evaluation).toBe('evaluated_zero_matches');
+        expect(body.coverage.additionalRetrievalRecommended).toBe(false);
+      } else {
+        expect(body.coverage.evaluation).toBe('partial_retrieval');
+        expect(body.coverage.additionalRetrievalRecommended).toBe(true);
+        expect(body.coverage.suggestedTools).toEqual(expect.arrayContaining(['query_evidence', 'get_context']));
+      }
+    }
+
+    // 3. Absent store across all 4 scope modes preserves unavailable states
+    const absCtx = setupWorkspace('absent');
+    for (const sc of scopeCases) {
+      const taskId = sc.useTask === 'inferred' ? absCtx.inferredTask.id : absCtx.unspecifiedTask.id;
+      const body = executeTaskTool(absCtx.ws, absCtx.ledger, 'hypersabmemory_task_context', {
+        taskId,
+        brief: true,
+        ...sc.args
+      })!.structuredContent as Record<string, any>;
+      expect(body.coverage.scopeMode, `absent:${sc.key}`).toBe(sc.key);
+      expect(body.coverage.evaluation, `absent:${sc.key}`).toBe('unavailable');
+      expect(body.coverage.additionalRetrievalRecommended, `absent:${sc.key}`).toBe(false);
+      expect(body.coverage.reasons, `absent:${sc.key}`).toContain('no_memory_store_artifacts');
+    }
+
+    // 4. Unreadable store where reads are required fails closed with MEMORY_STORE_UNREADABLE across all 4 scope modes
+    const badCtx = setupWorkspace('unreadable');
+    for (const sc of scopeCases) {
+      const taskId = sc.useTask === 'inferred' ? badCtx.inferredTask.id : badCtx.unspecifiedTask.id;
+      const res = executeTaskTool(badCtx.ws, badCtx.ledger, 'hypersabmemory_task_context', {
+        taskId,
+        brief: true,
+        ...sc.args
+      })!;
+      expect(res.isError, `unreadable:${sc.key}`).toBe(true);
+      expect(res.structuredContent, `unreadable:${sc.key}`).toMatchObject({
+        error: { code: 'MEMORY_STORE_UNREADABLE' }
+      });
+    }
+  });
 });
