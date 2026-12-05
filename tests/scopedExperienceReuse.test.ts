@@ -49,15 +49,19 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
     });
     checkpointTask(ws, taskA.shortId, {
       agent: 'gemini-a',
-      decisions: ['Enforce TLS 1.3 cipher suites in src/tls.ts and reject TLS 1.1'],
+      decisions: ['Enforce TLS 1.3 cipher suites in src/tls.ts and reject TLS 1.1', 'Reject deprecated handshake defaults'],
+      evidencePaths: ['src/shared.ts'],
       rememberDecisions: true,
       release: true
     });
 
     const mem = new TemporalMemoryEngine(ws);
     const active = mem.getActive();
-    expect(active).toHaveLength(1);
-    expect(active[0].artifacts).toEqual(['src/tls.ts']);
+    expect(active).toHaveLength(2);
+    expect(active.find(record => record.content.startsWith('Enforce TLS'))?.artifacts).toEqual(['src/tls.ts']);
+    const uncited = active.find(record => record.content === 'Reject deprecated handshake defaults');
+    expect(uncited?.artifacts).toBeUndefined();
+    expect(uncited?.evidence).toBeUndefined();
 
     // Unrelated Task B shares src/shared.ts but works on src/csv.ts — must NOT import TLS guidance
     const ledger = new TaskLedger(ws);

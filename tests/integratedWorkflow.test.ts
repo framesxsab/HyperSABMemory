@@ -131,7 +131,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
       ws,
       parseCheckpointInput(JSON.stringify({
         summary: 'Raw prefix match regressed on nested paths',
-        decisions: ['Require boundary delimiter instead of raw prefix match'],
+        decisions: ['Require boundary delimiter instead of raw prefix match in src/matcher.ts'],
         evidence: [expRel, 'src/matcher.ts'],
         issues: ['raw_prefix_match failed nested path boundary'],
         next: 'Review matcher boundary fix and verify',

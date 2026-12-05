@@ -599,7 +599,10 @@ it('excludes superseded and forgotten records from grounded candidates', () => {
     const refs = captureTaskSources(dir, ['old.txt', 'new.txt']);
     const memory = new TemporalMemoryEngine(dir);
     const old = memory.remember('decision', 'lock recovery policy coordinates writer ownership', [], { artifacts: ['old.txt'] });
-    const current = memory.remember('decision', 'lock recovery policy coordinates writer ownership', [], { artifacts: ['new.txt'] });
+    const current = memory.supersedeDecision(old.id, {
+      content: 'lock recovery policy coordinates writer ownership',
+      structured: { artifacts: ['new.txt'] }
+    });
     const hybrid = new HybridSearchEngine(dir, memory);
     expect(searchGrounded(hybrid, dir, 'lock recovery policy', refs).candidates.map(item => item.recordId)).toEqual([current.id]);
     expect(current.id).not.toBe(old.id);

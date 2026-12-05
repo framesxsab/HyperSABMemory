@@ -234,10 +234,16 @@ function assertValidMemoryRecordWrite(record: Partial<MemoryRecord>): void {
       }
     }
   }
+  if (record.supersedes !== undefined && (typeof record.supersedes !== 'string' || !record.supersedes.trim())) {
+    throw new Error(`Invalid supersedes on record "${record.id}": must be a non-empty string`);
+  }
   if (record.supersedesIds !== undefined) {
     if (!Array.isArray(record.supersedesIds) || record.supersedesIds.some((id) => typeof id !== 'string' || !id.trim())) {
       throw new Error(`Invalid supersedesIds on record "${record.id}": must be an array of non-empty strings`);
     }
+  }
+  if (record.supersededBy !== undefined && (typeof record.supersededBy !== 'string' || !record.supersededBy.trim())) {
+    throw new Error(`Invalid supersededBy on record "${record.id}": must be a non-empty string`);
   }
   if (record.invalidationReason !== undefined && typeof record.invalidationReason !== 'string') {
     throw new Error(`Invalid invalidationReason on record "${record.id}": must be a string`);
@@ -255,12 +261,15 @@ function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
       return false;
     }
   }
+  if (candidate.supersedes !== undefined && (typeof candidate.supersedes !== 'string' || !candidate.supersedes.trim())) {
+    return false;
+  }
   if (candidate.supersedesIds !== undefined) {
     if (!Array.isArray(candidate.supersedesIds) || candidate.supersedesIds.some((id) => typeof id !== 'string' || !id.trim())) {
       return false;
     }
   }
-  if (candidate.supersededBy !== undefined && typeof candidate.supersededBy !== 'string') {
+  if (candidate.supersededBy !== undefined && (typeof candidate.supersededBy !== 'string' || !candidate.supersededBy.trim())) {
     return false;
   }
   if (candidate.invalidationReason !== undefined && typeof candidate.invalidationReason !== 'string') {

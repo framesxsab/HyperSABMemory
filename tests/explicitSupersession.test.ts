@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { HybridSearchEngine, TemporalMemoryEngine } from '../src/index.js';
+import { HybridSearchEngine, SqliteStore, TemporalMemoryEngine } from '../src/index.js';
 import { parseRememberArgs } from '../src/mcp/server.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
@@ -32,6 +32,23 @@ afterEach(() => {
 });
 
 describe('Explicit Decision Supersession (Backlog Item 3)', () => {
+  it('rejects invalid replacement links without changing primary or backup', () => {
+    const directory = path.join(makeWorkspace(), '.hypersabmemory');
+    const store = new SqliteStore(directory, true);
+    const original = store.set({ id: 'original', category: 'decision', content: 'Keep this record.' });
+    const primary = path.join(directory, 'memory_store.json');
+    const snapshot = () => [primary, `${primary}.bak`].map(file => fs.readFileSync(file));
+    const before = snapshot();
+
+    for (const field of ['supersedes', 'supersededBy']) {
+      const invalid = { id: 'invalid', category: 'decision' as const, content: 'Reject this.', [field]: 42 };
+      expect(() => store.set(invalid)).toThrow(`Invalid ${field}`);
+      expect(() => store.setAndSupersede(invalid, () => true)).toThrow(`Invalid ${field}`);
+    }
+    expect(snapshot()).toEqual(before);
+    expect(new SqliteStore(directory, true).getAll()).toEqual([original]);
+  });
+
   it('replaces targeted active decisions cleanly even with reworded replacement text while preserving invalidation history', () => {
     const ws = makeWorkspace();
     writeFiles(ws, { 'src/retry.ts': 'export const retryCount = 3;\n' });

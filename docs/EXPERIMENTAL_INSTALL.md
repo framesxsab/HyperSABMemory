@@ -59,13 +59,14 @@ Omit `--mcp-only` if you also want untracked IDE rule adapters written (`.cursor
 node $cli remember "LEGACY: Allow lenient timeouts in src/api.ts" -c decision --artifact src/api.ts --pin-evidence
 
 # Explicitly replace an outdated decision while preserving audit history
-node $cli supersede <old_id> "STRICT: Require 1500ms timeout in src/api.ts" `
+$oldId = 'mem_replace_with_the_id_printed_above'
+node $cli supersede $oldId "STRICT: Require 1500ms timeout in src/api.ts" `
   --reason "Close cascading slow-loris risk" `
   --intent "Bound slow upstream retries" `
   --artifact src/api.ts --pin-evidence
 
 # Inspect preserved invalidation history (superseded + forgotten chain)
-node $cli memory-history <old_id> --json
+node $cli memory-history $oldId --json
 ```
 
 ### Resume tasks with scoped brief retrieval & drift checks
@@ -75,7 +76,8 @@ node $cli memory-history <old_id> --json
 node $cli task start "Audit request timeouts" --source src/api.ts --acceptance "Keep handler non-blocking"
 
 # View lean brief context scoped strictly to selected files
-node $cli task show <shortId> --brief --include src/api.ts --json
+$shortId = 'task_replace_with_the_id_printed_above'
+node $cli task show $shortId --brief --include src/api.ts --json
 ```
 
 Over MCP (`hypersabmemory_task_context`), pass `{ taskId, brief: true, includePaths: ["src/api.ts"], excludePaths: ["src/other.ts"] }`:
@@ -85,6 +87,8 @@ Over MCP (`hypersabmemory_task_context`), pass `{ taskId, brief: true, includePa
 ---
 
 ## 4. Clean Uninstall
+
+Back up any memory and task history you want to keep before removing the workspace integration.
 
 ```powershell
 node $cli remove
