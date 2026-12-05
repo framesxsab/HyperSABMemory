@@ -1580,10 +1580,23 @@ export class SqliteStore {
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
 
+      const rawExplicit = options?.explicitSupersedeIds ?? record.supersedesIds;
+      const incomingExisting = this.memoryMap.get(record.id);
+      const tombstones = this.parseTombstones(this.loadedTombstonesBuffer);
+      const incomingIsTerminal =
+        record.status === 'forgotten' ||
+        record.status === 'superseded' ||
+        incomingExisting?.status === 'forgotten' ||
+        incomingExisting?.status === 'superseded' ||
+        tombstones.has(record.id);
+
       const dedupedExplicitIds: string[] = [];
-      if (options?.explicitSupersedeIds?.length) {
+      if (rawExplicit?.length) {
+        if (incomingIsTerminal) {
+          throw new Error(`Cannot supersede active memory records with terminal successor "${record.id}"`);
+        }
         const seenExplicit = new Set<string>();
-        for (const rawId of options.explicitSupersedeIds) {
+        for (const rawId of rawExplicit) {
           if (typeof rawId !== 'string' || !rawId.trim()) {
             throw new Error('supersedesIds entries must be non-empty strings');
           }
@@ -1612,7 +1625,8 @@ export class SqliteStore {
         }
       }
       const explicitTargetSet = new Set(dedupedExplicitIds);
-      const reason = options?.invalidationReason?.trim();
+      const explicitMode = explicitTargetSet.size > 0;
+      const reason = options?.invalidationReason?.trim() ?? record.invalidationReason?.trim();
 
       const incoming: MemoryRecord = this.cloneRecord({
         ...record,
@@ -1630,31 +1644,33 @@ export class SqliteStore {
       const invalidAt = new Date().toISOString();
       const supersededEntries: DurableTombstone[] = [];
 
-      for (const existing of this.memoryMap.values()) {
-        if (
-          existing.id === incoming.id ||
-          (existing.status ?? 'active') !== 'active' ||
-          (!explicitTargetSet.has(existing.id) && !shouldSupersede(existing, incoming))
-        ) continue;
+      if (!incomingIsTerminal) {
+        for (const existing of this.memoryMap.values()) {
+          if (
+            existing.id === incoming.id ||
+            (existing.status ?? 'active') !== 'active' ||
+            (explicitMode ? !explicitTargetSet.has(existing.id) : !shouldSupersede(existing, incoming))
+          ) continue;
 
-        const supersededByTag = `superseded-by:${incoming.id}`;
-        const nextTags = existing.tags?.includes(supersededByTag)
-          ? [...existing.tags]
-          : [...(existing.tags ?? []), supersededByTag];
-        nextRecords.set(existing.id, {
-          ...existing,
-          status: 'superseded',
-          invalidAt,
-          supersededBy: incoming.id,
-          ...(reason ? { invalidationReason: reason } : {}),
-          tags: nextTags
-        });
-        supersededEntries.push({
-          id: existing.id,
-          status: 'superseded',
-          invalidAt,
-          supersededBy: incoming.id
-        });
+          const supersededByTag = `superseded-by:${incoming.id}`;
+          const nextTags = existing.tags?.includes(supersededByTag)
+            ? [...existing.tags]
+            : [...(existing.tags ?? []), supersededByTag];
+          nextRecords.set(existing.id, {
+            ...existing,
+            status: 'superseded',
+            invalidAt,
+            supersededBy: incoming.id,
+            ...(reason ? { invalidationReason: reason } : {}),
+            tags: nextTags
+          });
+          supersededEntries.push({
+            id: existing.id,
+            status: 'superseded',
+            invalidAt,
+            supersededBy: incoming.id
+          });
+        }
       }
 
       if (supersededEntries.length === 0) {

@@ -379,4 +379,141 @@ describe('Integrated Experimental Candidate (Scope + Continuity + Supersession +
       ])
     );
   }, 30_000);
+
+  it('closes S1-S3 + E1-E2 combined review requirement: promotes scoped lesson with captured evidence, replaces only selected decision, rejects corrupt/terminal writes cleanly, and verifies reopened retrieval & invalidation history', () => {
+    const ws = makeWorkspace('hm-combined-review-');
+    const sharedText = 'Validate request timeouts explicitly.';
+    const reqSrc = 'export const requestTimeoutMs = 1500;\n';
+    const billSrc = 'export const billingTimeoutMs = 3000;\n';
+    const helpSrc = 'export const helperVer = 1;\n';
+    writeFiles(ws, {
+      'src/requests.ts': reqSrc,
+      'src/billing.ts': billSrc,
+      'src/helper.ts': helpSrc
+    });
+
+    const store = new SqliteStore(path.join(ws, '.hypersabmemory'));
+    const reqOld = store.set({
+      id: 'mem_req_old',
+      category: 'decision',
+      content: sharedText,
+      artifacts: ['src/requests.ts']
+    });
+    const billSibling = store.set({
+      id: 'mem_bill_keep',
+      category: 'decision',
+      content: sharedText,
+      artifacts: ['src/billing.ts']
+    });
+
+    // 1. Corrupt store check: rememberItems checkpoint rejects BEFORE advancing revision or releasing lease
+    const ledger = new TaskLedger(ws);
+    const guardTask = ledger.create({ goal: 'Guard billing timeout', acceptanceCriteria: ['Keep billing safe'], sourceRefs: ['src/billing.ts'] });
+    const guardClaim = ledger.claim({ taskId: guardTask.id, agentId: 'guard-agent' });
+    const storeJsonPath = path.join(ws, '.hypersabmemory', 'memory_store.json');
+    const storeBakPath = `${storeJsonPath}.bak`;
+    const validSnapshot = fs.readFileSync(storeJsonPath);
+    const validBakSnapshot = fs.readFileSync(storeBakPath);
+    fs.writeFileSync(storeJsonPath, '{corrupt json', 'utf8');
+    fs.writeFileSync(storeBakPath, '{corrupt bak', 'utf8');
+    const rejectedCp = executeTaskTool(ws, ledger, 'hypersabmemory_task_checkpoint', {
+      taskId: guardTask.id,
+      agentId: 'guard-agent',
+      expectedRevision: guardClaim.revision,
+      leaseGeneration: guardClaim.leaseGeneration,
+      release: true,
+      rememberItems: [{ statement: 'Keep billing timeout unchanged in src/billing.ts', evidencePaths: ['src/billing.ts'] }]
+    });
+    expect(rejectedCp?.isError).toBe(true);
+    expect(rejectedCp?.structuredContent?.error).toMatchObject({ code: 'MEMORY_STORE_UNREADABLE' });
+    expect(ledger.get(guardTask.id).revision).toBe(guardClaim.revision);
+    expect(ledger.get(guardTask.id).owner).toBe('guard-agent');
+    fs.writeFileSync(storeJsonPath, validSnapshot);
+    fs.writeFileSync(storeBakPath, validBakSnapshot);
+
+    // 2. Uncited decision leaves shared helper unlinked; scoped promotion with evidencePaths captures creation hash AND supersedes ONLY targeted reqOld
+    const t = startTask(ws, {
+      goal: 'Promote scoped timeout rule in src/requests.ts without touching src/billing.ts',
+      acceptanceCriteria: ['Verify requests timeout and leave billing sibling active'],
+      sourcePaths: ['src/requests.ts', 'src/helper.ts'],
+      agent: 'comb-agent'
+    });
+    const cp = applyStructuredCheckpoint(
+      ws,
+      parseCheckpointInput(
+        JSON.stringify({
+          summary: 'Promoted scoped requests lesson and replaced only mem_req_old',
+          decisions: ['Uncited general timeout philosophy should never attach to helper'],
+          rememberDecisions: true,
+          rememberItems: [
+            {
+              category: 'decision',
+              statement: sharedText,
+              rationale: 'Dedicated per-endpoint timeout prevents cascading gateway stalls.',
+              evidencePaths: ['src/requests.ts'],
+              supersedesIds: [reqOld.id],
+              invalidationReason: 'Replaced requests rule with evidence-pinned v2 while keeping billing sibling'
+            }
+          ],
+          release: true
+        })
+      ),
+      { selector: t.shortId, agent: 'comb-agent' }
+    );
+    expect(cp.rememberedItems).toHaveLength(1);
+    expect(cp.rememberedItems![0].evidenceCount).toBe(1);
+
+    // 3. Reject terminal incoming ID & invalid set({ supersedesIds: [''] }) without mutating targets or persistence
+    const forgotten = store.set({ id: 'mem_term', category: 'decision', content: 'Old discarded note' });
+    store.forget(forgotten.id);
+    expect(() =>
+      store.setAndSupersede(
+        { id: forgotten.id, category: 'decision', content: 'Attempted terminal successor' },
+        () => false,
+        { explicitSupersedeIds: [billSibling.id] }
+      )
+    ).toThrow(/terminal successor/i);
+    expect(store.get(billSibling.id)?.status).toBe('active');
+    expect(() =>
+      store.set({ id: 'mem_bad_sup', category: 'decision', content: 'Invalid sup', supersedesIds: [''] })
+    ).toThrow(/Invalid supersedesIds/i);
+
+    // 4. Reopen store fresh and verify: active billing sibling kept, uncited decision unlinked from helper, promoted lesson has current evidence + supersedesIds, and reqOld is in invalidation history!
+    const reopened = new TemporalMemoryEngine(ws);
+    const activeIds = reopened.getActive().map((r) => r.id);
+    expect(activeIds).toContain(billSibling.id);
+    expect(activeIds).toContain(cp.rememberedItems![0].id);
+    expect(activeIds).not.toContain(reqOld.id);
+
+    const uncitedRec = reopened.getActive().find((r) => r.content.includes('Uncited general timeout philosophy'));
+    expect(uncitedRec?.artifacts).toBeUndefined();
+
+    const hist = reopened.getInvalidationHistory(reqOld.id);
+    expect(hist).toHaveLength(1);
+    expect(hist[0]).toMatchObject({
+      status: 'superseded',
+      supersededBy: cp.rememberedItems![0].id,
+      invalidationReason: 'Replaced requests rule with evidence-pinned v2 while keeping billing sibling'
+    });
+
+    const verifyLedger = new TaskLedger(ws);
+    const verifyTask = verifyLedger.create({
+      goal: 'Check src/requests.ts timeout policy',
+      acceptanceCriteria: ['Verify timeout policy'],
+      sourceRefs: ['src/requests.ts', 'src/helper.ts']
+    });
+    const brief = executeTaskTool(ws, verifyLedger, 'hypersabmemory_task_context', {
+      taskId: verifyTask.id,
+      brief: true,
+      includePaths: ['src/requests.ts']
+    })!.structuredContent as Record<string, any>;
+    expect(brief.memories).toHaveLength(1);
+    expect(brief.memories[0]).toMatchObject({
+      statement: sharedText,
+      rationale: 'Dedicated per-endpoint timeout prevents cascading gateway stalls.',
+      supersedesIds: [reqOld.id],
+      evidenceOrigin: 'captured_evidence',
+      evidenceState: 'current'
+    });
+  });
 });

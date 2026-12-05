@@ -131,10 +131,7 @@ export function resolveScopedPromotionArtifacts(
   if (combinedCited.length > 0) {
     return combinedCited.slice(0, 8);
   }
-  if (nonExpEvidence.length > 0) {
-    return nonExpEvidence.slice(0, 8);
-  }
-  return allCandidatePaths.slice(0, 8);
+  return [];
 }
 
 /**

@@ -601,6 +601,7 @@ export function checkpointTask(
 
   const cleanedDecisionsToPromote = (input.decisions ?? []).map((item) => item.trim()).filter(Boolean);
   if (input.rememberDecisions || validatedItems?.length) {
+    new TemporalMemoryEngine(workspaceDir).inspectStoreHealth();
     if (input.rememberDecisions && cleanedDecisionsToPromote.length === 0) {
       throw new TaskWorkflowError(
         'INVALID_INPUT',
@@ -790,18 +791,22 @@ export function checkpointTask(
         });
       }
     } catch (error) {
+      const ownershipState = updated.owner ? 'claimed' : 'released';
       throw new TaskWorkflowError(
         'PARTIAL_DECISION_PROMOTION',
-        `Task ${shortId} persisted at r${updated.revision}, but durable memory promotion failed after ${rememberedDecisions.length + rememberedItems.length}/${totalExpected} item(s): ${error instanceof Error ? error.message : String(error)}`,
+        `Task ${shortId} persisted at r${updated.revision} (ownershipState=${ownershipState}), but durable memory promotion failed after ${rememberedDecisions.length + rememberedItems.length}/${totalExpected} item(s): ${error instanceof Error ? error.message : String(error)}`,
         {
           taskId: updated.id,
           shortId,
           persistedRevision: updated.revision,
+          ownershipState,
+          leaseGeneration: updated.leaseGeneration,
           promotedCount: rememberedDecisions.length,
           totalDecisions: cleanedDecisionsToPromote.length,
           rememberedDecisions,
+          completedPromotions: [...rememberedItems, ...rememberedDecisions.map((statement) => ({ statement }))],
           ...(rememberedItems.length ? { rememberedItems } : {}),
-          recovery: `Task ${shortId} is saved at r${updated.revision}; inspect active memories via \`hypersabmemory list\` or \`hypersabmemory://context-block\` and run \`hypersabmemory remember\` only for unpromoted decisions.`
+          recovery: `Task ${shortId} is saved at r${updated.revision} (${ownershipState}); inspect active memories via \`hypersabmemory list\` or \`hypersabmemory://context-block\` and run \`hypersabmemory remember\` only for unpromoted decisions.`
         }
       );
     }

@@ -407,7 +407,9 @@ export class TemporalMemoryEngine {
       ...(normalizedEvidence?.length ? { evidence: normalizedEvidence } : {}),
       ...(structured?.errorsAndFixes ? { errorsAndFixes: structured.errorsAndFixes } : {}),
       ...(structured?.nextSteps ? { nextSteps: structured.nextSteps } : {})
-    }, (existing, incoming) => this.shouldAutoSupersede(existing, incoming, useExactOnly), {
+    }, explicitIds?.length
+      ? () => false
+      : (existing, incoming) => this.shouldAutoSupersede(existing, incoming, useExactOnly), {
       ...(explicitIds?.length ? { explicitSupersedeIds: explicitIds } : {}),
       ...(reason ? { invalidationReason: reason } : {})
     });

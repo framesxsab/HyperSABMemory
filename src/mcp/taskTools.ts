@@ -1428,6 +1428,9 @@ export function executeTaskTool(
     }
 
     if (rememberDecisions === true || validatedRememberItems?.length) {
+      // Fail closed before mutating task revision/ownership if durable memory store is already corrupt/unreadable.
+      new TemporalMemoryEngine(workspaceDir).inspectStoreHealth();
+
       const preTask = ledger.get(taskId);
       const repinnedKeys = new Set([...(sourcePaths ?? []), ...(evidencePaths ?? [])].map(sourceKey));
       const existingRefs = [...preTask.sourceRefs, ...preTask.evidenceRefs].filter(
@@ -1505,69 +1508,84 @@ export function executeTaskTool(
       const memory = new TemporalMemoryEngine(workspaceDir);
       const shortId = updated.id.replace(/^task_/, '').slice(0, 8);
       const capturedAt = new Date().toISOString();
-      if (rememberDecisions === true && decisions?.length) {
-        for (const cleaned of decisions) {
-          const scopedArtifacts = resolveScopedPromotionArtifacts(cleaned, updated, postContext);
-          const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
-          memory.remember(
-            'decision',
-            cleaned,
-            ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
-            {
-              intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
-              ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
-              ...(evidence.length > 0 ? { evidence } : {}),
-              ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
-            }
-          );
-          rememberedDecisions.push(cleaned);
-        }
-      }
-      for (const item of validatedRememberItems ?? []) {
-        let scopedArtifacts: string[];
-        if (item.evidencePaths?.length) {
-          const check = resolveAndValidateExplicitPromotionPaths(item.evidencePaths, postContext);
-          if (check.uncapturedPaths.length > 0 || check.stalePaths.length > 0) {
-            throw new TaskError(
-              check.stalePaths.length > 0 ? 'STALE_SOURCES_FOR_PROMOTION' : 'INVALID_ARGUMENT',
-              `Scoped promotion item "${item.statement}" failed validation (${[...check.uncapturedPaths, ...check.stalePaths].join(', ')})`,
-              { uncapturedPaths: check.uncapturedPaths, stalePaths: check.stalePaths }
+      try {
+        if (rememberDecisions === true && decisions?.length) {
+          for (const cleaned of decisions) {
+            const scopedArtifacts = resolveScopedPromotionArtifacts(cleaned, updated, postContext);
+            const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+            memory.remember(
+              'decision',
+              cleaned,
+              ['agent-reported', 'task-decision', shortId, `agent:${agentId}`],
+              {
+                intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
+                ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+                ...(evidence.length > 0 ? { evidence } : {}),
+                ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+              }
             );
+            rememberedDecisions.push(cleaned);
           }
-          scopedArtifacts = check.resolvedPaths;
-        } else {
-          scopedArtifacts = resolveScopedPromotionArtifacts(item.statement, updated, postContext, item.errorsAndFixes);
         }
-        const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
-        const category = item.category ?? 'decision';
-        const isFailure = category === 'bug' || Boolean(item.errorsAndFixes);
-        const tags = [
-          ...new Set([
-            'agent-reported',
-            isFailure ? 'rejected-approach' : 'task-decision',
-            shortId,
-            `agent:${agentId}`,
-            ...(item.tags ?? [])
-          ])
-        ];
-        const saved = memory.remember(category, item.statement, tags, {
-          ...(item.rationale
-            ? { intent: item.rationale }
-            : { intent: `Agent-reported experience by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}` }),
-          ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
-          ...(evidence.length > 0 ? { evidence } : {}),
-          ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
-          ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
-          ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
-          ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
-        });
-        rememberedItems.push({
-          id: saved.id,
-          category: saved.category,
-          statement: saved.content,
-          artifacts: saved.artifacts ?? [],
-          evidenceCount: saved.evidence?.length ?? 0
-        });
+        for (const item of validatedRememberItems ?? []) {
+          let scopedArtifacts: string[];
+          if (item.evidencePaths?.length) {
+            const check = resolveAndValidateExplicitPromotionPaths(item.evidencePaths, postContext);
+            if (check.uncapturedPaths.length > 0 || check.stalePaths.length > 0) {
+              throw new TaskError(
+                check.stalePaths.length > 0 ? 'STALE_SOURCES_FOR_PROMOTION' : 'INVALID_ARGUMENT',
+                `Scoped promotion item "${item.statement}" failed validation (${[...check.uncapturedPaths, ...check.stalePaths].join(', ')})`,
+                { uncapturedPaths: check.uncapturedPaths, stalePaths: check.stalePaths }
+              );
+            }
+            scopedArtifacts = check.resolvedPaths;
+          } else {
+            scopedArtifacts = resolveScopedPromotionArtifacts(item.statement, updated, postContext, item.errorsAndFixes);
+          }
+          const evidence = buildPromotionEvidenceRefs(scopedArtifacts, postContext, capturedAt);
+          const category = item.category ?? 'decision';
+          const isFailure = category === 'bug' || Boolean(item.errorsAndFixes);
+          const tags = [
+            ...new Set([
+              'agent-reported',
+              isFailure ? 'rejected-approach' : 'task-decision',
+              shortId,
+              `agent:${agentId}`,
+              ...(item.tags ?? [])
+            ])
+          ];
+          const saved = memory.remember(category, item.statement, tags, {
+            ...(item.rationale
+              ? { intent: item.rationale }
+              : { intent: `Agent-reported experience by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}` }),
+            ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
+            ...(evidence.length > 0 ? { evidence } : {}),
+            ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
+            ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
+            ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
+            ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+          });
+          rememberedItems.push({
+            id: saved.id,
+            category: saved.category,
+            statement: saved.content,
+            artifacts: saved.artifacts ?? [],
+            evidenceCount: saved.evidence?.length ?? 0
+          });
+        }
+      } catch (promoErr) {
+        const ownershipState = updated.owner ? 'claimed' : 'released';
+        throw new TaskError(
+          promoErr instanceof MemoryStoreIntegrityError ? promoErr.code : 'PARTIAL_DECISION_PROMOTION',
+          `Task ${shortId} checkpoint persisted (persistedRevision=${updated.revision}, ownershipState=${ownershipState}) before durable memory promotion failed: ${promoErr instanceof Error ? promoErr.message : String(promoErr)}`,
+          {
+            persistedRevision: updated.revision,
+            ownershipState,
+            leaseGeneration: updated.leaseGeneration,
+            completedPromotions: [...rememberedItems, ...rememberedDecisions.map((statement) => ({ statement }))],
+            ...(promoErr instanceof TaskError ? promoErr.details : {})
+          }
+        );
       }
     }
 
