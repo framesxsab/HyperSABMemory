@@ -5,7 +5,15 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { TaskError, TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { restoreTaskContext, TASK_CAPSULE_TOKEN_BUDGET, markdownProseLineIndices } from '../harness/taskContext.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
-import { createTaskSourceContentInspector, discoverProjectSources, inspectTaskSourceContents, type TaskSource, type TaskSourceInspection } from '../harness/taskSources.js';
+import {
+  captureTaskSourceContents,
+  createTaskSourceContentInspector,
+  discoverProjectSources,
+  inspectTaskSourceContents,
+  TaskSourceError,
+  type TaskSource,
+  type TaskSourceInspection
+} from '../harness/taskSources.js';
 import { HybridSearchEngine, recordSearchText, tokenizeSearchQuery, tokenizeSearchText } from '../memory/hybridSearch.js';
 import { excerptFor, isExplicitGroundedQuery, searchGrounded, sourceKey, type GroundedResult } from '../memory/groundedSearch.js';
 import { FILE_EVENT_FACT_PATTERN } from '../memory/contextBlock.js';
@@ -81,8 +89,20 @@ export type TaskLinkedMemoryEvaluation =
 
 export type HistoricalEvidenceStatus = 'unknown_unhashed' | 'none';
 
+export type RetrievalScopeMode = 'explicit' | 'explicit_empty' | 'inferred' | 'unspecified';
+
+export interface ExplicitRetrievalScope {
+  mode: RetrievalScopeMode;
+  readOnly: true;
+  includePaths?: string[];
+  excludePaths?: string[];
+  nonexistentPaths?: string[];
+  uncapturedPaths?: string[];
+}
+
 export interface TaskContextCoverage {
   scope: 'task_linked_memories_only';
+  scopeMode: RetrievalScopeMode;
   evaluation: TaskLinkedMemoryEvaluation;
   relevantReturned: boolean;
   historicalEvidenceStatus: HistoricalEvidenceStatus;
@@ -102,6 +122,16 @@ interface BriefCollectedMemory {
   relevant: boolean;
 }
 
+interface NormalizedExplicitScope {
+  includePaths?: string[];
+  excludePaths?: string[];
+  nonexistentPaths: string[];
+}
+
+interface BriefTaskContextOptions {
+  explicitScope?: NormalizedExplicitScope;
+}
+
 const PATH_STOP_TERMS = new Set([
   'src', 'dist', 'lib', 'pkg', 'test', 'tests', 'spec', 'docs', 'doc', 'config',
   'mjs', 'cjs', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'md', 'json', 'yaml', 'yml', 'toml', 'ini', 'txt',
@@ -109,146 +139,77 @@ const PATH_STOP_TERMS = new Set([
   'stay', 'remain', 'wait', 'check', 'checks', 'all', 'any', 'every', 'each', 'other'
 ]);
 
-const STRONG_CLAUSE_SPLIT_RE =
-  /\s*(?:[;\n]+|(?<!\be\.g|\bi\.e|\betc)(?<=\S)\.\s+(?=[A-Za-z])|(?:,\s+|\s+)(?=(?:but|yet|however|whereas|while|although|though|except(?:\s+for)?|without|unless|rather\s+than|instead\s+of)\b))\s*/i;
-
-const ACTION_VERB_PATTERN =
-  'touch(?:ing|ed)?|modif(?:y|ying|ied)|edit(?:ing|ed)?|chang(?:e|ing|ed)|alter(?:ing|ed)?|updat(?:e|ing|ed)|rewrit(?:e|ing|ten)|refactor(?:ing|ed)?|break(?:ing)?';
-
-const NEGATED_SPAN_RE = new RegExp(
-  `\\b(?:(?:do|does|did|must|should|can|will|may|need)\\s+not|don't|doesn't|mustn't|shouldn't|cannot|can't|won't|never|avoid|without)\\s+(?:to\\s+)?(?:be\\s+)?(?:${ACTION_VERB_PATTERN})(?:\\s+(?:and\\/or|and|or)\\s+(?:${ACTION_VERB_PATTERN}))*\\b|\\b(?:no|zero)\\s+(?:further\\s+|new\\s+|additional\\s+)?(?:edits?|changes?|modifications?|updates?)\\b`,
-  'gi'
-);
-
-const NEGATIVE_PREDICATE_RE = new RegExp(
-  `\\b(?:untouched|unchanged|unmodified|unrelated|as-is|off-limits|out\\s+of\\s+scope|(?:remain|remains|remaining|stay|stays|staying|keep|keeps|keeping|leave|leaves|leaving|left)\\b(?:(?![;\\n]|\\.\\s).){0,120}?\\b(?:untouched|unchanged|unmodified|intact|as-is|alone))\\b|${NEGATED_SPAN_RE.source}`,
-  'i'
-);
-
-const POST_NOMINAL_NEG_END_RE =
-  /\b(?:untouched|unchanged|unmodified|intact|as-is|alone|unrelated|off-limits|out\s+of\s+scope)[.)`"']*$/i;
-
-const POSITIVE_ACTION_RE =
-  /\b(?:align|fix|update|edit|modify|change|alter|refactor|implement|add|remove|delete|wire|create|build|write|verify|test|check|review|inspect|audit|support|handle|resolve|reconcile|restore|enforce|compute|record|attach)\b/i;
-
-const WRAPPER_STASIS_RE =
-  /^\s*(?:verify|check|ensure|confirm|make\s+sure)\s+(?:that\s+)?(?:(?![;,\n]|\.\s).){1,120}?\b(?:remain|remains|stay|stays)\s+(?:untouched|unchanged|unmodified|intact|as-is)\b/i;
-
-function normalizeWordPath(word: string): string {
-  return sourceKey(word.replace(/^[^/\w.]+|[.:!?`]+$/g, ''));
-}
-
-function splitScopeClauses(text: string): string[] {
-  return text
-    .split(STRONG_CLAUSE_SPLIT_RE)
-    .map(part => part.trim())
-    .filter(Boolean);
-}
-
-function hasUnnegatedPositiveAction(clause: string): boolean {
-  if (WRAPPER_STASIS_RE.test(clause)) return false;
-  const withoutNegated = clause.replace(NEGATED_SPAN_RE, ' ');
-  return POSITIVE_ACTION_RE.test(withoutNegated);
-}
-
-function collectKnownPaths(clauses: string[], known: Set<string>): Set<string> {
+function collectKnownPaths(texts: Array<string | undefined>, known: Set<string>): Set<string> {
   const matched = new Set<string>();
-  for (const token of clauses.join(' ').replace(/\\/g, '/').split(/[\s"'`(),;\[\]]+/)) {
-    const key = normalizeWordPath(token);
+  const joined = texts.filter(Boolean).join(' ').replace(/\\/g, '/');
+  for (const token of joined.split(/[\s"'`(),;\[\]]+/)) {
+    const key = sourceKey(token.replace(/^[^/\w.]+|[.:!?`]+$/g, ''));
     if (key && known.has(key)) matched.add(key);
   }
   return matched;
 }
 
-function partitionBriefTaskScope(
+function resolveBriefScopeSpec(
   task: TaskRecord,
-  knownSources: TaskSource[]
-): { positiveText: string; focusPaths: Set<string>; excludedPaths: Set<string>; uncertainScope: boolean } {
-  const known = new Set(knownSources.map(source => sourceKey(source.path)));
-  const positiveClauses: string[] = [];
-  const negativeClauses: string[] = [];
-  let uncertainScope = false;
+  allKnownSources: TaskSource[],
+  explicitScope?: NormalizedExplicitScope
+): {
+  mode: RetrievalScopeMode;
+  includeKeys?: Set<string>;
+  excludeKeys: Set<string>;
+  focusPaths: Set<string>;
+  queryText: string;
+  uncapturedPaths: string[];
+  nonexistentPaths: string[];
+} {
+  const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
+  const nonexistentPaths = explicitScope?.nonexistentPaths ?? [];
+  const queryText = [task.goal, task.nextAction, ...task.constraints, ...task.acceptanceCriteria].filter(Boolean).join(' ');
 
-  for (const field of [task.goal, task.nextAction, ...task.constraints, ...task.acceptanceCriteria]) {
-    if (!field) continue;
-    for (const clause of splitScopeClauses(field)) {
-      const hasNegative = NEGATIVE_PREDICATE_RE.test(clause);
-      if (!hasNegative) {
-        positiveClauses.push(clause);
-        continue;
-      }
-
-      const hasPositive = hasUnnegatedPositiveAction(clause);
-      if (!hasPositive) {
-        const negParts = clause
-          .split(/(?:\s*,\s*(?:and\s+)?|\s+\b(?:and\/or|and|or)\b\s+)/i)
-          .map(part => part.trim())
-          .filter(Boolean);
-        let sawPostNominalNeg = false;
-        let trailingUncertain = false;
-        for (const part of negParts) {
-          if (sawPostNominalNeg && !NEGATIVE_PREDICATE_RE.test(part) && collectKnownPaths([part], known).size > 0) {
-            trailingUncertain = true;
-            positiveClauses.push(part);
-          } else {
-            negativeClauses.push(part);
-            if (POST_NOMINAL_NEG_END_RE.test(part)) sawPostNominalNeg = true;
-          }
-        }
-        if (trailingUncertain) uncertainScope = true;
-        continue;
-      }
-
-      if (/\b(?:and\/or|or)\b/i.test(clause)) {
-        uncertainScope = true;
-        positiveClauses.push(clause);
-        continue;
-      }
-
-      const subParts = clause
-        .split(/(?:\s*,\s*(?:and\s+)?|\s+\band\b\s+)/i)
-        .map(part => part.trim())
-        .filter(Boolean);
-
-      if (subParts.length <= 1) {
-        uncertainScope = true;
-        positiveClauses.push(clause);
-        continue;
-      }
-
-      const classified = subParts.map(part => ({
-        part,
-        pos: hasUnnegatedPositiveAction(part),
-        neg: NEGATIVE_PREDICATE_RE.test(part),
-        hasKnownPath: collectKnownPaths([part], known).size > 0
-      }));
-      const cleanSplit = classified.every(item => (item.pos && !item.neg) || (item.neg && !item.pos) || !item.hasKnownPath);
-      if (!cleanSplit) {
-        uncertainScope = true;
-      }
-      for (const item of classified) {
-        if (item.neg && !item.pos) {
-          negativeClauses.push(item.part);
-        } else {
-          positiveClauses.push(item.part);
-        }
-      }
+  if (explicitScope && (explicitScope.includePaths !== undefined || explicitScope.excludePaths !== undefined)) {
+    const includePaths = explicitScope.includePaths;
+    const excludePaths = explicitScope.excludePaths ?? [];
+    const excludeKeys = new Set(excludePaths.map(sourceKey));
+    if (includePaths !== undefined && includePaths.length === 0) {
+      const missingSet = new Set(nonexistentPaths.map(sourceKey));
+      return {
+        mode: 'explicit_empty',
+        includeKeys: new Set<string>(),
+        excludeKeys,
+        focusPaths: new Set<string>(),
+        queryText,
+        uncapturedPaths: [],
+        nonexistentPaths: nonexistentPaths.filter(p => missingSet.has(sourceKey(p)))
+      };
     }
+    const includeKeys = includePaths !== undefined ? new Set(includePaths.map(sourceKey)) : undefined;
+    const missingSet = new Set(nonexistentPaths.map(sourceKey));
+    const uncapturedPaths = (includePaths ?? []).filter(
+      p => !missingSet.has(sourceKey(p)) && !knownKeys.has(sourceKey(p))
+    );
+    return {
+      mode: 'explicit',
+      includeKeys,
+      excludeKeys,
+      focusPaths: includeKeys ?? new Set<string>(),
+      queryText,
+      uncapturedPaths,
+      nonexistentPaths
+    };
   }
 
-  const focusPaths = collectKnownPaths(positiveClauses, known);
-  const excludedPaths = collectKnownPaths(negativeClauses, known);
-  for (const positive of focusPaths) {
-    if (excludedPaths.has(positive)) {
-      uncertainScope = true;
-      excludedPaths.delete(positive);
-    }
-  }
+  const focusPaths = collectKnownPaths([task.goal, task.nextAction], knownKeys);
+  const anyKnownMentioned = focusPaths.size > 0 || collectKnownPaths([...task.constraints, ...task.acceptanceCriteria], knownKeys).size > 0;
+  const inferredQueryText = focusPaths.size > 0
+    ? [task.goal, task.nextAction].filter(Boolean).join(' ')
+    : queryText;
   return {
-    positiveText: positiveClauses.join(' '),
+    mode: anyKnownMentioned ? 'inferred' : 'unspecified',
+    excludeKeys: new Set<string>(),
     focusPaths,
-    excludedPaths,
-    uncertainScope
+    queryText: inferredQueryText,
+    uncapturedPaths: [],
+    nonexistentPaths: []
   };
 }
 
@@ -256,15 +217,17 @@ function collectBriefTaskMemoryAnalysis(
   workspaceDir: string,
   task: TaskRecord,
   currentSources: TaskSource[],
-  allKnownSources: TaskSource[]
+  allKnownSources: TaskSource[],
+  explicitScope?: NormalizedExplicitScope
 ): {
   unavailableReason?: 'no_memory_store_artifacts' | 'no_task_sources_captured' | 'no_current_task_sources';
   hasStoreArtifacts: boolean;
   validMemories: BriefCollectedMemory[];
   workspaceActiveCount: number;
   unlinkedWorkspaceCount: number;
-  uncertainScope: boolean;
+  scopeSpec: ReturnType<typeof resolveBriefScopeSpec>;
 } {
+  const scopeSpec = resolveBriefScopeSpec(task, allKnownSources, explicitScope);
   const hasStoreArtifacts = TemporalMemoryEngine.hasStoreArtifacts(workspaceDir);
   if (!hasStoreArtifacts) {
     return {
@@ -273,7 +236,7 @@ function collectBriefTaskMemoryAnalysis(
       validMemories: [],
       workspaceActiveCount: 0,
       unlinkedWorkspaceCount: 0,
-      uncertainScope: false
+      scopeSpec
     };
   }
   const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
@@ -284,7 +247,7 @@ function collectBriefTaskMemoryAnalysis(
       validMemories: [],
       workspaceActiveCount: 0,
       unlinkedWorkspaceCount: 0,
-      uncertainScope: false
+      scopeSpec
     };
   }
 
@@ -292,20 +255,18 @@ function collectBriefTaskMemoryAnalysis(
   const active = new TemporalMemoryEngine(workspaceDir).getActive()
     .filter(record => record.source !== 'auto' && !FILE_EVENT_FACT_PATTERN.test(record.content));
   const workspaceActiveCount = active.length;
-  if (!workspaceActiveCount) {
-    const scopeCheck = partitionBriefTaskScope(task, allKnownSources);
+  if (!workspaceActiveCount || scopeSpec.mode === 'explicit_empty') {
     return {
       hasStoreArtifacts: true,
       validMemories: [],
-      workspaceActiveCount: 0,
+      workspaceActiveCount,
       unlinkedWorkspaceCount: 0,
-      uncertainScope: scopeCheck.uncertainScope
+      scopeSpec
     };
   }
 
   const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
-  const { positiveText, focusPaths, excludedPaths, uncertainScope } = partitionBriefTaskScope(task, allKnownSources);
-  const queryTerms = new Set(tokenizeSearchQuery(positiveText).filter(term => !PATH_STOP_TERMS.has(term)));
+  const queryTerms = new Set(tokenizeSearchQuery(scopeSpec.queryText).filter(term => !PATH_STOP_TERMS.has(term)));
 
   let unlinkedWorkspaceCount = 0;
   const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
@@ -316,20 +277,18 @@ function collectBriefTaskMemoryAnalysis(
         .map(item => currentMap.get(sourceKey(item)))
         .filter((item): item is string => Boolean(item))
     )];
+    const onlyExcludedArtifact = scopeSpec.excludeKeys.size > 0 && artifacts.length > 0 && artifacts.every(item => scopeSpec.excludeKeys.has(sourceKey(item)));
     const touchesAnyKnown = artifacts.some(item => knownKeys.has(sourceKey(item)));
-    if (!touchesAnyKnown) {
+    if (!touchesAnyKnown && !onlyExcludedArtifact) {
       unlinkedWorkspaceCount += 1;
     }
     if (!matchedSources.length) continue;
-
-    const matchesFocusPath = focusPaths.size > 0 && matchedSources.some(item => focusPaths.has(sourceKey(item)));
-    const onlyExcludedPaths = excludedPaths.size > 0 && matchedSources.every(item => excludedPaths.has(sourceKey(item)));
 
     let searchable = [record.content, (record.tags ?? []).join(' '), record.intent ?? '', record.errorsAndFixes ?? '', record.nextSteps ?? '']
       .filter(Boolean)
       .join(' ');
     for (const artifactPath of matchedSources) {
-      if (!focusPaths.has(sourceKey(artifactPath))) {
+      if (!scopeSpec.focusPaths.has(sourceKey(artifactPath))) {
         searchable = searchable.split(artifactPath).join(' ');
       }
     }
@@ -338,12 +297,25 @@ function collectBriefTaskMemoryAnalysis(
       if (queryTerms.has(term)) matchedTerms += 1;
     }
 
-    const relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
-    const relevant = onlyExcludedPaths
-      ? false
-      : focusPaths.size > 0
+    let relevant: boolean;
+    let relevanceScore: number;
+    if (scopeSpec.mode === 'explicit') {
+      if (scopeSpec.includeKeys) {
+        const matchesInclude = matchedSources.some(item => scopeSpec.includeKeys!.has(sourceKey(item)));
+        relevant = matchesInclude;
+        relevanceScore = (matchesInclude ? 10 : 0) + matchedTerms * 2;
+      } else {
+        const onlyExcluded = scopeSpec.excludeKeys.size > 0 && matchedSources.every(item => scopeSpec.excludeKeys.has(sourceKey(item)));
+        relevant = !onlyExcluded;
+        relevanceScore = relevant ? 10 + matchedTerms * 2 : 0;
+      }
+    } else {
+      const matchesFocusPath = scopeSpec.focusPaths.size > 0 && matchedSources.some(item => scopeSpec.focusPaths.has(sourceKey(item)));
+      relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
+      relevant = scopeSpec.focusPaths.size > 0
         ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
         : (matchedTerms >= 1 || active.length <= 5);
+    }
     candidates.push({ record, matchedSources, relevanceScore, relevant });
   }
 
@@ -356,7 +328,7 @@ function collectBriefTaskMemoryAnalysis(
     hasStoreArtifacts: true,
     workspaceActiveCount,
     unlinkedWorkspaceCount,
-    uncertainScope,
+    scopeSpec,
     validMemories: candidates.map(({ record, matchedSources, relevanceScore, relevant }) => {
       const guidance = record.errorsAndFixes?.trim();
       return {
@@ -414,7 +386,32 @@ function collectTaskMemories(
   }));
 }
 
-function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact: boolean | TaskContextMode = false) {
+function normalizeScopePaths(
+  workspaceDir: string,
+  paths: string[] | undefined,
+  field: 'includePaths' | 'excludePaths'
+): { normalized: string[]; missing: string[] } | undefined {
+  if (paths === undefined) return undefined;
+  try {
+    const inspected = captureTaskSourceContents(workspaceDir, paths);
+    return {
+      normalized: inspected.map(item => item.path),
+      missing: inspected.filter(item => item.status === 'missing').map(item => item.path)
+    };
+  } catch (error) {
+    if (error instanceof TaskSourceError) {
+      throw new TaskError('INVALID_ARGUMENT', `${field}: ${error.message}`, { field, reason: error.code });
+    }
+    throw error;
+  }
+}
+
+function taskAnswerBundle(
+  workspaceDir: string,
+  task: TaskRecord,
+  modeOrCompact: boolean | TaskContextMode = false,
+  briefOptions?: BriefTaskContextOptions
+) {
   const mode: TaskContextMode = typeof modeOrCompact === 'string'
     ? modeOrCompact
     : (modeOrCompact ? 'compact' : 'full');
@@ -471,7 +468,14 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
     .map(item => ({ path: item.path, sha256: item.sha256 }));
 
   if (mode === 'brief') {
-    const analysis = collectBriefTaskMemoryAnalysis(workspaceDir, task, currentTaskSources, sources);
+    const analysis = collectBriefTaskMemoryAnalysis(
+      workspaceDir,
+      task,
+      currentTaskSources,
+      sources,
+      briefOptions?.explicitScope
+    );
+    const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
       .filter(item => item.relevant)
       .sort((a, b) => b.relevanceScore - a.relevanceScore);
@@ -503,21 +507,35 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
     const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
     const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
     const historicalEvidenceStatus: HistoricalEvidenceStatus = selectedCandidateMeta.length > 0 ? 'unknown_unhashed' : 'none';
+    const isExplicit = scopeSpec.mode === 'explicit' || scopeSpec.mode === 'explicit_empty';
 
     const suggestedToolsSet = new Set<'query_evidence' | 'get_context' | 'grounded_query'>();
     const coverageReasons: string[] = [];
 
+    if (scopeSpec.mode === 'explicit_empty') {
+      coverageReasons.push('explicit_empty_include_scope');
+    }
     if (analysis.unavailableReason) {
       coverageReasons.push(analysis.unavailableReason);
-      if (analysis.unavailableReason === 'no_task_sources_captured') {
+      if (analysis.unavailableReason === 'no_task_sources_captured' && scopeSpec.mode !== 'explicit_empty') {
         suggestedToolsSet.add('get_context');
         if (analysis.hasStoreArtifacts) suggestedToolsSet.add('query_evidence');
-      } else if (analysis.unavailableReason === 'no_current_task_sources') {
+      } else if (analysis.unavailableReason === 'no_current_task_sources' && scopeSpec.mode !== 'explicit_empty') {
         suggestedToolsSet.add('grounded_query');
         suggestedToolsSet.add('query_evidence');
       }
     }
 
+    if (scopeSpec.nonexistentPaths.length > 0) {
+      coverageReasons.push('explicit_scope_path_nonexistent');
+      suggestedToolsSet.add('query_evidence');
+      suggestedToolsSet.add('get_context');
+    }
+    if (scopeSpec.uncapturedPaths.length > 0) {
+      coverageReasons.push('explicit_scope_outside_task_sources');
+      suggestedToolsSet.add('query_evidence');
+      suggestedToolsSet.add('get_context');
+    }
     if (staleSourceItems.length > 0) {
       coverageReasons.push('stale_or_missing_sources');
       suggestedToolsSet.add('grounded_query');
@@ -539,40 +557,47 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       coverageReasons.push('historical_memory_origin_unverified');
       suggestedToolsSet.add('grounded_query');
     }
-    if (analysis.uncertainScope) {
-      coverageReasons.push('scope_interpretation_uncertain');
+    if (!analysis.unavailableReason && !isExplicit && (analysis.workspaceActiveCount > 0 || relevantReturned)) {
+      coverageReasons.push(scopeSpec.mode === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope');
       suggestedToolsSet.add('query_evidence');
       suggestedToolsSet.add('get_context');
     }
-    if (omittedLowRelevanceCount > 0) {
+    if (!analysis.unavailableReason && analysis.workspaceActiveCount === 0 && scopeSpec.mode !== 'explicit_empty') {
+      coverageReasons.push('evaluated_task_sources_store_empty');
+    } else if (!analysis.unavailableReason && scopeSpec.mode === 'explicit') {
+      if (!relevantReturned && suggestedToolsSet.size === 0 && coverageReasons.length === 0) {
+        coverageReasons.push('explicit_scope_no_matches');
+      } else if (relevantReturned && historicalEvidenceStatus === 'unknown_unhashed' && coverageReasons.length === 1) {
+        coverageReasons.push('explicit_scope_matches_returned');
+      }
+    } else if (!analysis.unavailableReason && !isExplicit && omittedLowRelevanceCount > 0) {
       coverageReasons.push(
         returnedRelevantMemoryCount > 0
           ? 'low_relevance_source_memories_omitted'
           : 'evaluated_task_sources_no_relevant_matches'
       );
-    } else if (!analysis.unavailableReason && analysis.workspaceActiveCount === 0) {
-      coverageReasons.push('evaluated_task_sources_store_empty');
-    } else if (!analysis.unavailableReason && !analysis.uncertainScope && coverageReasons.length === 1 && historicalEvidenceStatus === 'unknown_unhashed') {
-      coverageReasons.push('task_linked_matches_returned');
     }
+
+    const hasUncertainty =
+      scopeSpec.nonexistentPaths.length > 0 ||
+      scopeSpec.uncapturedPaths.length > 0 ||
+      staleSourceItems.length > 0 ||
+      analysis.unlinkedWorkspaceCount > 0 ||
+      missedRelevantMemories > 0 ||
+      selectedLinks.length < validLinks.length ||
+      (!isExplicit && (analysis.workspaceActiveCount > 0 || relevantReturned));
 
     const evaluation: TaskLinkedMemoryEvaluation = analysis.unavailableReason
       ? 'unavailable'
-      : (
-          analysis.uncertainScope ||
-          staleSourceItems.length > 0 ||
-          analysis.unlinkedWorkspaceCount > 0 ||
-          missedRelevantMemories > 0 ||
-          selectedLinks.length < validLinks.length ||
-          (omittedLowRelevanceCount > 0 && returnedRelevantMemoryCount > 0)
-        )
-          ? 'partial_retrieval'
-          : relevantReturned
-            ? 'evaluated_with_matches'
-            : 'evaluated_zero_matches';
+      : hasUncertainty
+        ? 'partial_retrieval'
+        : relevantReturned
+          ? 'evaluated_with_matches'
+          : 'evaluated_zero_matches';
 
     const coverage: TaskContextCoverage = {
       scope: 'task_linked_memories_only',
+      scopeMode: scopeSpec.mode,
       evaluation,
       relevantReturned,
       historicalEvidenceStatus,
@@ -580,6 +605,21 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       ...(suggestedToolsSet.size ? { suggestedTools: [...suggestedToolsSet] } : {}),
       reasons: coverageReasons
     };
+
+    const retrievalScope: ExplicitRetrievalScope | undefined = isExplicit
+      ? {
+          mode: scopeSpec.mode,
+          readOnly: true,
+          ...(briefOptions?.explicitScope?.includePaths !== undefined
+            ? { includePaths: briefOptions.explicitScope.includePaths }
+            : {}),
+          ...(briefOptions?.explicitScope?.excludePaths !== undefined
+            ? { excludePaths: briefOptions.explicitScope.excludePaths }
+            : {}),
+          ...(scopeSpec.nonexistentPaths.length ? { nonexistentPaths: scopeSpec.nonexistentPaths } : {}),
+          ...(scopeSpec.uncapturedPaths.length ? { uncapturedPaths: scopeSpec.uncapturedPaths } : {})
+        }
+      : undefined;
 
     const staleSources = staleSourceItems.map(source => ({
       path: source.path,
@@ -647,6 +687,7 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact:
       ...(context.warnings.length ? { warnings: context.warnings } : {}),
       ...(context.conflicts.length ? { conflicts: context.conflicts } : {}),
       ...(context.unsupportedAssumptions.length ? { unsupportedAssumptions: context.unsupportedAssumptions } : {}),
+      ...(retrievalScope ? { retrievalScope } : {}),
       coverage,
       ...(truncated ? { truncated: true } : {}),
       ...(hasOmittedProvenance ? { details: 'compact|full' as const } : {}),
@@ -945,10 +986,10 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_context',
-    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and task-linked coverage semantics while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot and verification warnings (plus explicit brief coverage semantics when brief: true).',
+    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and task-linked coverage semantics while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Optional includePaths and excludePaths require brief: true and act as authoritative read-only retrieval scope filters (not file-modification authorization); conflicting overlap fails closed. Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot and verification warnings (plus explicit brief coverage semantics when brief: true).',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, includePaths: textList, excludePaths: textList, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
       required: [],
       additionalProperties: false
     }
@@ -1117,6 +1158,32 @@ export function executeTaskTool(
       if (brief === true && adaptive === true) {
         throw new TaskError('INVALID_ARGUMENT', 'brief and adaptive cannot both be true');
       }
+      const rawIncludePaths = listArg(args, 'includePaths');
+      const rawExcludePaths = listArg(args, 'excludePaths');
+      if ((rawIncludePaths !== undefined || rawExcludePaths !== undefined) && brief !== true) {
+        throw new TaskError('INVALID_ARGUMENT', 'includePaths and excludePaths require brief: true');
+      }
+      const includeInfo = normalizeScopePaths(workspaceDir, rawIncludePaths, 'includePaths');
+      const excludeInfo = normalizeScopePaths(workspaceDir, rawExcludePaths, 'excludePaths');
+      if (includeInfo && excludeInfo) {
+        const includeMap = new Map(includeInfo.normalized.map(item => [sourceKey(item), item]));
+        const overlapping = excludeInfo.normalized.filter(item => includeMap.has(sourceKey(item)));
+        if (overlapping.length > 0) {
+          throw new TaskError(
+            'INVALID_ARGUMENT',
+            `Conflicting explicit retrieval scope: path(s) cannot appear in both includePaths and excludePaths: ${overlapping.join(', ')}`,
+            { conflictingPaths: overlapping }
+          );
+        }
+      }
+      const explicitScope: NormalizedExplicitScope | undefined =
+        includeInfo || excludeInfo
+          ? {
+              ...(includeInfo ? { includePaths: includeInfo.normalized } : {}),
+              ...(excludeInfo ? { excludePaths: excludeInfo.normalized } : {}),
+              nonexistentPaths: [...new Set([...(includeInfo?.missing ?? []), ...(excludeInfo?.missing ?? [])])]
+            }
+          : undefined;
       const selection = args.selection;
       if (selection !== undefined && (adaptive !== true || (selection !== 'lightweight' && selection !== 'git'))) {
         throw new TaskError('INVALID_ARGUMENT', 'selection must be lightweight or git and requires adaptive: true');
@@ -1137,7 +1204,11 @@ export function executeTaskTool(
           { selection }), false, true);
       }
       const mode: TaskContextMode = brief === true ? 'brief' : compact === true ? 'compact' : 'full';
-      return result(taskAnswerBundle(workspaceDir, task, mode), false, mode !== 'full');
+      return result(
+        taskAnswerBundle(workspaceDir, task, mode, mode === 'brief' && explicitScope ? { explicitScope } : undefined),
+        false,
+        mode !== 'full'
+      );
     }
     const taskId = stringArg(args, 'taskId', true)!;
     if (name === 'hypersabmemory_task_grounded_query') {
