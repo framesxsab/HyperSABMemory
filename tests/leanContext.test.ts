@@ -698,7 +698,7 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
       sourceRefs: ['src/app.ts']
     });
 
-    // 1. No memory store artifacts -> unavailable (clean, no extra retrieval recommended)
+    // 1. No memory store artifacts + inferred scope -> unavailable, yet carries scope uncertainty & advises grounded_query
     const noStoreBrief = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
       taskId: sourcedTask.id,
       brief: true
@@ -709,8 +709,9 @@ describe('Lean Context Mode (brief) and Honest Retrieval Coverage Indicator', ()
       evaluation: 'unavailable',
       relevantReturned: false,
       historicalEvidenceStatus: 'none',
-      additionalRetrievalRecommended: false,
-      reasons: ['no_memory_store_artifacts']
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['no_memory_store_artifacts', 'inferred_scope_best_effort']
     });
 
     // 2. Store exists, no captured task sources -> unavailable + get_context/query_evidence recommended
@@ -1233,7 +1234,7 @@ describe('Explicit Retrieval Scope Architecture (brief includePaths / excludePat
       }
     }
 
-    // 3. Absent store across all 4 scope modes preserves unavailable states
+    // 3. Absent store across all 4 scope modes preserves unavailable classification while surfacing scope uncertainty for inferred/unspecified
     const absCtx = setupWorkspace('absent');
     for (const sc of scopeCases) {
       const taskId = sc.useTask === 'inferred' ? absCtx.inferredTask.id : absCtx.unspecifiedTask.id;
@@ -1244,9 +1245,51 @@ describe('Explicit Retrieval Scope Architecture (brief includePaths / excludePat
       })!.structuredContent as Record<string, any>;
       expect(body.coverage.scopeMode, `absent:${sc.key}`).toBe(sc.key);
       expect(body.coverage.evaluation, `absent:${sc.key}`).toBe('unavailable');
-      expect(body.coverage.additionalRetrievalRecommended, `absent:${sc.key}`).toBe(false);
       expect(body.coverage.reasons, `absent:${sc.key}`).toContain('no_memory_store_artifacts');
+      if (sc.key === 'inferred' || sc.key === 'unspecified') {
+        expect(body.coverage.additionalRetrievalRecommended, `absent:${sc.key}`).toBe(true);
+        expect(body.coverage.suggestedTools, `absent:${sc.key}`).toEqual(['grounded_query']);
+        expect(body.coverage.reasons, `absent:${sc.key}`).toContain(
+          sc.key === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope'
+        );
+      } else {
+        expect(body.coverage.additionalRetrievalRecommended, `absent:${sc.key}`).toBe(false);
+        expect(body.coverage.suggestedTools, `absent:${sc.key}`).toBeUndefined();
+      }
     }
+
+    // 3b. Absent store inferred & unspecified follow-up grounded_query retrieves current source decision cleanly
+    writeFiles(absCtx.ws, {
+      'src/glyph.ts': 'export const GLYPH_BASELINE = 2;\n',
+      'src/roller.ts': 'export const roller = true;\n',
+      'docs/glyph-decision.md': 'Decision: Keep GLYPH_BASELINE = 2 in src/glyph.ts.\nRationale: Matches pixel grid.\n'
+    });
+    const absFollowTask = absCtx.ledger.create({
+      goal: 'Neither src/press.ts nor src/roller.ts should change, but align src/glyph.ts.',
+      acceptanceCriteria: ['Align src/glyph.ts without touching src/press.ts or src/roller.ts'],
+      sourceRefs: ['src/glyph.ts', 'src/press.ts', 'src/roller.ts', 'docs/glyph-decision.md']
+    });
+    const absInferred = executeTaskTool(absCtx.ws, absCtx.ledger, 'hypersabmemory_task_context', {
+      taskId: absFollowTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(absInferred.coverage).toEqual({
+      scope: 'task_linked_memories_only',
+      scopeMode: 'inferred',
+      evaluation: 'unavailable',
+      relevantReturned: false,
+      historicalEvidenceStatus: 'none',
+      additionalRetrievalRecommended: true,
+      suggestedTools: ['grounded_query'],
+      reasons: ['no_memory_store_artifacts', 'inferred_scope_best_effort']
+    });
+    const groundedFollowup = executeTaskTool(absCtx.ws, absCtx.ledger, 'hypersabmemory_task_grounded_query', {
+      taskId: absFollowTask.id,
+      query: 'What decision and rationale are recorded for GLYPH_BASELINE?'
+    })!.structuredContent as Record<string, any>;
+    expect(groundedFollowup.staleSources).toEqual([]);
+    expect(JSON.stringify(groundedFollowup)).toContain('GLYPH_BASELINE = 2');
+    expect(JSON.stringify(groundedFollowup)).toContain('docs/glyph-decision.md');
 
     // 4. Unreadable store where reads are required fails closed with MEMORY_STORE_UNREADABLE across all 4 scope modes
     const badCtx = setupWorkspace('unreadable');

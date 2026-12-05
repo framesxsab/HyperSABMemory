@@ -557,12 +557,13 @@ function taskAnswerBundle(
       coverageReasons.push('historical_memory_origin_unverified');
       suggestedToolsSet.add('grounded_query');
     }
-    if (!analysis.unavailableReason && !isExplicit) {
+    if ((!analysis.unavailableReason || analysis.unavailableReason === 'no_memory_store_artifacts') && !isExplicit) {
       coverageReasons.push(scopeSpec.mode === 'inferred' ? 'inferred_scope_best_effort' : 'unspecified_retrieval_scope');
       if (analysis.workspaceActiveCount > 0) {
         suggestedToolsSet.add('query_evidence');
         suggestedToolsSet.add('get_context');
       } else {
+        if (currentTaskSources.length === 0) suggestedToolsSet.add('get_context');
         suggestedToolsSet.add('grounded_query');
       }
     }
