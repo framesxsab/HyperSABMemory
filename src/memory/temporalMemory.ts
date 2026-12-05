@@ -639,7 +639,8 @@ export class TemporalMemoryEngine {
         normField(existing.nextSteps) !== normField(incoming.nextSteps) ||
         normField(existing.errorsAndFixes) !== normField(incoming.errorsAndFixes) ||
         normField(existing.intent) !== normField(incoming.intent) ||
-        normArtifacts(existing.artifacts) !== normArtifacts(incoming.artifacts)
+        ((existing.evidence?.length || incoming.evidence?.length) &&
+          normArtifacts(existing.artifacts) !== normArtifacts(incoming.artifacts))
       ) {
         return false;
       }

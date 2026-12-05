@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.0-preview.1] - 2026-12-06
+
+> **Experimental Release Candidate (`--tag preview`)**: Distinct from published npm `hypersabmemory@1.5.0`. Keeps `.hypersabmemory/memory_store.json` (JSON backend) as the default persistence engine. Experimental SQLite Schema V2 (`research/sqlite-v2-integration-v1`) is tracked separately and remains non-blocking for this JSON-backed preview candidate.
+
+### Added
+
+- Explicit task-brief retrieval scope (`includePaths` / `excludePaths` on `hypersabmemory_task_context({ brief: true })` and CLI `task show/resume --brief --include --exclude`) separating explicit, inferred, and unspecified coverage guarantees.
+- Creation-time memory evidence provenance (`MemoryEvidenceRef` with immutable origin `path`, `sha256`, `capturedAt`, `sourceKind`) distinguishing `current`, `modified`, `missing`, `unavailable`, and `unknown` across cross-task drift without backfilling origin digests.
+- Explicit decision supersession (`supersedesIds`, `invalidationReason`, `supersededBy`, `TemporalMemoryEngine.supersedeDecision`, `getInvalidationHistory`, CLI `supersede`, `remember --supersede --reason --pin-evidence`, and `memory-history`) with lock-validated exclusive target selection and terminal successor rejection.
+- Scoped engineering experience reuse (`rememberItems` with `decision | bug | architecture`, `rationale`, `errorsAndFixes`, explicit `evidencePaths`, creation-time hash pinning, corrupt-store pre-checkpoint refusal, partial-promotion state disclosure, and unlinked fallback when no file citation confirms support).
+- Practical installation guide at `docs/EXPERIMENTAL_INSTALL.md`.
+
+### Fixed
+
+- Preserved exact-duplicate auto-supersession for unhashed baseline records while keeping materially distinct creation-time evidence digests and guidance intact across active queries.
+
 ## [1.5.0] - 2026-11-29
 
 ### Added

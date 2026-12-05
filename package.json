@@ -1,6 +1,6 @@
 {
   "name": "hypersabmemory",
-  "version": "1.5.0",
+  "version": "1.6.0-preview.1",
   "description": "Local-first, source-verifiable MCP context harness and task-continuation memory engine for AI coding agents",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -66,6 +66,7 @@
     "CHANGELOG.md",
     "SECURITY.md",
     "docs/AGENT_HANDOFF.md",
+    "docs/EXPERIMENTAL_INSTALL.md",
     "docs/KNOWN_LIMITATIONS.md",
     "docs/WORKFLOWS.md"
   ],
