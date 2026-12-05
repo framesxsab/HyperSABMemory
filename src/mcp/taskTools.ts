@@ -58,17 +58,153 @@ function crossFileAnswer(workspaceDir: string, task: TaskRecord, sources: TaskSo
   ], claims: verified.claims, relationships: verified.relationships, staleSources: [], requirements: [], answer: { text: verified.text, relationship: 'explicit_source_reference', sources: citations, limitation: verified.limitation } };
 }
 
-const HANDOFF_CATEGORY_RANK: Record<MemoryRecord['category'], number> = {
+const HANDOFF_CATEGORY_RANK: Record<string, number> = {
   decision: 0,
   bug: 1,
+  errors: 1,
   architecture: 2,
   symbol: 3,
   general: 4
 };
 
+function categoryRank(category: string): number {
+  return HANDOFF_CATEGORY_RANK[category] ?? 4;
+}
+
+type TaskContextMode = 'full' | 'compact' | 'brief';
+
+interface CollectedTaskMemory {
+  id: string;
+  category: MemoryRecord['category'];
+  statement: string;
+  matchedSources: string[];
+  guidance?: string;
+  attribution: 'recorded_memory';
+  relevanceScore: number;
+  relevant: boolean;
+}
+
+export interface TaskContextCoverage {
+  relevantReturned: boolean;
+  additionalRetrievalRecommended: boolean;
+  suggestedTools?: Array<'query_evidence' | 'get_context' | 'grounded_query'>;
+  reasons: string[];
+}
+
+const PATH_STOP_TERMS = new Set([
+  'src', 'dist', 'lib', 'pkg', 'test', 'tests', 'spec', 'docs', 'doc', 'config',
+  'mjs', 'cjs', 'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'md', 'json', 'yaml', 'yml', 'toml', 'ini', 'txt',
+  'before', 'after', 'while', 'when', 'until', 'unless', 'without', 'using', 'must', 'should', 'could', 'would',
+  'stay', 'remain', 'wait', 'check', 'checks', 'all', 'any', 'every', 'each', 'other'
+]);
+const NEGATIVE_SCOPE_CLAUSE = /\b(?:untouched|unrelated|unchanged|do not touch|do not modify)\b/i;
+
+function normalizeWordPath(word: string): string {
+  return sourceKey(word.replace(/^[^/\w.]+|[.:!?]+$/g, ''));
+}
+
+function extractTaskFocusPaths(task: TaskRecord, knownSources: TaskSource[]): Set<string> {
+  const known = new Set(knownSources.map(source => sourceKey(source.path)));
+  const focus = new Set<string>();
+  const textInputs = [task.goal, task.nextAction, ...task.constraints].filter(Boolean).join(' ');
+  for (const token of textInputs.replace(/\\/g, '/').split(/[\s"'(),;]+/)) {
+    const key = normalizeWordPath(token);
+    if (key && known.has(key)) focus.add(key);
+  }
+  return focus;
+}
+
+function collectTaskMemoryAnalysis(
+  workspaceDir: string,
+  task: TaskRecord,
+  currentSources: TaskSource[],
+  allKnownSources: TaskSource[]
+): {
+  validMemories: CollectedTaskMemory[];
+  workspaceActiveCount: number;
+  unlinkedWorkspaceCount: number;
+} {
+  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) {
+    return { validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
+  }
+  const active = new TemporalMemoryEngine(workspaceDir).getActive()
+    .filter(record => record.source !== 'auto' && !FILE_EVENT_FACT_PATTERN.test(record.content));
+  const workspaceActiveCount = active.length;
+  if (!workspaceActiveCount) {
+    return { validMemories: [], workspaceActiveCount: 0, unlinkedWorkspaceCount: 0 };
+  }
+  const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
+  const knownKeys = new Set(allKnownSources.map(source => sourceKey(source.path)));
+  const focusPaths = extractTaskFocusPaths(task, allKnownSources);
+  const positiveCriteria = task.acceptanceCriteria.filter(item => !NEGATIVE_SCOPE_CLAUSE.test(item));
+  const queryTerms = new Set(
+    tokenizeSearchQuery([task.goal, task.nextAction, ...task.constraints, ...positiveCriteria].join(' '))
+      .filter(term => !PATH_STOP_TERMS.has(term))
+  );
+
+  let unlinkedWorkspaceCount = 0;
+  const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
+  for (const record of active) {
+    const artifacts = record.artifacts ?? [];
+    const matchedSources = currentMap.size
+      ? [...new Set(artifacts.map(item => currentMap.get(sourceKey(item))).filter((item): item is string => Boolean(item)))]
+      : [];
+    const touchesAnyKnown = artifacts.some(item => knownKeys.has(sourceKey(item)));
+    if (!touchesAnyKnown) {
+      unlinkedWorkspaceCount += 1;
+    }
+    if (!matchedSources.length) continue;
+
+    const matchesFocusPath = focusPaths.size > 0 && matchedSources.some(item => focusPaths.has(sourceKey(item)));
+    // Strip path strings before counting content keyword overlap so non-focus filenames
+    // (e.g. src/escape.mjs) do not collide with unrelated domain prose (e.g. escaped quotes).
+    let searchable = [record.content, (record.tags ?? []).join(' '), record.intent ?? '', record.errorsAndFixes ?? '', record.nextSteps ?? '']
+      .filter(Boolean)
+      .join(' ');
+    for (const artifactPath of matchedSources) {
+      if (!focusPaths.has(sourceKey(artifactPath))) {
+        searchable = searchable.split(artifactPath).join(' ');
+      }
+    }
+    let matchedTerms = 0;
+    for (const term of new Set(tokenizeSearchText(searchable))) {
+      if (queryTerms.has(term)) matchedTerms += 1;
+    }
+    const relevanceScore = (matchesFocusPath ? 10 : 0) + matchedTerms * 2;
+    const relevant = focusPaths.size > 0
+      ? (matchesFocusPath || matchedTerms >= 2 || (matchedTerms >= 1 && active.length <= 5))
+      : (matchedTerms >= 1 || active.length <= 5);
+    candidates.push({ record, matchedSources, relevanceScore, relevant });
+  }
+
+  candidates.sort((a, b) =>
+    categoryRank(a.record.category) - categoryRank(b.record.category) ||
+    b.record.timestamp.localeCompare(a.record.timestamp) ||
+    a.record.id.localeCompare(b.record.id)
+  );
+  return {
+    workspaceActiveCount,
+    unlinkedWorkspaceCount,
+    validMemories: candidates.map(({ record, matchedSources, relevanceScore, relevant }) => {
+      const guidance = record.errorsAndFixes?.trim();
+      return {
+        id: record.id,
+        category: record.category,
+        statement: record.content,
+        matchedSources,
+        ...(guidance && !record.content.includes(guidance) ? { guidance } : {}),
+        attribution: 'recorded_memory' as const,
+        relevanceScore,
+        relevant
+      };
+    })
+  };
+}
+
 function collectTaskMemories(
   workspaceDir: string,
-  currentSources: TaskSource[]
+  currentSources: TaskSource[],
+  task?: TaskRecord
 ): Array<{
   id: string;
   category: MemoryRecord['category'];
@@ -76,37 +212,43 @@ function collectTaskMemories(
   matchedSources: string[];
   attribution: 'recorded_memory';
 }> {
-  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir)) {
-    return [];
-  }
-  const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
-  if (!currentMap.size) return [];
-  const active = new TemporalMemoryEngine(workspaceDir).getActive();
-  const candidates = active.flatMap(record => {
-    if (record.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(record.content)) return [];
-    const matchedSources = [...new Set(
-      (record.artifacts ?? [])
-        .map(item => currentMap.get(sourceKey(item)))
-        .filter((item): item is string => Boolean(item))
-    )];
-    if (!matchedSources.length) return [];
-    return [{ record, matchedSources }];
-  });
-  candidates.sort((a, b) =>
-    HANDOFF_CATEGORY_RANK[a.record.category] - HANDOFF_CATEGORY_RANK[b.record.category] ||
-    b.record.timestamp.localeCompare(a.record.timestamp) ||
-    a.record.id.localeCompare(b.record.id)
-  );
-  return candidates.map(({ record, matchedSources }) => ({
-    id: record.id,
-    category: record.category,
-    statement: record.content,
-    matchedSources,
-    attribution: 'recorded_memory' as const
-  }));
+  if (!currentSources.length) return [];
+  const placeholderTask: TaskRecord = task ?? {
+    id: '',
+    schemaVersion: 1,
+    goal: '',
+    constraints: [],
+    acceptanceCriteria: [],
+    sourceRefs: currentSources,
+    evidenceRefs: [],
+    decisions: [],
+    completedWork: [],
+    openIssues: [],
+    blockers: [],
+    checks: [],
+    summary: '',
+    nextAction: '',
+    revision: 0,
+    leaseGeneration: 0,
+    state: 'ready',
+    createdAt: '',
+    updatedAt: ''
+  };
+  return collectTaskMemoryAnalysis(workspaceDir, placeholderTask, currentSources, currentSources)
+    .validMemories
+    .map(({ id, category, statement, matchedSources, attribution }) => ({
+      id,
+      category,
+      statement,
+      matchedSources,
+      attribution
+    }));
 }
 
-function taskAnswerBundle(workspaceDir: string, task: TaskRecord, compact = false) {
+function taskAnswerBundle(workspaceDir: string, task: TaskRecord, modeOrCompact: boolean | TaskContextMode = false) {
+  const mode: TaskContextMode = typeof modeOrCompact === 'string'
+    ? modeOrCompact
+    : (modeOrCompact ? 'compact' : 'full');
   const sources = [...task.sourceRefs, ...task.evidenceRefs];
   const inspect = createTaskSourceContentInspector(workspaceDir);
   const seen = new Set<string>();
@@ -158,18 +300,148 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, compact = fals
   const currentTaskSources = [...context.sources, ...context.evidence]
     .filter(item => item.status === 'current')
     .map(item => ({ path: item.path, sha256: item.sha256 }));
-  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources);
-  const selectedMemories: typeof validMemories = [];
-  for (const item of validMemories) {
+  const analysis = collectTaskMemoryAnalysis(workspaceDir, task, currentTaskSources, sources);
+  const candidatePool = mode === 'brief'
+    ? [...analysis.validMemories]
+        .filter(item => item.relevant)
+        .sort((a, b) => b.relevanceScore - a.relevanceScore)
+    : analysis.validMemories;
+  const toLegacyMemory = ({ id, category, statement, matchedSources, attribution }: CollectedTaskMemory) => ({
+    id, category, statement, matchedSources, attribution
+  });
+  const selectedCandidateMeta: CollectedTaskMemory[] = [];
+  for (const item of candidatePool) {
+    const legacy = toLegacyMemory(item);
     if (
-      selectedMemories.length < 5 &&
-      TokenCompressor.estimateTokens(JSON.stringify({ linkedConstraints: selectedLinks, relatedMemories: [...selectedMemories, item] })) <= TASK_CAPSULE_TOKEN_BUDGET
+      selectedCandidateMeta.length < 5 &&
+      TokenCompressor.estimateTokens(JSON.stringify({
+        linkedConstraints: selectedLinks,
+        relatedMemories: [...selectedCandidateMeta.map(toLegacyMemory), legacy]
+      })) <= TASK_CAPSULE_TOKEN_BUDGET
     ) {
-      selectedMemories.push(item);
+      selectedCandidateMeta.push(item);
     }
   }
-  const truncated = selectedLinks.length < validLinks.length || selectedMemories.length < validMemories.length;
-  if (compact) {
+  const selectedMemories = selectedCandidateMeta.map(toLegacyMemory);
+  const omittedLowRelevanceCount = analysis.validMemories.filter(item => !item.relevant).length;
+  const totalRelevantSourceMatched = analysis.validMemories.filter(item => item.relevant).length;
+  const returnedRelevantMemoryCount = selectedCandidateMeta.filter(item => item.relevant).length;
+  const missedRelevantMemories = totalRelevantSourceMatched - returnedRelevantMemoryCount;
+  const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
+  const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
+  const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
+  const suggestedToolsSet = new Set<'query_evidence' | 'get_context' | 'grounded_query'>();
+  const coverageReasons: string[] = [];
+  if (staleSourceItems.length > 0) {
+    coverageReasons.push('stale_or_missing_sources');
+    suggestedToolsSet.add('grounded_query');
+  }
+  if (context.conflicts.length > 0) {
+    coverageReasons.push('unresolved_conflicts');
+    suggestedToolsSet.add('grounded_query');
+  }
+  if (analysis.unlinkedWorkspaceCount > 0) {
+    coverageReasons.push('unlinked_workspace_memories_exist');
+    suggestedToolsSet.add('query_evidence');
+    suggestedToolsSet.add('get_context');
+  }
+  if (missedRelevantMemories > 0 || selectedLinks.length < validLinks.length) {
+    coverageReasons.push('relevant_items_truncated');
+    suggestedToolsSet.add('query_evidence');
+  }
+  if (selectedCandidateMeta.length > 0 && returnedRelevantMemoryCount === 0 && context.decisionEvidence.length === 0 && selectedLinks.length === 0) {
+    coverageReasons.push('returned_memories_low_relevance');
+  } else if (omittedLowRelevanceCount > 0) {
+    coverageReasons.push(relevantReturned ? 'low_relevance_source_memories_omitted' : 'checked_task_source_memories_none_relevant');
+  }
+  if (analysis.workspaceActiveCount === 0 && sources.length === 0) {
+    coverageReasons.push('no_task_sources_captured', 'no_active_workspace_memories');
+  } else if (analysis.workspaceActiveCount === 0) {
+    coverageReasons.push('no_active_workspace_memories');
+  } else if (coverageReasons.length === 0 && relevantReturned) {
+    coverageReasons.push('all_task_source_memories_returned');
+  }
+  const coverage: TaskContextCoverage = {
+    relevantReturned,
+    additionalRetrievalRecommended: suggestedToolsSet.size > 0,
+    ...(suggestedToolsSet.size ? { suggestedTools: [...suggestedToolsSet] } : {}),
+    reasons: coverageReasons
+  };
+
+  if (mode === 'brief') {
+    const staleSources = staleSourceItems.map(source => ({
+      path: source.path,
+      status: source.status,
+      ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}),
+      ...(source.detail ? { detail: source.detail } : {})
+    }));
+    const currentPaths = context.sources.filter(item => item.status === 'current').map(item => item.path);
+    const currentEvidencePaths = context.evidence.filter(item => item.status === 'current').map(item => item.path);
+    const briefMemories = selectedCandidateMeta.map(item => {
+      const unnamedRefs = item.matchedSources.filter(
+        ref => !item.statement.includes(ref) && !(item.guidance && item.guidance.includes(ref))
+      );
+      return {
+        category: item.category,
+        statement: item.statement,
+        ...(item.guidance ? { guidance: item.guidance } : {}),
+        ...(unnamedRefs.length ? { refs: unnamedRefs } : {})
+      };
+    });
+    const briefDecisionEvidence = context.decisionEvidence.map(item => ({
+      decision: item.decision,
+      source: `${item.sourcePath}:${item.line}`,
+      ...(item.rationale ? { rationale: item.rationale.text } : {})
+    }));
+    const briefLinks = selectedLinks.map(link => ({
+      decision: link.decision,
+      constraint: link.constraint,
+      sources: link.sources.map(source => `${source.path}:${source.line}`)
+    }));
+    const includeDecisionsStatus = task.decisions.length > 0 || staleSourceItems.length > 0 || context.sources.length === 0;
+    const hasOmittedProvenance =
+      currentPaths.length > 0 ||
+      currentEvidencePaths.length > 0 ||
+      selectedCandidateMeta.length > 0 ||
+      briefDecisionEvidence.length > 0 ||
+      briefLinks.length > 0 ||
+      omittedLowRelevanceCount > 0;
+    const includeLease = context.lease.status !== 'unclaimed' || Boolean(context.lease.recordedOwner);
+    const { snapshotRevision: _rev, evaluatedAt: _evalAt, ...briefLease } = context.lease;
+    return {
+      mode: 'brief' as const,
+      taskId: task.id,
+      revision: task.revision,
+      state: task.state,
+      ...(includeLease ? { lease: briefLease } : {}),
+      goal: task.goal,
+      ...(task.nextAction ? { nextAction: task.nextAction } : {}),
+      ...(task.summary ? { summary: task.summary } : {}),
+      ...(task.constraints.length ? { constraints: task.constraints } : {}),
+      ...(task.acceptanceCriteria.length ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
+      ...(task.decisions.length ? { decisions: task.decisions } : {}),
+      ...(includeDecisionsStatus ? { decisionsStatus: context.decisionsStatus } : {}),
+      ...(briefDecisionEvidence.length ? { decisionEvidence: briefDecisionEvidence } : {}),
+      ...(briefLinks.length ? { linkedConstraints: briefLinks } : {}),
+      ...(task.completedWork.length ? { completedWork: task.completedWork } : {}),
+      ...(task.openIssues.length ? { openIssues: task.openIssues } : {}),
+      ...(task.blockers.length ? { blockers: task.blockers } : {}),
+      ...(task.checks.length ? { checks: task.checks } : {}),
+      ...(briefMemories.length ? { memories: briefMemories } : {}),
+      ...(currentPaths.length ? { sources: currentPaths } : {}),
+      ...(currentEvidencePaths.length ? { evidence: currentEvidencePaths } : {}),
+      ...(staleSources.length ? { staleSources } : {}),
+      ...(context.warnings.length ? { warnings: context.warnings } : {}),
+      ...(context.conflicts.length ? { conflicts: context.conflicts } : {}),
+      ...(context.unsupportedAssumptions.length ? { unsupportedAssumptions: context.unsupportedAssumptions } : {}),
+      coverage,
+      ...(truncated ? { truncated: true } : {}),
+      ...(hasOmittedProvenance ? { details: 'compact|full' as const } : {}),
+      unverified: true as const
+    };
+  }
+
+  if (mode === 'compact') {
     const projectSource = (source: TaskSourceInspection) => source.status === 'current'
       ? { path: source.path, sha256: source.sha256, status: source.status }
       : { path: source.path, sha256: source.sha256, status: source.status, ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}), ...(source.detail ? { detail: source.detail } : {}) };
@@ -217,6 +489,7 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, compact = fals
       ...(context.warnings.length ? { warnings: context.warnings } : {}),
       ...(context.conflicts.length ? { conflicts: context.conflicts } : {}),
       ...(context.unsupportedAssumptions.length ? { unsupportedAssumptions: context.unsupportedAssumptions } : {}),
+      coverage,
       attribution: {
         task: 'agent_reported' as const,
         decisionEvidence: 'source_recorded' as const,
@@ -227,7 +500,7 @@ function taskAnswerBundle(workspaceDir: string, task: TaskRecord, compact = fals
       limitation: 'Recorded task/memory statements are unverified; source links match text and SHA-256 only, not compliance.'
     };
   }
-  return { ...context, answerBundle: {
+  return { ...context, coverage, answerBundle: {
     recordedTask: { attribution: 'agent_reported', provenance: { path: '.hypersabmemory/tasks.json', taskId: task.id, revision: task.revision, updatedAt: task.updatedAt }, state: task.state, goal: task.goal, acceptanceCriteria: task.acceptanceCriteria, constraints: task.constraints, decisions: task.decisions, summary: task.summary || null, completedWork: task.completedWork, openIssues: task.openIssues, blockers: task.blockers, checks: task.checks, nextAction: task.nextAction || null },
     linkedConstraints: selectedLinks,
     relatedMemories: selectedMemories,
@@ -447,10 +720,10 @@ export const TASK_TOOLS: Tool[] = [
   },
   {
     name: 'hypersabmemory_task_context',
-    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set compact: true for a non-duplicative handoff projection. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns the task snapshot, next action, source-verified decision/rationale evidence, cross-file linked constraints, task-linked active memories, source SHA-256 freshness, warnings, and verification limitations.',
+    description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and coverage while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot, coverage indicator, and verification warnings.',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
       required: [],
       additionalProperties: false
     }
@@ -608,7 +881,17 @@ export function executeTaskTool(
       if (compact !== undefined && typeof compact !== 'boolean') {
         throw new TaskError('INVALID_ARGUMENT', 'compact must be a boolean');
       }
+      const brief = args.brief;
+      if (brief !== undefined && typeof brief !== 'boolean') {
+        throw new TaskError('INVALID_ARGUMENT', 'brief must be a boolean');
+      }
+      if (brief === true && compact === true) {
+        throw new TaskError('INVALID_ARGUMENT', 'brief and compact cannot both be true');
+      }
       const adaptive = args.adaptive;
+      if (brief === true && adaptive === true) {
+        throw new TaskError('INVALID_ARGUMENT', 'brief and adaptive cannot both be true');
+      }
       const selection = args.selection;
       if (selection !== undefined && (adaptive !== true || (selection !== 'lightweight' && selection !== 'git'))) {
         throw new TaskError('INVALID_ARGUMENT', 'selection must be lightweight or git and requires adaptive: true');
@@ -625,10 +908,11 @@ export function executeTaskTool(
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
         return result(adaptiveTaskContext(workspaceDir, task, focus ?? '',
-          current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
+          current => collectTaskMemories(workspaceDir, current, task), includeExperience === true, undefined,
           { selection }), false, true);
       }
-      return result(taskAnswerBundle(workspaceDir, task, Boolean(compact)), false, Boolean(compact));
+      const mode: TaskContextMode = brief === true ? 'brief' : compact === true ? 'compact' : 'full';
+      return result(taskAnswerBundle(workspaceDir, task, mode), false, mode !== 'full');
     }
     const taskId = stringArg(args, 'taskId', true)!;
     if (name === 'hypersabmemory_task_grounded_query') {
