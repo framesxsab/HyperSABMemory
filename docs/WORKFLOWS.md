@@ -98,7 +98,7 @@ Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisi
 > - Repeated `task start` with the same unfinished goal fails closed (`DUPLICATE_TASK`) unless `--allow-duplicate` is passed.
 > - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`); `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
 > - Appending `--source` or `--evidence` preserves existing pins while re-hashing explicitly re-passed paths; stale existing pins are never silently re-hashed (`STALE_REF_REFRESH_BLOCKED`).
-> - **Task ledger vs. memory promotion persistence boundary:** `task start` (claimed), `task release`, and `task checkpoint` with `"release": true` perform a single `TaskLedger` mutation (`createAndClaim` / `checkpointAndRelease`) under the SQLite writer lock (`BEGIN IMMEDIATE`), transitioning `"release": true` back to `"ready"` unless `"state": "waiting_handoff"` or `"complete": true` is supplied. Durable memory promotion (`--remember-decisions` / `rememberItems`) runs in a **separate persistence step** after the task checkpoint commits (after a pre-check rejects known unreadable stores); if promotion fails after checkpointing, inspect the returned `persistedRevision`, `ownershipState`, and `completedPromotions` before retrying. Similarly, a post-replacement coordinator failure returns `TASK_COMMIT_UNCERTAIN` — re-read with `task show` before retrying.
+> - **Task ledger vs. memory promotion persistence boundary:** `task start` (claimed), `task release`, and `task checkpoint` with `"release": true` perform a single `TaskLedger` mutation (`createAndClaim` / `checkpointAndRelease`) under the SQLite writer lock (`BEGIN IMMEDIATE`). Structured checkpoint `"state"` accepts `"claimed"`, `"blocked"`, or `"reported_complete"`, and passing `"release": true` releases the lease and returns an active task to `"ready"` (unless `"state": "blocked"`, `"state": "reported_complete"`, or `"complete": true` is supplied). Durable memory promotion (`--remember-decisions` / `rememberItems`) runs in a **separate persistence step** after the task checkpoint commits (after a pre-check rejects known unreadable stores); if promotion fails after checkpointing, inspect the returned `persistedRevision`, `ownershipState`, and `completedPromotions` before retrying. Similarly, a post-replacement coordinator failure returns `TASK_COMMIT_UNCERTAIN` — re-read with `task show` before retrying.
 > - **Scoped `rememberItems` provenance:** Any path listed in `evidencePaths` must match a captured current task `sources` or `evidence` reference (`INVALID_INPUT` otherwise). Items without `evidencePaths` or citations remain unlinked in general memory rather than inheriting unrelated shared helper paths.
 > - Recorded checks, `--remember-decisions`, and `rememberItems` are always labeled as **agent-reported** (`reported_unverified` / `historical_unverified`), never as independently verified engineering facts merely because source hashes are current.
 
@@ -131,10 +131,10 @@ Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisi
 ### Workflow B — Resuming Work in a Fresh Terminal / Session
 Run one command at the start of any fresh session:
 ```bash
-# Published 1.5.0 or 1.6.0-preview.1:
-npx hypersabmemory handoff
-# 1.6.0-preview.1 candidate scoped brief resume:
+# 1.6.0-preview.1 candidate handoff or scoped brief resume:
+node $cli handoff
 node $cli task resume --agent cli-dev --brief --include src/routes.ts
+# (For published 1.5.0 workspaces, use: npx hypersabmemory@latest handoff)
 ```
 
 ### Workflow C — Recovering From Modified Files / Stale Evidence
