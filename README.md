@@ -1,216 +1,183 @@
 # HyperSABMemory
 
-A **local-first, git-native context harness and memory engine for AI coding agents**.
-
-Agents lose project context across chat resets and spend tokens re-reading files every session. HyperSABMemory stores dated decisions, active task checkpoints, and source-checked references inside your workspace (plus optional local git checkpoints you control). Local-first, no telemetry, no cloud APIs, and no network calls after install.
+Local-first, git-native context harness and memory engine for AI coding agents.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/hypersabmemory.svg)](https://www.npmjs.com/package/hypersabmemory)
 
-![HyperSABMemory live dashboard: token meter, structural knowledge graph, memory store, and git checkpoint timeline with rollback](docs/dashboard.png)
+HyperSABMemory stores dated engineering decisions, active task checkpoints, and SHA-256 source-checked references inside your repository, exposed over MCP and CLI with no cloud service, telemetry, or background network calls after install.
 
-## Release Status & Channels
+## The Problem It Solves
 
-| Channel / Track | Version / Identity | npm Status | Notes |
-|---|---|---|---|
-| **Stable (`latest`)** | `1.5.0` | **Published** | Current production release on npm (`hypersabmemory@latest` / `hypersabmemory@1.5.0`). |
-| **Published Preview (`preview`)** | `1.5.0-preview.3` | **Published** | Existing npm `preview` tag; recheck the registry before installing `@preview`. |
-| **Qualification Candidate** | `1.6.0-preview.1` (`13f5969092aa8debf7df1ed670837d9e1a45e76e`) | **Unpublished (Publication NO-GO)** | Independently accepted for local and hosted development qualification on branch `release/1.6.0-preview.1-qualification-13f59690`. Installable only from digest-verified local archives; `latest` stays on `1.5.0`. |
+Coding agents lose project context when sessions reset or work moves between tools. Ordinary Markdown memory files help initially, but they lack enforcement:
 
-### Qualification Candidate (`13f59690`) Verification Status
+- **Silent staleness:** Notes stay in Markdown long after the underlying source files change.
+- **Unbounded growth:** Unstructured notes expand without size budgets or structured retrieval.
+- **No handoff coordination:** Parallel or sequential agent sessions have no lease fencing, revision checks, or verification of which files were current when a decision was recorded.
+- **Unclear retirement:** Deleting or editing a line in prose does not guarantee forgotten facts stay out of active search or context headers.
 
-The latest independently accepted development candidate is frozen at commit `13f5969092aa8debf7df1ed670837d9e1a45e76e` (`release/1.6.0-preview.1-qualification-13f59690`, JSON default memory backend; experimental SQLite V2 remains separate):
+HyperSABMemory replaces ad-hoc Markdown scratchpads with a locked local store, bounded context headers, source-hash verification on task references, and explicit invalidation semantics.
 
-- **Local development acceptance (passed):** **550/550** serial regression tests passed (`--maxWorkers=1`), including unchanged 5-second repository workload deadlines, snapshot interleaving/mutation probes, write-boundary rejections, and exact `v1.5.0` archive-to-archive upgrade checks.
-- **Hosted development CI (passed):** **9/9** lanes passed across Linux, macOS, and Windows on Node 20, 22, and 24 ([GitHub Actions run 47637474530](https://github.com/framesxsab/HyperSABMemory/actions/runs/47637474530); attempt 1 passed 8/9 and a single-job retry on Windows Node 20 passed without changing any deadline or runtime code).
-- **Publication remains NO-GO (pending):** Formal Profile 1 preview qualification (1 measured installed setup clean-diff gate and 28 unmeasured unseen retrieval, safety, benchmark, and live continuation criteria), hosted Release workflow replay and exact Linux publication artifact binding, independent security acceptance, and separate owner publication authorization remain outstanding.
+## Key Capabilities
 
-## Why it is different
+### Available Now (`v1.5.0` on npm)
 
-| Capability | Published `1.5.0` (`latest`) | Qualification Candidate `1.6.0-preview.1` (`13f59690`, unpublished) |
-|---|---|---|
-| Local memory & decision log | Dated architecture notes, bug fixes, and decisions in `.hypersabmemory/memory_store.json` with file-lock CAS, synced across MCP, CLI, and dashboard | Adds `.tombstones.ndjson` anti-resurrection journal, content-verified snapshot caching, and `recover-lock` stale sentinel recovery |
-| Evidence continuity & explicit replacement | Source-checked task capsules and grounded queries | Adds creation-time SHA-256 origin pinning (`--pin-evidence` / `evidence`), `supersede` / `supersedesIds`, and `memory-history` invalidation lineage |
-| Cross-session task checkpoints | Durable task capsules (`hypersabmemory_task_create`, `task_claim`, `task_checkpoint`, `task_context`, `compact: true`) with lease fencing and SHA-256 source checks | Adds `task` CLI subcommands (`start`, `list`, `show`, `resume`, `checkpoint`, `release`), explicit read-only `brief` file scoping (`includePaths` / `excludePaths`), and scoped `rememberItems` promotion |
-| Token-budgeted context block | Capped <= 1,500 estimated tokens for context headers and <= 600 tokens for compact handoffs | Same token budgets, plus lean `brief` continuation views omitting empty boilerplate and current hashes |
-| Optional local git checkpoints | Manual snapshots (`checkpoint`) or opt-in watcher (`watch`) with read-only `diff` and safety-checkpointed `rollback` (never pushes) | Unchanged |
-| External structural graph & swarm | Consumes local `graph.json` when present (does not build an AST index itself); local swarm file locks & broadcasts | Unchanged |
+- **Bounded local memory store:** Records architecture notes, decisions, bug fixes, and symbol facts in `.hypersabmemory/memory_store.json` with file-lock CAS, hybrid BM25 search, and a `<= 1,500`-token context header ceiling.
+- **Source-verified task checkpoints:** Durable task capsules (`hypersabmemory_task_create`, `task_claim`, `task_checkpoint`, `task_context`, `task_grounded_query`) with 10-minute exclusive leases, revision checks, SHA-256 source pins, and `<= 600`-token compact handoffs.
+- **Explicit forgetting:** `forget` removes invalidated facts from active retrieval, context blocks, and handoff briefs while retaining local audit metadata.
+- **Non-destructive workspace setup:** `setup` wires local MCP configs (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`) while preserving JSONC comments, sibling MCP servers, and Git-tracked instruction files (`AGENTS.md`, `CLAUDE.md`, etc.) by default, and excludes `.hypersabmemory/` via `.git/info/exclude`.
+- **Optional local Git checkpoints:** Manual `checkpoint`, read-only `diff` preview, guarded `rollback`, and opt-in `watch` (off by default; never runs `git push`).
+- **Local swarm coordination & optional graph input:** File locks and broadcasts for parallel subagents, plus optional ingestion of an externally generated `graph.json` (HyperSABMemory does not build an AST index itself).
 
-Automatic checkpoints stage all trackable changes at the repository root when enabled. Review your ignore rules for secrets and generated files before turning on `watch`.
+### Upcoming in `v1.6.0-preview.1` (Not yet released)
 
-## Install in any project
+- **Creation-time evidence pinning & explicit supersession:** `--pin-evidence` SHA-256 file hashes on remembered facts, `supersede` / `supersedesIds`, `memory-history` invalidation lineage, and `.tombstones.ndjson` anti-resurrection enforcement.
+- **Scoped brief retrieval & `task` CLI:** `task start/list/show/resume/checkpoint/release`, explicit read-only `brief` file scoping (`includePaths` / `excludePaths`), scoped `rememberItems` promotion, and `recover-lock` stale lock recovery.
 
-Requires **Node 20+** and a working `better-sqlite3@12.9.0` prebuild or native C++ build toolchain (used for local task coordination).
+## Quick Installation & Getting Started
 
-### Published Stable (`1.5.0` — `latest`)
+Requires **Node.js 20+**, **Git**, and a working `better-sqlite3@12.9.0` prebuild or native C++ build toolchain (used for local task lease coordination).
 
 ```bash
+# Install in a project (published stable v1.5.0)
 npm install --save-dev hypersabmemory@1.5.0
 npx hypersabmemory setup
+
+# Or run directly without modifying package.json
+npx hypersabmemory@latest setup --mcp-only
 ```
 
-Or run directly without modifying `package.json`:
+Verify the workspace setup, store containment, JSON/JSONC MCP config syntax, and live stdio MCP handshake:
 
 ```bash
-npx hypersabmemory@latest setup
+npx hypersabmemory doctor
 ```
 
-> **Want only MCP wiring without extra IDE rule files?** Pass `--mcp-only`:
-> ```bash
-> npx hypersabmemory@latest setup --mcp-only
-> ```
-
-### Testing the Unpublished Qualification Candidate (`1.6.0-preview.1` at `13f59690`)
-
-`1.6.0-preview.1` is **not** published on npm yet (do not use unversioned `npx hypersabmemory` for preview-only commands, as npm `latest` resolves to `1.5.0` and `preview` still resolves to `1.5.0-preview.3`).
-
-To evaluate `1.6.0-preview.1` locally from a digest-verified qualification archive in an isolated prefix and invoke its explicit CLI entry (`node <prefix>/node_modules/hypersabmemory/dist/cli/index.js`), see [docs/EXPERIMENTAL_INSTALL.md](docs/EXPERIMENTAL_INSTALL.md).
-
-### What `setup` does
-
-1. **Writes local MCP configs** (`.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`) atomically with rollback while preserving existing servers and **JSONC comments / trailing commas** (rejecting only malformed syntax or symlinks fail-closed).
-2. **Preserves Git-tracked instruction files** (`AGENTS.md`, `CLAUDE.md`, `.windsurfrules`, `.github/copilot-instructions.md`, `.claude.json`) by default unless you pass `--inject-tracked`. Untracked or new workspaces receive managed harness rules (unless `--mcp-only` is passed) without overwriting existing custom text.
-3. **Initializes local memory** under `.hypersabmemory/` and excludes it automatically via `.git/info/exclude` so memories stay out of your Git commits.
-4. **Seeds initial workspace context** from `README.md`, `package.json`, and recent Git history without creating any Git commit. Pass `--checkpoint` if you want one initial local commit (`GENESIS <hash>`). Periodic auto-checkpoints stay **off** until you explicitly run `npx hypersabmemory watch`.
-
-## 2-Minute Quick-Start (Published `1.5.0`)
-
-1. **Setup & verify** (confirms Git worktree, store containment, JSON/JSONC MCP configs, and live stdio MCP handshake):
-   ```bash
-   npx hypersabmemory@latest setup --mcp-only
-   npx hypersabmemory doctor
-   ```
-   Then reload your IDE or add in Claude Code (`claude mcp add hypersabmemory -- npx -y hypersabmemory@latest mcp`).
-
-2. **Capture & recall a project decision**:
-   ```bash
-   npx hypersabmemory remember "Use Postgres advisory locks for cron workers" -c decision --artifact src/jobs/lock.ts --next "Add timeout test"
-   npx hypersabmemory list -q "advisory locks"
-   ```
-
-3. **Create & resume a cross-session task checkpoint (MCP)**:
-   - Agent A calls `hypersabmemory_scope_sources` -> `hypersabmemory_task_create` -> `hypersabmemory_task_claim` -> `hypersabmemory_task_checkpoint`.
-   - Agent B / Session B restores state in one call with `hypersabmemory_task_context({ compact: true })`.
-
-4. **Generate a cross-agent handoff brief (CLI)**:
-   ```bash
-   npx hypersabmemory handoff          # paste-ready <= 600-token brief
-   npx hypersabmemory handoff --story  # deterministic captain's-log retrospective
-   ```
-   To teach agents to check `hypersabmemory_task_context` automatically on resume, copy the opt-in block in [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
-
-5. **Clean uninstall**:
-   ```bash
-   npx hypersabmemory remove
-   ```
-   Strips HyperSABMemory markers (preserving custom user text), removes `hypersabmemory` from JSON/JSONC MCP files (preserving other servers and comments), deletes empty generated rule files, and removes `.hypersabmemory/`.
-
-## Choosing the Right Retrieval Tool
-
-| Goal | Recommended call |
-|---|---|
-| Repo-wide orientation & header | `hypersabmemory_get_context` (`hypersabmemory://context` in `1.5.0`, `hypersabmemory://context-block` in `1.6.0-preview.1`) |
-| Full task capsule with source SHA-256 hashes | `hypersabmemory_task_context({ compact: true })` |
-| Lean file-scoped continuation (`1.6.0-preview.1` candidate) | `hypersabmemory_task_context({ brief: true, includePaths: ["src/target.ts"] })` or `node $cli task show --brief --include src/target.ts` |
-| Search active memories + verify file excerpts across repo | `hypersabmemory_query_evidence` |
-| Strict deterministic claim/symbol check inside a task | `hypersabmemory_task_grounded_query` |
-
-## Agent tools (17 MCP tools + 3 MCP resources)
-
-| Tool | What it does |
-|---|---|
-| `hypersabmemory_get_context` | Harness header + Context Block (< 1500 estimated tokens) |
-| `hypersabmemory_remember` | Save a decision / architecture / bug / symbol / general fact (`1.6.0-preview.1` candidate adds `evidence`, `supersedesIds`, `invalidationReason`) |
-| `hypersabmemory_query` | Search active memories (hybrid BM25 + optional graph hints) |
-| `hypersabmemory_query_evidence` | Retrieve bounded active memories and hash-checked source excerpts |
-| `hypersabmemory_forget` | Invalidate a fact (dropped from Context Block and active retrieval) |
-| `hypersabmemory_context_block` | Packed dated facts for current memory |
-| `hypersabmemory_inject_adapters` | Re-sync native IDE rule files with current memory (`preserveTrackedFiles` defaults `true`) |
-| `hypersabmemory_checkpoint` | Manual Git snapshot of the working tree (never pushes) |
-| `hypersabmemory_scope_sources` | Discover project scope docs with local SHA-256 hashes |
-| `hypersabmemory_task_create` | Create a durable task capsule (`1.6.0-preview.1` candidate also supports atomic `agentId` claim) |
-| `hypersabmemory_task_claim` | Acquire, renew, or release an exclusive 10-minute task lease |
-| `hypersabmemory_task_checkpoint` | Record revision-checked progress, decisions, evidence paths (`1.6.0-preview.1` candidate adds `release: true` and scoped `rememberItems`) |
-| `hypersabmemory_task_context` | One-call cross-session restoration (`compact: true` in `1.5.0`; `1.6.0-preview.1` candidate adds `brief: true` + `includePaths`/`excludePaths` and opt-in `adaptive: true`) |
-| `hypersabmemory_task_grounded_query` | Search task sources and verify supported exact claims against captured SHA-256 hashes |
-| `hypersabmemory_broadcast` | Share a finding with parallel subagents |
-| `hypersabmemory_claim_task` | Acquire/release an exclusive swarm file lock |
-| `hypersabmemory_sync_swarm` | Pull live file locks, broadcasts, and session ID |
-
-Resource-aware clients can also read 3 MCP resources via `resources/list` + `resources/read`: `hypersabmemory://context` (`hypersabmemory://context-block` in `1.6.0-preview.1`), `hypersabmemory://memory-log`, and `hypersabmemory://tasks`.
-
-See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for current deterministic-verification bounds, storage boundaries, mixed-version (`1.5.0` <-> `1.6.0-preview.1`) coexistence rules, static test attribution limits, and JSON/JSONC handling details.
-
-## Everyday commands (Published `1.5.0`)
+Record and recall a project decision from the terminal:
 
 ```bash
-npx hypersabmemory@latest setup              # initialize store, MCP configs, and untracked rule adapters
-npx hypersabmemory@latest setup --mcp-only   # wire MCP configs + local store without creating rule files
-npx hypersabmemory connect                   # wire .cursor/mcp.json, .mcp.json, .vscode/mcp.json only
-npx hypersabmemory status                    # inspect per-host MCP wiring, local counters, and tools
-npx hypersabmemory doctor                    # read-only health check incl. live stdio MCP handshake
-npx hypersabmemory remember "fact"           # save a memory from the terminal
-npx hypersabmemory list -q "search"          # list / recall active memories
-npx hypersabmemory forget <id>               # invalidate a memory by id
-npx hypersabmemory handoff                   # paste-ready forward brief (--story for retrospective)
-npx hypersabmemory watch --interval 3        # opt-in file watcher + periodic local git checkpoints
-npx hypersabmemory watch --dashboard         # watcher + live dashboard in one process
-npx hypersabmemory dashboard                 # dashboard only — http://127.0.0.1:4321 (localhost only)
-npx hypersabmemory checkpoint "reason"       # manual local git snapshot
-npx hypersabmemory history -n 10             # list recent checkpoints
-npx hypersabmemory diff <hash>               # preview what a rollback would change (read-only)
-npx hypersabmemory rollback <hash>           # safety-checkpointed reset to a checkpoint hash
-npx hypersabmemory remove                    # clean uninstall: markers, MCP entries, empty adapters, store
-npx hypersabmemory mcp                       # stdio MCP server (launched by your IDE)
+npx hypersabmemory remember "Use Postgres advisory locks for cron workers" -c decision --artifact src/jobs/lock.ts --next "Add timeout test"
+npx hypersabmemory list -q "advisory locks"
 ```
 
-For `1.6.0-preview.1` qualification candidate workflows (`task start/list/show/resume/checkpoint/release`, `remember --pin-evidence`, `supersede`, `memory-history`, `recover-lock`, and scoped `--brief --include --exclude`), invoke the installed candidate CLI directly as shown in [docs/WORKFLOWS.md](docs/WORKFLOWS.md) and [docs/EXPERIMENTAL_INSTALL.md](docs/EXPERIMENTAL_INSTALL.md).
+Generate a paste-ready `<= 600`-token handoff brief for a fresh session, or uninstall cleanly:
 
-The live dashboard binds strictly to `127.0.0.1`. Checkpoints stay **local** — HyperSABMemory never runs `git push`. If current edits overlap files from a rolled-back checkpoint, the context header includes a `[GHOST]` warning (opt out with `HYPERSABMEMORY_GHOST_PATHS=off`).
+```bash
+npx hypersabmemory handoff
+npx hypersabmemory remove
+```
 
-## Local benchmarks
+`setup` never creates a Git commit by default and leaves tracked `AGENTS.md` / `CLAUDE.md` files untouched unless `--inject-tracked` is passed. Periodic auto-checkpoints remain off unless you explicitly run `npx hypersabmemory watch`.
 
-Deterministic fixture recall (`npm run eval`) and synthetic repository baseline latency (`npm run eval:baseline` via [scripts/retrieval-baseline.mjs](scripts/retrieval-baseline.mjs)) run in CI:
+## Practical Coding-Agent Workflow
 
-| Gate | Threshold |
-|---|---|
-| Active-fact recall (`eval`) | >= 0.80 required (0 forgotten-fact leaks) |
-| Context header size | <= 1500 estimated tokens enforced |
-| Synthetic grounded search latency (`eval:baseline`) | < 100 ms p95 (with 5 s per-workload ceiling in `tests/repositoryBaseline.test.ts`) |
+A typical cross-session handoff using published `v1.5.0` MCP tools and CLI:
 
-These deterministic suites verify memory invalidation and search bounds locally; see [scripts/retrieval-baseline.mjs](scripts/retrieval-baseline.mjs) and [docs/SPRINT_3_9_RETRIEVAL_READINESS.md](docs/SPRINT_3_9_RETRIEVAL_READINESS.md) for methodology details.
+1. **Session A captures a decision and checkpoints active task state:**
+   - Calls `hypersabmemory_scope_sources` to hash relevant project files.
+   - Calls `hypersabmemory_task_create` and `hypersabmemory_task_claim` to acquire a 10-minute lease.
+   - Records progress, verified file references, and open issues with `hypersabmemory_task_checkpoint`, then releases the lease.
+2. **Session B restores state in a fresh context window:**
+   - Calls `hypersabmemory_task_context({ compact: true })` to recover the sole active task, next action, decisions, constraints, linked memories, and source hashes in one call without reading `.hypersabmemory/tasks.json`.
+   - If a pinned file changed on disk between sessions, HyperSABMemory flags it as `modified` so the agent re-reads current source before relying on earlier conclusions.
+   - Uses `hypersabmemory_task_grounded_query` or `hypersabmemory_query_evidence` for source-checked lookups.
+3. **Terminal handoff fallback:**
+   - Run `npx hypersabmemory handoff` (or `npx hypersabmemory handoff --story`) for a deterministic brief.
 
-## Architecture
+For the full 17-tool / 3-resource MCP reference and upcoming `v1.6.0-preview.1` CLI `task` and `--brief --include` examples, see [docs/WORKFLOWS.md](docs/WORKFLOWS.md) and [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
+
+## Live Dashboard
+
+Inspect local memory counts, context budget usage, structural graph nodes (when `graph.json` is present), and local Git checkpoints in a read-only browser view bound strictly to `127.0.0.1`:
+
+```bash
+npx hypersabmemory dashboard   # http://127.0.0.1:4321
+```
+
+![HyperSABMemory live dashboard: token meter, structural knowledge graph, memory store, and git checkpoint timeline with rollback](docs/dashboard.png)
+
+## Supported Coding Agents & Environments
+
+Tested workspace integrations (no mandatory editor hooks required):
+
+- **Cursor:** Writes `.cursor/mcp.json` (comment-preserving JSONC) and optional `.cursor/rules/hypersabmemory.mdc` while preserving user edits.
+- **Claude Code:** Writes `.mcp.json` (or `claude mcp add hypersabmemory -- npx -y hypersabmemory@latest mcp`) and respects tracked `CLAUDE.md`.
+- **VS Code:** Writes `.vscode/mcp.json` using `"servers"` and `"type": "stdio"` while preserving existing `"inputs"` and sibling servers.
+- **OpenAI Codex CLI:** Connects via `AGENTS.md`, CLI commands, or `codex mcp add hypersabmemory -- npx -y hypersabmemory@latest mcp`.
+- **Antigravity / Gemini:** Connects via MCP stdio tools, CLI, and optional workspace skill rules.
+- **Windsurf & GitHub Copilot:** Optional untracked rule adapters (`.windsurfrules`, `.github/copilot-instructions.md`) when running `setup` without `--mcp-only`.
+
+Tested in CI on **Linux, macOS, and Windows** across **Node.js 20, 22, and 24**.
+
+## Architecture Overview
 
 ```mermaid
 flowchart LR
-    subgraph IDE["Your editor (Cursor / Claude Code / VS Code / Windsurf / Copilot)"]
-        MCP["MCP stdio server"]
-        RULES["Optional rule files"]
+    subgraph Client["Editor / Coding Agent"]
+        MCP["MCP stdio server (17 tools, 3 resources)"]
+        RULES["Optional untracked rule adapters"]
     end
-    subgraph CORE["HyperSABMemory core (local .hypersabmemory/)"]
-        HARNESS["Context harness (<= 1500 tokens)"]
-        MEM["Temporal memory store (JSON + CAS lock)"]
+    subgraph Core["Local .hypersabmemory/ Store"]
+        HARNESS["Context harness (<= 1,500 tokens)"]
+        MEM["Temporal memory store (memory_store.json + CAS lock)"]
         TASKS["Task ledger (tasks.json + SQLite lease lock)"]
-        FUSION["Hybrid search + optional graph.json"]
-        SWARM["Swarm locks & broadcasts"]
+        SEARCH["Hybrid BM25 search + optional graph.json"]
+        SWARM["Local swarm locks & broadcasts"]
     end
-    subgraph GIT["Your repository"]
-        SNAP["Manual / watch git checkpoints (never pushed)"]
+    subgraph Git["Local Git Repository"]
+        SNAP["Optional local checkpoints (never pushed)"]
     end
     MCP --> HARNESS
     MCP --> TASKS
     MCP --> SWARM
     HARNESS --> MEM
-    MEM --> FUSION
-    WATCHER["Opt-in watch command"] --> SNAP
-    SNAP --> ROLLBACK["Diff preview + guarded rollback"]
+    MEM --> SEARCH
+    WATCH["Opt-in watch / checkpoint"] --> SNAP
+    SNAP --> ROLLBACK["Diff preview & guarded rollback"]
 ```
 
-Default memory storage uses `.hypersabmemory/memory_store.json` (plus `.tombstones.ndjson` in `1.6.0-preview.1`); SQLite (`tasks-coordinator.sqlite`) coordinates task leases only. Experimental SQLite V2 memory storage remains a separate unintegrated track.
+- **Default memory backend:** JSON file store (`.hypersabmemory/memory_store.json`) with exclusive file-lock CAS (plus `.tombstones.ndjson` in the upcoming `v1.6.0-preview.1` preview).
+- **Task coordination:** `.hypersabmemory/tasks.json` paired with a local SQLite lease lock (`tasks-coordinator.sqlite`).
+- **Separate experimental track:** Experimental SQLite V2 memory storage remains separate and unintegrated with the default JSON release path.
+- **Privacy:** Local-first by default. Memory stays inside `.hypersabmemory/` (excluded via `.git/info/exclude`), no telemetry is collected, and the dashboard binds strictly to `127.0.0.1`.
 
-## Develop this repo
+## Release Channels & Upcoming Improvements
+
+| Channel | Version | Status | Install |
+|---|---|---|---|
+| **Stable (`latest`)** | `v1.5.0` | Available on npm | `npx hypersabmemory@latest setup` |
+| **Developer Preview (`preview`)** | `v1.5.0-preview.3` | Available on npm | `npx hypersabmemory@preview setup` |
+| **Upcoming Developer Preview** | `v1.6.0-preview.1` ([`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e)) | Not yet released — Pending Release Qualification | Local archive only ([guide](docs/EXPERIMENTAL_INSTALL.md)) |
+
+### Validation Status of Upcoming `v1.6.0-preview.1` ([`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e))
+
+The upcoming preview on branch [`release/1.6.0-preview.1-qualification-13f59690`](https://github.com/framesxsab/HyperSABMemory/tree/release/1.6.0-preview.1-qualification-13f59690) has completed development validation:
+
+- **550/550** local serial regression tests passed (`--maxWorkers=1`), including unchanged 5-second repository workload deadlines and exact `v1.5.0` upgrade checks.
+- **9/9** cross-platform hosted CI lanes passed across Linux, macOS, and Windows on Node 20, 22, and 24 ([GitHub Actions run 47637474530](https://github.com/framesxsab/HyperSABMemory/actions/runs/47637474530); one Windows Node 20 job passed on a single-job retry without modifying deadlines or runtime code).
+
+`v1.6.0-preview.1` is **not yet released** and remains **Pending Release Qualification** while formal unseen-cohort evaluation, hosted release artifact replay, and independent security acceptance are completed. When published, `v1.6.0-preview.1` will target the npm `preview` tag while `latest` remains on stable `v1.5.0`. Detailed qualification status, archive digests, and local upgrade instructions are documented in [docs/EXPERIMENTAL_INSTALL.md](docs/EXPERIMENTAL_INSTALL.md).
+
+## Documentation, Limitations, Contributing & License
+
+### Documentation
+
+- [docs/WORKFLOWS.md](docs/WORKFLOWS.md) — MCP and CLI workflows, structured checkpoint schemas, and client setup notes.
+- [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) — Opt-in project handoff policy snippet for agent instructions.
+- [docs/EXPERIMENTAL_INSTALL.md](docs/EXPERIMENTAL_INSTALL.md) — Qualification details, local archive SHA-256 digests, and `v1.5.0` upgrade steps for `v1.6.0-preview.1`.
+- [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) — Deterministic verification bounds, static test attribution limits, storage boundaries, mixed-version caveats, and lock recovery.
+- [scripts/retrieval-baseline.mjs](scripts/retrieval-baseline.mjs) & [docs/SPRINT_3_9_RETRIEVAL_READINESS.md](docs/SPRINT_3_9_RETRIEVAL_READINESS.md) — Local deterministic recall (`npm run eval`) and synthetic retrieval baseline (`npm run eval:baseline`) methodology.
+- Design blueprints: [Architecture.md](Architecture.md), [PRD.md](PRD.md), [Rules.md](Rules.md), [Phases.md](Phases.md).
+
+### Known Limitations & Security Status
+
+- Grounded queries intentionally abstain on open-ended conceptual prose rather than synthesizing unverified claims.
+- Static test attribution inspects TypeScript/ESM imports without executing tests (`execution: "unverified"`).
+- `forget` and supersession are logical removals from active retrieval; audit metadata remains in local store files and prior Git history.
+- Independent security acceptance for `v1.6.0-preview.1` is still pending; review [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) and [SECURITY.md](SECURITY.md) before adoption.
+
+### Local Development & Contributing
 
 ```bash
 git clone https://github.com/framesxsab/HyperSABMemory.git
@@ -223,14 +190,8 @@ npm run eval:baseline
 npm run package:smoke
 ```
 
-CI tests Linux, Windows, and macOS across Node 20, 22, and 24. See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
-Blueprint docs on GitHub: [Architecture.md](Architecture.md), [PRD.md](PRD.md), [Rules.md](Rules.md), [Phases.md](Phases.md).
-
-## Privacy
-
-Default is **local-first**: memory lives in `.hypersabmemory/` (git-excluded via `.git/info/exclude`) and local Git history. No telemetry, no outbound calls after install, and dashboard bound strictly to `127.0.0.1`.
-
-## License
+### License
 
 MIT © [framesxsab](https://github.com/framesxsab)
