@@ -222,9 +222,11 @@ export function isProtectedMemoryFilePath(workspaceDir: string, sourcePath: stri
   }
 
   const rootMemory = inspectRootMemoryIdentity(rootReal);
-  const candidateAbs = path.isAbsolute(sourcePath)
+  const slashPath = sourcePath.replace(/\\/g, '/');
+  const isAbs = path.posix.isAbsolute(slashPath) || path.win32.isAbsolute(sourcePath);
+  const candidateAbs = isAbs
     ? path.resolve(sourcePath)
-    : path.resolve(rootReal, sourcePath);
+    : path.resolve(rootReal, slashPath.split('/').join(path.sep));
 
   let targetReal = candidateAbs;
   try {
@@ -279,7 +281,9 @@ export function readSafeWorkspaceSource(
   if (typeof candidatePath !== 'string' || !candidatePath.trim() || candidatePath.length > 2048 || candidatePath.includes('\0')) {
     return { status: 'rejected', reason: 'source references must be non-empty safe file paths' };
   }
-  if (!options?.allowAbsolute && path.isAbsolute(candidatePath)) {
+  const slashCandidate = candidatePath.replace(/\\/g, '/');
+  const isAbs = path.posix.isAbsolute(slashCandidate) || path.win32.isAbsolute(candidatePath);
+  if (!options?.allowAbsolute && isAbs) {
     return { status: 'rejected', reason: 'source references must be non-empty workspace-relative file paths' };
   }
 
@@ -290,9 +294,9 @@ export function readSafeWorkspaceSource(
   }
   const { lexicalBase, rootReal, rootMemory } = ctx;
 
-  const targetPath = path.isAbsolute(candidatePath)
+  const targetPath = isAbs
     ? path.resolve(candidatePath)
-    : path.resolve(rootReal, candidatePath);
+    : path.resolve(rootReal, slashCandidate.split('/').join(path.sep));
   const containedLexical =
     (isPathContained(rootReal, targetPath) && !sameNormalizedPath(rootReal, targetPath)) ||
     (options?.allowAbsolute === true &&

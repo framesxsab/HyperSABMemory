@@ -26,6 +26,7 @@ import {
 } from '../harness/taskContext.js';
 import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
 import { executeTaskTool } from '../mcp/taskTools.js';
+import { sourceKey } from '../memory/groundedSearch.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 
 export class TaskWorkflowError extends Error {
@@ -225,8 +226,7 @@ function validateLeaseMinutes(leaseMinutes?: number): void {
 }
 
 function normalizeRelPath(p: string): string {
-  const normalized = p.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return sourceKey(p.trim());
 }
 
 function findUnacknowledgedStaleRefs(
@@ -624,14 +624,10 @@ export function checkpointTask(
       }
     }
     if (validatedItems?.length) {
-      const normKey = (p: string) => {
-        const clean = p.replace(/\\/g, '/').replace(/^\.\//, '');
-        return process.platform === 'win32' ? clean.toLowerCase() : clean;
-      };
       const projectedKeys = new Set<string>([
-        ...(replace ? [] : [...current.sourceRefs.map((r) => normKey(r.path)), ...current.evidenceRefs.map((r) => normKey(r.path))]),
-        ...(input.sourcePaths ?? []).map(normKey),
-        ...(input.evidencePaths ?? []).map(normKey)
+        ...(replace ? [] : [...current.sourceRefs.map((r) => sourceKey(r.path)), ...current.evidenceRefs.map((r) => sourceKey(r.path))]),
+        ...(input.sourcePaths ?? []).map(sourceKey),
+        ...(input.evidencePaths ?? []).map(sourceKey)
       ]);
       const targetSupersedeIds = validatedItems.flatMap((item) => item.supersedesIds ?? []);
       const preMemoryMap = targetSupersedeIds.length
@@ -639,7 +635,7 @@ export function checkpointTask(
         : undefined;
       for (const item of validatedItems) {
         for (const p of item.evidencePaths ?? []) {
-          if (!projectedKeys.has(normKey(p))) {
+          if (!projectedKeys.has(sourceKey(p))) {
             throw new TaskWorkflowError(
               'INVALID_INPUT',
               `rememberItems evidencePath "${p}" must match a captured current task source or evidence reference.`,
@@ -660,16 +656,16 @@ export function checkpointTask(
       }
       const existingByKey = new Map<string, TaskSource>();
       for (const ref of [...current.evidenceRefs, ...current.sourceRefs]) {
-        existingByKey.set(normKey(ref.path), ref);
+        existingByKey.set(sourceKey(ref.path), ref);
       }
       const unrefreshedExplicit = validatedItems
         .flatMap((item) => item.evidencePaths ?? [])
-        .map((p) => existingByKey.get(normKey(p)))
+        .map((p) => existingByKey.get(sourceKey(p)))
         .filter((ref): ref is TaskSource => Boolean(ref));
       if (unrefreshedExplicit.length > 0) {
         const inspected = inspectTaskSources(workspaceDir, unrefreshedExplicit);
-        const rePinned = new Set([...(input.sourcePaths ?? []), ...(input.evidencePaths ?? [])].map(normKey));
-        const staleExplicit = inspected.filter((s) => s.status !== 'current' && !rePinned.has(normKey(s.path))).map((s) => s.path);
+        const rePinned = new Set([...(input.sourcePaths ?? []), ...(input.evidencePaths ?? [])].map(sourceKey));
+        const staleExplicit = inspected.filter((s) => s.status !== 'current' && !rePinned.has(sourceKey(s.path))).map((s) => s.path);
         if (staleExplicit.length > 0) {
           throw new TaskWorkflowError(
             'STALE_SOURCES_FOR_PROMOTION',

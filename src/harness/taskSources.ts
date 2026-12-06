@@ -76,11 +76,16 @@ function resolveSource(
   resolvedRoot?: string,
   parentRealCache?: Map<string, string>
 ): { absolute: string; relative: string; directStat?: fs.Stats } {
-  if (typeof sourcePath !== 'string' || !sourcePath.trim() || sourcePath.length > 2048 || sourcePath.includes('\0') || path.isAbsolute(sourcePath)) {
+  if (typeof sourcePath !== 'string' || !sourcePath.trim() || sourcePath.length > 2048 || sourcePath.includes('\0')) {
+    throw new TaskSourceError('source references must be non-empty workspace-relative file paths');
+  }
+  const slashPath = sourcePath.replace(/\\/g, '/');
+  if (path.posix.isAbsolute(slashPath) || path.win32.isAbsolute(sourcePath)) {
     throw new TaskSourceError('source references must be non-empty workspace-relative file paths');
   }
   const root = resolvedRoot ?? fs.realpathSync.native(workspaceDir);
-  const absolute = path.resolve(root, sourcePath);
+  const platformRelative = slashPath.split('/').join(path.sep);
+  const absolute = path.resolve(root, platformRelative);
   if (!isContained(root, absolute) || absolute === root) throw new TaskSourceError(`source path escapes the workspace: ${sourcePath}`);
 
   try {

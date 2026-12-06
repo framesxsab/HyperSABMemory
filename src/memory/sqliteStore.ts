@@ -56,14 +56,8 @@ export interface StructuredMemory {
 
 export interface ActiveMemorySnapshotToken {
   epoch: number;
-  storeSize: number;
-  storeMtimeMs: number;
-  storeCtimeMs: number;
-  storeIno: number;
-  tombstoneSize: number | null;
-  tombstoneMtimeMs: number | null;
-  tombstoneCtimeMs: number | null;
-  tombstoneIno: number | null;
+  storeSha256: string;
+  tombstoneSha256: string | null;
 }
 
 export function cloneMemoryRecord(rec: MemoryRecord): MemoryRecord {
@@ -408,24 +402,24 @@ export class SqliteStore {
   }
 
   private captureLockedSnapshotToken(): void {
-    try {
-      const st = fs.statSync(this.storagePath);
-      const tombStat = fs.existsSync(this.tombstonePath) ? fs.statSync(this.tombstonePath) : null;
-      this.lockedReadSeq += 1;
-      this.lockedSnapshotToken = {
-        epoch: this.cacheEpoch,
-        storeSize: st.size,
-        storeMtimeMs: st.mtimeMs,
-        storeCtimeMs: st.ctimeMs,
-        storeIno: st.ino,
-        tombstoneSize: tombStat ? tombStat.size : null,
-        tombstoneMtimeMs: tombStat ? tombStat.mtimeMs : null,
-        tombstoneCtimeMs: tombStat ? tombStat.ctimeMs : null,
-        tombstoneIno: tombStat ? tombStat.ino : null
-      };
-    } catch {
+    if (
+      this.loadedFile !== this.storagePath ||
+      !this.loadedBuffer ||
+      this.loadedPendingBuffer !== undefined ||
+      this.lastStateClassification !== 'valid_primary'
+    ) {
       this.lockedSnapshotToken = undefined;
+      return;
     }
+    this.lockedReadSeq += 1;
+    if (this.lockedSnapshotToken && this.lockedSnapshotToken.epoch === this.cacheEpoch) {
+      return;
+    }
+    this.lockedSnapshotToken = {
+      epoch: this.cacheEpoch,
+      storeSha256: sha256Hex(this.loadedBuffer),
+      tombstoneSha256: this.loadedTombstonesBuffer ? sha256Hex(this.loadedTombstonesBuffer) : null
+    };
   }
 
   private applyLoadedCandidate(
@@ -1849,41 +1843,38 @@ export class SqliteStore {
       prev.epoch === this.cacheEpoch &&
       this.cachedActive !== undefined &&
       this.lastStateClassification === 'valid_primary' &&
+      this.loadedFile === this.storagePath &&
+      this.loadedBuffer !== undefined &&
+      this.loadedPendingBuffer === undefined &&
       this.lockedSnapshotToken !== undefined &&
       this.lockedSnapshotToken.epoch === this.cacheEpoch &&
+      this.lockedSnapshotToken.storeSha256 === prev.storeSha256 &&
+      this.lockedSnapshotToken.tombstoneSha256 === prev.tombstoneSha256 &&
       !fs.existsSync(this.lockPath) &&
       !fs.existsSync(this.pendingPath)
     ) {
       try {
-        const st = fs.statSync(this.storagePath);
-        const tombExists = fs.existsSync(this.tombstonePath);
-        const tombMatches =
-          (!tombExists && prev.tombstoneSize === null) ||
-          (tombExists &&
-            prev.tombstoneSize !== null &&
-            (() => {
-              const tst = fs.statSync(this.tombstonePath);
-              return (
-                tst.size === prev.tombstoneSize &&
-                tst.mtimeMs === prev.tombstoneMtimeMs &&
-                tst.ctimeMs === prev.tombstoneCtimeMs &&
-                tst.ino === prev.tombstoneIno
-              );
-            })());
-        if (
-          st.size === prev.storeSize &&
-          st.mtimeMs === prev.storeMtimeMs &&
-          st.ctimeMs === prev.storeCtimeMs &&
-          st.ino === prev.storeIno &&
-          tombMatches &&
-          prev.epoch === this.cacheEpoch &&
-          !fs.existsSync(this.lockPath) &&
-          !fs.existsSync(this.pendingPath)
-        ) {
-          return { reused: true, records: [], token: prev };
+        const rawBuf = fs.readFileSync(this.storagePath);
+        if (rawBuf.equals(this.loadedBuffer)) {
+          let tombBuf: Buffer | undefined;
+          try {
+            tombBuf = fs.readFileSync(this.tombstonePath);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw err;
+            }
+          }
+          if (
+            buffersEqual(tombBuf, this.loadedTombstonesBuffer) &&
+            prev.epoch === this.cacheEpoch &&
+            !fs.existsSync(this.lockPath) &&
+            !fs.existsSync(this.pendingPath)
+          ) {
+            return { reused: true, records: [], token: prev };
+          }
         }
       } catch {
-        // Fall through to full locked read on any stat error or concurrent change.
+        // Fall through to full locked read on any read error or concurrent change.
       }
     }
 

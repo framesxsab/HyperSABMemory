@@ -123,9 +123,14 @@ function escapeIdentifier(identifier: string): string {
   return identifier.replace(/\$/g, '\\$');
 }
 
+export function normalizeWorkspacePathLexical(filename: string): string {
+  const normalized = path.posix.normalize(filename.replace(/\\/g, '/'));
+  return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+}
+
 export function sourceKey(filename: string): string {
-  const normalized = path.normalize(filename);
-  return process.platform === 'win32' ? normalized.replace(/\\/g, '/').toLowerCase() : normalized;
+  const normalized = normalizeWorkspacePathLexical(filename);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 function explicitSymbol(query: string): string | undefined {

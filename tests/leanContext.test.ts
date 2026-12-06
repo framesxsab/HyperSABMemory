@@ -8,6 +8,8 @@ import { TaskLedger } from '../src/memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { executeTaskTool, type TaskContextCoverage } from '../src/mcp/taskTools.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
+import { normalizeWorkspaceSourcePath } from '../src/harness/taskSources.js';
+import { sourceKey } from '../src/memory/groundedSearch.js';
 
 const tempDirs: string[] = [];
 
@@ -1304,6 +1306,66 @@ describe('Explicit Retrieval Scope Architecture (brief includePaths / excludePat
       expect(res.structuredContent, `unreadable:${sc.key}`).toMatchObject({
         error: { code: 'MEMORY_STORE_UNREADABLE' }
       });
+    }
+  });
+
+  it('normalizes mixed separators, deduplicates aliases, detects reversed overlaps, and rejects Windows/POSIX escapes identically', () => {
+    const ws = makeWorkspace('hm-cross-platform-scope-');
+    writeFiles(ws, {
+      'src/glyph.ts': 'export const G = 1;\n',
+      'src/alpha.ts': 'export const A = 1;\n'
+    });
+    expect(sourceKey('./src\\glyph.ts')).toBe('src/glyph.ts');
+    expect(sourceKey('./src\\sub/../glyph.ts')).toBe('src/glyph.ts');
+    expect(sourceKey('src//sub/./alpha.ts')).toBe('src/sub/alpha.ts');
+    expect(normalizeWorkspaceSourcePath(ws, './src\\glyph.ts')).toBe('src/glyph.ts');
+    expect(normalizeWorkspaceSourcePath(ws, './src\\sub/../glyph.ts')).toBe('src/glyph.ts');
+
+    const mem = new TemporalMemoryEngine(ws);
+    mem.remember('decision', 'GLYPH RULE: Mixed separator check.', [], { artifacts: ['src\\glyph.ts'] });
+    mem.remember('decision', 'ALPHA RULE: Deduplication check.', [], { artifacts: ['src/alpha.ts'] });
+    const ledger = new TaskLedger(ws);
+    const task = ledger.create({
+      goal: 'Verify cross-platform explicit scope normalization',
+      acceptanceCriteria: ['Consistent paths across OSes'],
+      sourceRefs: ['src/glyph.ts', 'src/alpha.ts']
+    });
+
+    const deduped = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: task.id,
+      brief: true,
+      includePaths: ['./src\\alpha.ts', 'src/alpha.ts', './src\\sub/../alpha.ts', 'src//alpha.ts'],
+      excludePaths: ['.\\src\\sub/../glyph.ts', 'src/glyph.ts']
+    })!.structuredContent as Record<string, any>;
+    expect(deduped.retrievalScope).toEqual({
+      mode: 'explicit',
+      readOnly: true,
+      includePaths: ['src/alpha.ts'],
+      excludePaths: ['src/glyph.ts']
+    });
+    expect(deduped.memories.map((m: { statement: string }) => m.statement)).toEqual([
+      'ALPHA RULE: Deduplication check.'
+    ]);
+
+    const reversedOverlap = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: task.id,
+      brief: true,
+      includePaths: ['src/glyph.ts'],
+      excludePaths: ['.\\src\\sub/../glyph.ts']
+    })!;
+    expect(reversedOverlap.isError).toBe(true);
+    expect(reversedOverlap.structuredContent).toMatchObject({
+      error: { code: 'INVALID_ARGUMENT', details: { conflictingPaths: ['src/glyph.ts'] } }
+    });
+
+    for (const invalidPath of ['..\\outside.ts', 'src\\..\\..\\outside.ts', '\\abs\\glyph.ts', 'C:\\abs\\glyph.ts', '//unc/share/glyph.ts']) {
+      const rejected = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+        taskId: task.id,
+        brief: true,
+        includePaths: [invalidPath]
+      })!;
+      expect(rejected.isError, invalidPath).toBe(true);
+      expect((rejected.structuredContent as any).error.code, invalidPath).toBe('INVALID_ARGUMENT');
     }
   });
 });

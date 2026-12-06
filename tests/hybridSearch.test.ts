@@ -115,6 +115,47 @@ describe('HyperSABMemory — Hybrid Search (BM25 + RRF)', () => {
       expect(hybrid.searchRecords('bravo')).toHaveLength(0);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
+  it('invalidates cached snapshots on external same-size rewrites even when size and file timestamps are preserved', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-hybrid-sametick-'));
+    try {
+      const memoryDir = path.join(dir, '.hypersabmemory');
+      fs.mkdirSync(memoryDir);
+      const store = path.join(memoryDir, 'memory_store.json');
+      const tombstones = path.join(memoryDir, 'memory_store.json.tombstones.ndjson');
+      const record = { id: '1', category: 'general', content: 'alpha', status: 'active', timestamp: '2026-01-01T00:00:00.000Z' };
+      fs.writeFileSync(store, JSON.stringify([record]));
+      const stBefore = fs.statSync(store);
+      const memory = new TemporalMemoryEngine(dir);
+      const initialSnap = memory.getActiveSnapshot();
+      expect(initialSnap.token).toBeDefined();
+      expect(initialSnap.token).toMatchObject({
+        epoch: expect.any(Number),
+        storeSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+        tombstoneSha256: null
+      });
+      expect(initialSnap.token).not.toHaveProperty('storeMtimeMs');
+      expect(initialSnap.token).not.toHaveProperty('storeSize');
+
+      const hybrid = new HybridSearchEngine(dir, memory);
+      expect(hybrid.searchRecords('alpha').map((r) => r.id)).toEqual(['1']);
+
+      // Overwrite in-place with identical length ('bravo') and restore original atime/mtime to simulate coarse FS timer ticks.
+      fs.writeFileSync(store, JSON.stringify([{ ...record, content: 'bravo' }]));
+      fs.utimesSync(store, stBefore.atime, stBefore.mtime);
+      expect(fs.statSync(store).size).toBe(stBefore.size);
+      expect(hybrid.searchRecords('alpha')).toHaveLength(0);
+      expect(hybrid.searchRecords('bravo').map((r) => r.content)).toEqual(['bravo']);
+
+      // External tombstone append also invalidates snapshot even if primary timestamps are restored.
+      const stPrimaryMid = fs.statSync(store);
+      fs.writeFileSync(
+        tombstones,
+        `${JSON.stringify({ id: '1', status: 'forgotten', invalidAt: '2026-01-02T00:00:00.000Z' })}\n`
+      );
+      fs.utimesSync(store, stPrimaryMid.atime, stPrimaryMid.mtime);
+      expect(hybrid.searchRecords('bravo')).toHaveLength(0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('uses query terms in artifact paths to break otherwise equivalent rankings', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-hybrid-path-'));
     try {
