@@ -11,3 +11,5 @@ Use the current source and tests to verify any recovered context. Treat stale or
 <!-- handoff-end -->
 
 In clients that surface tools but lack MCP resource browsing, provide the task ID when handing off. Use the same workspace directory for the server and the agent. A handoff can be used with only the task-context and evidence-query tools enabled.
+
+> **Evaluating the unpublished `1.6.0-preview.1` qualification candidate (`13f59690`)?** You can optionally request a leaner file-scoped view with `{"brief": true, "includePaths": ["<target-file>"]}` and check `coverage.historicalEvidenceStatus` (re-verifying modified files with `hypersabmemory_task_grounded_query`). See [docs/WORKFLOWS.md](WORKFLOWS.md) and [docs/EXPERIMENTAL_INSTALL.md](EXPERIMENTAL_INSTALL.md).
