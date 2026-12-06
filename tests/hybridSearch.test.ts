@@ -253,4 +253,111 @@ describe('HyperSABMemory — Hybrid Search (BM25 + RRF)', () => {
       expect(result[0].identifierDefinitions).toContain('McpAccessEngine');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
+
+  it('isolates returned searchRecords and searchRecordsWithScores results from caller mutation across all nested fields', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-hybrid-mutation-isolation-'));
+    try {
+      const memory = new TemporalMemoryEngine(dir);
+      const validSha = 'a'.repeat(64);
+      const prior = memory.remember('decision', 'Legacy float calibration note.', ['old']);
+      const saved = memory.remember('decision', 'Scanner calibration preserves all integer readings.', ['baseline'], {
+        intent: 'Preserve integer readings',
+        artifacts: ['src/scanner.ts'],
+        evidence: [{ path: 'src/scanner.ts', sha256: validSha, capturedAt: '2026-12-06T00:00:00.000Z', sourceKind: 'task_source' }],
+        errorsAndFixes: 'Avoid float truncation',
+        nextSteps: 'Keep integer assertions',
+        supersedesIds: [prior.id]
+      });
+      const hybrid = new HybridSearchEngine(dir, memory);
+      const query = 'scanner calibration integer readings';
+
+      const first = hybrid.searchRecords(query, 5)[0];
+      expect(first.id).toBe(saved.id);
+      first.tags!.push('caller-only-tag');
+      first.artifacts!.push('src/caller-only.ts');
+      first.evidence![0].sha256 = 'f'.repeat(64);
+      first.evidence!.push({ path: 'src/injected.ts', sha256: 'b'.repeat(64), capturedAt: '2026-12-06T00:00:00.000Z' });
+      first.supersedesIds!.push('caller-only-supersede');
+      first.intent = 'mutated-intent';
+      first.errorsAndFixes = 'mutated-fix';
+      first.nextSteps = 'mutated-next';
+      first.content = 'mutated-content';
+      first.status = 'forgotten';
+
+      const secondScored = hybrid.searchRecordsWithScores(query, 5)[0];
+      expect(secondScored.record.tags).toEqual(['baseline']);
+      expect(secondScored.record.artifacts).toEqual(['src/scanner.ts']);
+      expect(secondScored.record.evidence).toEqual([
+        { path: 'src/scanner.ts', sha256: validSha, capturedAt: '2026-12-06T00:00:00.000Z', sourceKind: 'task_source' }
+      ]);
+      expect(secondScored.record.supersedesIds).toEqual([prior.id]);
+      expect(secondScored.record.intent).toBe('Preserve integer readings');
+      expect(secondScored.record.errorsAndFixes).toBe('Avoid float truncation');
+      expect(secondScored.record.nextSteps).toBe('Keep integer assertions');
+      expect(secondScored.record.content).toBe('Scanner calibration preserves all integer readings.');
+      expect(secondScored.record.status).toBe('active');
+
+      secondScored.record.tags!.push('scored-only-tag');
+      secondScored.record.evidence![0].path = 'src/tampered.ts';
+
+      const third = hybrid.searchRecords(query, 5)[0];
+      expect(third.tags).toEqual(['baseline']);
+      expect(third.evidence![0].path).toBe('src/scanner.ts');
+
+      const authoritative = memory.getActive()[0];
+      expect(authoritative.tags).toEqual(['baseline']);
+      expect(authoritative.artifacts).toEqual(['src/scanner.ts']);
+      expect(authoritative.evidence![0].sha256).toBe(validSha);
+      expect(authoritative.supersedesIds).toEqual([prior.id]);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('invalidates snapshot cache when a concurrent writer forgets or supersedes immediately after the locked read', () => {
+    const query = 'scanner calibration integer readings';
+    const content = 'Scanner calibration preserves all integer readings.';
+
+    for (const action of ['forget', 'supersede'] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hm-hybrid-interleave-${action}-`));
+      try {
+        const reader = new TemporalMemoryEngine(dir);
+        const old = reader.remember('decision', content, ['baseline']);
+        const hybrid = new HybridSearchEngine(dir, reader);
+        const store = (reader as unknown as { store: { getActive: () => ReturnType<TemporalMemoryEngine['getActive']> } }).store;
+        const lockedRead = store.getActive.bind(store);
+        let writerResultId: string | undefined;
+        let wrote = false;
+        store.getActive = () => {
+          const records = lockedRead();
+          if (!wrote) {
+            wrote = true;
+            const externalWriter = new TemporalMemoryEngine(dir);
+            if (action === 'forget') {
+              const forgotten = externalWriter.forget(old.id);
+              expect(forgotten?.status).toBe('forgotten');
+            } else {
+              const replacement = externalWriter.supersedeDecision(old.id, {
+                content: 'Revised scanner calibration keeps original integer readings.'
+              });
+              writerResultId = replacement.id;
+            }
+          }
+          return records;
+        };
+
+        const firstIds = hybrid.searchRecords(query, 5).map(r => r.id);
+        expect(firstIds).toEqual([old.id]);
+        expect(wrote).toBe(true);
+
+        const nextIds = hybrid.searchRecords(query, 5).map(r => r.id);
+        expect(nextIds).not.toContain(old.id);
+        if (action === 'forget') {
+          expect(nextIds).toEqual([]);
+          expect(reader.getActive()).toEqual([]);
+        } else {
+          expect(nextIds).toEqual([writerResultId]);
+          expect(reader.getActive().map(r => r.id)).toEqual([writerResultId]);
+        }
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
 });

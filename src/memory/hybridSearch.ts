@@ -6,7 +6,7 @@
 
 import { TemporalMemoryEngine, type ActiveMemorySnapshotToken } from './temporalMemory.js';
 import { StructuralGraphEngine } from './structuralGraph.js';
-import { MemoryRecord } from './sqliteStore.js';
+import { MemoryRecord, cloneMemoryRecord } from './sqliteStore.js';
 import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
 import { stemmer } from 'stemmer';
@@ -421,7 +421,7 @@ export class HybridSearchEngine {
           const frequency = stats.docFreq.get(term) ?? 0;
           return { term, idf: Math.log(1 + (stats.n - frequency + 0.5) / (frequency + 0.5)), matched: cached.termFrequency.has(term) };
         });
-        return { ...entry, queryTermEvidence };
+        return { ...entry, record: cloneMemoryRecord(entry.record), queryTermEvidence };
       });
     if (timing) timing.rankingMs += performance.now() - started;
     return results;

@@ -54,6 +54,28 @@ export interface StructuredMemory {
   invalidationReason?: string;
 }
 
+export interface ActiveMemorySnapshotToken {
+  epoch: number;
+  storeSize: number;
+  storeMtimeMs: number;
+  storeCtimeMs: number;
+  storeIno: number;
+  tombstoneSize: number | null;
+  tombstoneMtimeMs: number | null;
+  tombstoneCtimeMs: number | null;
+  tombstoneIno: number | null;
+}
+
+export function cloneMemoryRecord(rec: MemoryRecord): MemoryRecord {
+  return {
+    ...rec,
+    ...(rec.tags !== undefined ? { tags: [...rec.tags] } : {}),
+    ...(rec.artifacts !== undefined ? { artifacts: [...rec.artifacts] } : {}),
+    ...(rec.evidence !== undefined ? { evidence: rec.evidence.map((ref) => ({ ...ref })) } : {}),
+    ...(rec.supersedesIds !== undefined ? { supersedesIds: [...rec.supersedesIds] } : {})
+  };
+}
+
 export interface MemoryRecord extends StructuredMemory {
   id: string;
   category: 'architecture' | 'decision' | 'bug' | 'symbol' | 'general';
@@ -335,6 +357,8 @@ export class SqliteStore {
   private lastStateClassification?: MemoryStoreStateClassification;
   private initialized = false;
   private cacheEpoch = 0;
+  private lockedReadSeq = 0;
+  private lockedSnapshotToken?: ActiveMemorySnapshotToken;
 
   constructor(baseDir: string = '.hypersabmemory', deferLoad = false) {
     this.storagePath = path.join(baseDir, 'memory_store.json');
@@ -375,11 +399,33 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = undefined;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = undefined;
+    this.lockedSnapshotToken = undefined;
     this.cacheEpoch += 1;
   }
 
   public getCacheEpoch(): number {
     return this.cacheEpoch;
+  }
+
+  private captureLockedSnapshotToken(): void {
+    try {
+      const st = fs.statSync(this.storagePath);
+      const tombStat = fs.existsSync(this.tombstonePath) ? fs.statSync(this.tombstonePath) : null;
+      this.lockedReadSeq += 1;
+      this.lockedSnapshotToken = {
+        epoch: this.cacheEpoch,
+        storeSize: st.size,
+        storeMtimeMs: st.mtimeMs,
+        storeCtimeMs: st.ctimeMs,
+        storeIno: st.ino,
+        tombstoneSize: tombStat ? tombStat.size : null,
+        tombstoneMtimeMs: tombStat ? tombStat.mtimeMs : null,
+        tombstoneCtimeMs: tombStat ? tombStat.ctimeMs : null,
+        tombstoneIno: tombStat ? tombStat.ino : null
+      };
+    } catch {
+      this.lockedSnapshotToken = undefined;
+    }
   }
 
   private applyLoadedCandidate(
@@ -400,6 +446,7 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = tombstoneBuf;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = undefined;
+    this.lockedSnapshotToken = undefined;
     this.lastStateClassification = classification;
     this.cacheEpoch += 1;
   }
@@ -1229,6 +1276,8 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = tombstoneBuf;
     this.loadedPendingBuffer = pendingBuf;
     this.cachedActive = undefined;
+    this.lockedSnapshotToken = undefined;
+    this.cacheEpoch += 1;
   }
 
   private loadStoreLocked(warnWhenMissing: boolean): void {
@@ -1249,6 +1298,7 @@ export class SqliteStore {
     const primary = this.inspectStoreCandidate(this.storagePath, true, tombstoneBuf);
     if (primary.status === 'cache_hit') {
       this.lastStateClassification = 'valid_primary';
+      this.captureLockedSnapshotToken();
       return;
     }
     if (primary.status === 'valid') {
@@ -1260,6 +1310,7 @@ export class SqliteStore {
         tombstoneBuf,
         'valid_primary'
       );
+      this.captureLockedSnapshotToken();
       return;
     }
 
@@ -1329,7 +1380,9 @@ export class SqliteStore {
     this.loadedTombstonesBuffer = tombstoneBuf;
     this.loadedPendingBuffer = undefined;
     this.cachedActive = [];
+    this.lockedSnapshotToken = undefined;
     this.lastStateClassification = 'uninitialized';
+    this.cacheEpoch += 1;
     if (warnWhenMissing) {
       console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
     }
@@ -1462,6 +1515,7 @@ export class SqliteStore {
     if (beforePrimarySha256 === afterPrimarySha256) {
       this.appendTombstonesSafely(supersededEntries, true, postCommitCtx);
       this.updateBackup();
+      this.invalidateCache();
       this.memoryMap = nextRecords;
       return;
     }
@@ -1703,13 +1757,7 @@ export class SqliteStore {
   }
 
   private cloneRecord(rec: MemoryRecord): MemoryRecord {
-    return {
-      ...rec,
-      ...(rec.tags !== undefined ? { tags: [...rec.tags] } : {}),
-      ...(rec.artifacts !== undefined ? { artifacts: [...rec.artifacts] } : {}),
-      ...(rec.evidence !== undefined ? { evidence: rec.evidence.map((ref) => ({ ...ref })) } : {}),
-      ...(rec.supersedesIds !== undefined ? { supersedesIds: [...rec.supersedesIds] } : {})
-    };
+    return cloneMemoryRecord(rec);
   }
 
   public get(id: string): MemoryRecord | undefined {
@@ -1791,28 +1839,18 @@ export class SqliteStore {
     }
   }
 
-  public getActiveSnapshot(prev?: {
-    epoch: number;
-    storeSize: number;
-    storeMtimeMs: number;
-    tombstoneSize: number | null;
-    tombstoneMtimeMs: number | null;
-  }): {
+  public getActiveSnapshot(prev?: ActiveMemorySnapshotToken): {
     reused: boolean;
     records: MemoryRecord[];
-    token?: {
-      epoch: number;
-      storeSize: number;
-      storeMtimeMs: number;
-      tombstoneSize: number | null;
-      tombstoneMtimeMs: number | null;
-    };
+    token?: ActiveMemorySnapshotToken;
   } {
     if (
       prev !== undefined &&
       prev.epoch === this.cacheEpoch &&
       this.cachedActive !== undefined &&
       this.lastStateClassification === 'valid_primary' &&
+      this.lockedSnapshotToken !== undefined &&
+      this.lockedSnapshotToken.epoch === this.cacheEpoch &&
       !fs.existsSync(this.lockPath) &&
       !fs.existsSync(this.pendingPath)
     ) {
@@ -1825,12 +1863,20 @@ export class SqliteStore {
             prev.tombstoneSize !== null &&
             (() => {
               const tst = fs.statSync(this.tombstonePath);
-              return tst.size === prev.tombstoneSize && tst.mtimeMs === prev.tombstoneMtimeMs;
+              return (
+                tst.size === prev.tombstoneSize &&
+                tst.mtimeMs === prev.tombstoneMtimeMs &&
+                tst.ctimeMs === prev.tombstoneCtimeMs &&
+                tst.ino === prev.tombstoneIno
+              );
             })());
         if (
           st.size === prev.storeSize &&
           st.mtimeMs === prev.storeMtimeMs &&
+          st.ctimeMs === prev.storeCtimeMs &&
+          st.ino === prev.storeIno &&
           tombMatches &&
+          prev.epoch === this.cacheEpoch &&
           !fs.existsSync(this.lockPath) &&
           !fs.existsSync(this.pendingPath)
         ) {
@@ -1841,31 +1887,16 @@ export class SqliteStore {
       }
     }
 
+    const seqBefore = this.lockedReadSeq;
     const records = this.getActive();
-    try {
-      if (
-        this.lastStateClassification === 'valid_primary' &&
-        !fs.existsSync(this.lockPath) &&
-        !fs.existsSync(this.pendingPath)
-      ) {
-        const st = fs.statSync(this.storagePath);
-        const tombStat = fs.existsSync(this.tombstonePath) ? fs.statSync(this.tombstonePath) : null;
-        return {
-          reused: false,
-          records,
-          token: {
-            epoch: this.cacheEpoch,
-            storeSize: st.size,
-            storeMtimeMs: st.mtimeMs,
-            tombstoneSize: tombStat ? tombStat.size : null,
-            tombstoneMtimeMs: tombStat ? tombStat.mtimeMs : null
-          }
-        };
-      }
-    } catch {
-      // Omit token when stat fails.
-    }
-    return { reused: false, records };
+    const token =
+      this.lockedReadSeq !== seqBefore &&
+      this.lastStateClassification === 'valid_primary' &&
+      this.lockedSnapshotToken !== undefined &&
+      this.lockedSnapshotToken.epoch === this.cacheEpoch
+        ? { ...this.lockedSnapshotToken }
+        : undefined;
+    return { reused: false, records, ...(token ? { token } : {}) };
   }
 
   public getActive(): MemoryRecord[] {

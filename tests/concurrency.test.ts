@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SqliteStore } from '../src/memory/sqliteStore.js';
+import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { HybridSearchEngine } from '../src/memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
 import { spawn, execFileSync } from 'child_process';
 import * as fs from 'fs';
@@ -342,4 +344,57 @@ describe('HyperSABMemory — Concurrent store access (C2/C3)', () => {
     expect(forgotten?.status).toBe('forgotten');
     expect(forgotten?.invalidAt).toEqual(expect.any(String));
   });
+
+  it('(b3) cross-process forget or supersede immediately after locked read invalidates snapshot reuse on subsequent search', () => {
+    const query = 'scanner calibration integer readings';
+    const content = 'Scanner calibration preserves all integer readings.';
+    const script = [
+      "const { TemporalMemoryEngine } = await import(process.argv[1]);",
+      "const [,, dir, action, id] = process.argv;",
+      "const writer = new TemporalMemoryEngine(dir);",
+      "const rec = action === 'forget' ? writer.forget(id) : writer.supersedeDecision(id, { content: 'Revised scanner calibration keeps original integer readings.' });",
+      "if (!rec) process.exit(1);",
+      "process.stdout.write(JSON.stringify({ id: rec.id, status: rec.status }));"
+    ].join('\n');
+
+    for (const action of ['forget', 'supersede'] as const) {
+      const dir = tmpDir();
+      const reader = new TemporalMemoryEngine(dir);
+      const old = reader.remember('decision', content, ['baseline']);
+      const hybrid = new HybridSearchEngine(dir, reader);
+      const store = (reader as unknown as { store: SqliteStore }).store;
+      const lockedRead = store.getActive.bind(store);
+      let ack: { id: string; status?: string } | undefined;
+
+      store.getActive = () => {
+        const records = lockedRead();
+        if (!ack) {
+          const out = execFileSync(
+            process.execPath,
+            ['--input-type=module', '-e', script, pathToFileURL(distTemporalMemoryEntry).href, dir, action, old.id],
+            { encoding: 'utf8' }
+          );
+          ack = JSON.parse(out) as { id: string; status?: string };
+        }
+        return records;
+      };
+
+      const first = hybrid.searchRecords(query, 5).map((r) => r.id);
+      expect(first).toEqual([old.id]);
+      expect(ack).toBeDefined();
+
+      const next = hybrid.searchRecords(query, 5).map((r) => r.id);
+      expect(next).not.toContain(old.id);
+      if (action === 'forget') {
+        expect(ack?.status).toBe('forgotten');
+        expect(next).toEqual([]);
+        expect(reader.getActive()).toEqual([]);
+      } else {
+        expect(ack?.status).toBe('active');
+        expect(ack?.id).not.toBe(old.id);
+        expect(next).toEqual([ack!.id]);
+        expect(reader.getActive().map((r) => r.id)).toEqual([ack!.id]);
+      }
+    }
+  }, 30_000);
 });

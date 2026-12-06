@@ -12,6 +12,7 @@ import {
 import { normalizeMemoryEvidenceInput } from '../harness/memoryEvidence.js';
 import { buildContextBlock } from './contextBlock.js';
 import {
+  type ActiveMemorySnapshotToken,
   type MemoryStoreStateClassification,
   SqliteStore,
   MemoryRecord,
@@ -38,13 +39,7 @@ export const MEMORY_LOG_MALFORMED_OMITTED_NOTICE =
 
 const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 
-export interface ActiveMemorySnapshotToken {
-  epoch: number;
-  storeSize: number;
-  storeMtimeMs: number;
-  tombstoneSize: number | null;
-  tombstoneMtimeMs: number | null;
-}
+export type { ActiveMemorySnapshotToken } from './sqliteStore.js';
 
 export interface LineSpan {
   start: number;
