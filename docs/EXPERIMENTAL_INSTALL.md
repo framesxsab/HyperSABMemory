@@ -1,25 +1,34 @@
-# HyperSABMemory — Preview Qualification & Local Archive Install Guide (`1.6.0-preview.1`)
+# HyperSABMemory — Upcoming Developer Preview (`v1.6.0-preview.1`) Technical & Install Guide
 
-This guide covers installing, upgrading to, and testing the **unpublished JSON-backed qualification candidate** (`hypersabmemory@1.6.0-preview.1` at commit `13f5969092aa8debf7df1ed670837d9e1a45e76e`), kept strictly distinct from published npm releases.
+This guide covers qualification status, local archive verification, upgrading, and testing for the **upcoming JSON-backed developer preview** (`hypersabmemory@1.6.0-preview.1` at commit [`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e) on branch [`release/1.6.0-preview.1-qualification-13f59690`](https://github.com/framesxsab/HyperSABMemory/tree/release/1.6.0-preview.1-qualification-13f59690)), kept strictly distinct from published npm releases.
 
 ## Package Identity & Current npm Tags
 
 | Package identity | Status | How to select it |
 |---|---|---|
-| **Published Stable (`1.5.0`)** | Published (`latest`) | `npx hypersabmemory@latest` or exact `hypersabmemory@1.5.0`. |
-| **Published Preview (`1.5.0-preview.3`)** | Published (`preview`) | Existing npm `preview` tag. Recheck the registry before using `@preview`. |
-| **Qualification Candidate (`1.6.0-preview.1` at `13f59690`)** | **Unpublished (Publication NO-GO)** | Install a digest-verified local qualification archive into an isolated prefix and invoke its explicit CLI entry. |
+| **Stable (`v1.5.0`)** | Available on npm (`latest`) | `npx hypersabmemory@latest` or exact `hypersabmemory@1.5.0`. |
+| **Developer Preview (`v1.5.0-preview.3`)** | Available on npm (`preview`) | Existing npm `preview` tag. Recheck the registry before using `@preview`. |
+| **Upcoming Developer Preview (`v1.6.0-preview.1` at [`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e))** | **Not yet released — Pending Release Qualification** | Install a digest-verified local qualification archive into an isolated prefix and invoke its explicit CLI entry. |
 
-Verified local qualification archive digests for `13f5969092aa8debf7df1ed670837d9e1a45e76e`:
+Verified local qualification archive digests for [`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e) (`13f5969092aa8debf7df1ed670837d9e1a45e76e`):
 
 | Local archive | Verified SHA-256 |
 |---|---|
 | Linux x64 Node 24.14.1 / npm 11.11.0 archive | `cae99923c3f062b4b8aaa1632e2db6af9db0ca4ee378210fa0acda02832ef518` |
 | Windows qualification archive | `d29565ac32d64a724f7b64a4dfd4231b21ad364a962eb0314f4bc181a2d76065` |
 
+## Release Qualification Status & Remaining Gates
+
+- **Development validation (passed on [`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e)):**
+  - **550/550** local serial regression tests passed (`--maxWorkers=1`), including unchanged 5-second repository workload deadlines, snapshot interleaving/mutation probes, write-boundary rejections, and exact `v1.5.0` archive-to-archive upgrade checks.
+  - **9/9** hosted CI lanes passed across Linux, macOS, and Windows on Node 20, 22, and 24 ([GitHub Actions run 47637474530](https://github.com/framesxsab/HyperSABMemory/actions/runs/47637474530); attempt 1 passed 8/9 and a single-job retry on Windows Node 20 passed without changing any deadline or runtime code).
+- **Pending Release Qualification (blocking npm publication):**
+  - Formal Profile 1 preview qualification: 1 gate measured (installed setup clean diff) and **28 criteria unmeasured** across unseen retrieval, safety, benchmark, and live continuation cohorts.
+  - Hosted Release workflow replay and exact Linux Node 24 publication artifact binding.
+  - Independent security acceptance bound to the final release identity.
+  - Separate owner authorization for release tag and npm `preview` publication (preserving `latest` on stable `v1.5.0`).
 - **Default Storage Backend:** JSON store (`.hypersabmemory/memory_store.json`, `.tmp`/`.bak`/`.pending.json`/`.tombstones.ndjson` + `.lock`). Experimental SQLite V2 memory storage remains a separate unintegrated track.
 - **Requirements:** **Node.js >= 20**, **Git**, and a working `better-sqlite3@12.9.0` prebuild or native C++ build toolchain for task coordination (`tasks-coordinator.sqlite`).
-- **Publication Gate Status:** `13f59690` passed 550/550 local serial regression tests and 9/9 hosted CI lanes ([GitHub Actions run 47637474530](https://github.com/framesxsab/HyperSABMemory/actions/runs/47637474530)), but publication remains **NO-GO** pending formal Profile 1 qualification (28 unmeasured criteria), hosted Release replay, independent security acceptance, and separate owner authorization. After authorized publication, `hypersabmemory@1.6.0-preview.1` can be installed from npm `preview` while `latest` remains on stable `1.5.0`.
 
 ---
 
