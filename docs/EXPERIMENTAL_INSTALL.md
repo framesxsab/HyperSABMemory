@@ -34,23 +34,30 @@ Verified local qualification archive digests for [`13f5969`](https://github.com/
 
 ## 1. Install From Local Qualification Tarball
 
-Verify the archive SHA-256 digest before installing, install into an isolated tool prefix so your target project's `package.json` stays untouched, and invoke the installed `dist/cli/index.js` directly (never unversioned `npx hypersabmemory`, which resolves published `latest` = `1.5.0`):
+Install the qualification archive into a dedicated tool prefix to keep the target project's `package.json` untouched. Invoke the installed CLI directly. Registry commands such as `npx hypersabmemory@preview` resolve published releases. In Windows PowerShell, use `npm.cmd` if the execution policy blocks `npm.ps1`.
 
 ```powershell
-# 1. Verify archive digest against the table above
-Get-FileHash -Algorithm SHA256 .\hypersabmemory-1.6.0-preview.1.tgz
-
-# 2. Install into an isolated tool prefix
-mkdir $env:USERPROFILE\hm-preview
-npm install --prefix $env:USERPROFILE\hm-preview --no-audit --no-fund .\hypersabmemory-1.6.0-preview.1.tgz
-
-# 3. Verify distinct identity
-$cli = "$env:USERPROFILE\hm-preview\node_modules\hypersabmemory\dist\cli\index.js"
-node $cli --version
-# Expected output: 1.6.0-preview.1
+$PreviewArchive = (Resolve-Path -LiteralPath '.\hypersabmemory-1.6.0-preview.1.tgz').Path
+$PreviewPrefix = Join-Path $env:USERPROFILE 'HyperSABMemory Preview Tools'
+$PreviewHashes = @(
+    'cae99923c3f062b4b8aaa1632e2db6af9db0ca4ee378210fa0acda02832ef518'
+    'd29565ac32d64a724f7b64a4dfd4231b21ad364a962eb0314f4bc181a2d76065'
+)
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $PreviewArchive).Hash -notin $PreviewHashes) {
+    throw 'Unexpected preview archive SHA-256'
+}
+npm.cmd install --prefix "$PreviewPrefix" --no-audit --no-fund "$PreviewArchive"
+if ($LASTEXITCODE -ne 0) { throw 'Preview installation failed' }
 ```
 
-In an **offline** environment, pass `--offline --ignore-scripts --no-audit --no-fund` with a locked `package-lock.json` and populated npm cache containing runtime dependencies plus the matching `better-sqlite3` prebuild, then run `npm rebuild better-sqlite3 --offline --prefix <install-dir>`.
+For an offline install, put a verified consumer `package.json` and `package-lock.json` in the prefix. The lock's local archive reference must resolve to the verified tarball. Set `$PreviewNpmCache` to an existing npm cache with the runtime dependencies and a Windows `better-sqlite3` prebuild matching your Node version and architecture.
+
+```powershell
+npm.cmd ci --prefix "$PreviewPrefix" --cache "$PreviewNpmCache" --offline --ignore-scripts --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'Offline install failed. Check the verified lock, archive path, and cache.' }
+npm.cmd rebuild better-sqlite3 --prefix "$PreviewPrefix" --cache "$PreviewNpmCache" --offline
+if ($LASTEXITCODE -ne 0) { throw 'Native task dependency rebuild failed. Check the Node version and cached Windows prebuild.' }
+```
 
 ---
 
@@ -58,13 +65,29 @@ In an **offline** environment, pass `--offline --ignore-scripts --no-audit --no-
 
 ### Fresh disposable Git workspace
 
-```powershell
-# Wire MCP servers (.cursor/mcp.json, .mcp.json, .vscode/mcp.json) without creating rule files
-node $cli setup --mcp-only
+Run the following from the root of a disposable Git repository with a tracked `README.md`. Review team-tracked MCP configuration before setup. `--mcp-only` preserves existing server entries and skips rule adapters. It can add the preview entry to a tracked `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json`. Review the Git diff before committing.
 
-# Verify store integrity, containment, JSON/JSONC MCP syntax, and live stdio handshake
-node $cli doctor
+```powershell
+$cli = Join-Path $PreviewPrefix 'node_modules\hypersabmemory\dist\cli\index.js'
+if ((node "$cli" --version) -ne '1.6.0-preview.1') { throw 'Wrong CLI version' }
+node "$cli" setup --mcp-only
+if ($LASTEXITCODE -ne 0) { throw 'MCP setup failed' }
+node "$cli" doctor
+if ($LASTEXITCODE -ne 0) { throw 'MCP launch check failed' }
+
+$PreviewStarted = node "$cli" task start 'Review project setup' --source README.md --accept 'Record one verified next step' --agent preview-author --json | ConvertFrom-Json
+if (-not $PreviewStarted.ok) { throw 'Task creation failed' }
+$PreviewTaskId = $PreviewStarted.task.id
+@{ next = 'Read README.md and verify the setup prerequisites.'; release = $true } |
+    ConvertTo-Json -Compress |
+    node "$cli" task checkpoint "$PreviewTaskId" --input - --agent preview-author --revision $PreviewStarted.task.revision --json
+if ($LASTEXITCODE -ne 0) { throw 'Checkpoint and release failed' }
+node "$cli" task show "$PreviewTaskId" --brief --include README.md --json
 ```
+
+`doctor` checks the configured stdio launch. After reloading your IDE, call `hypersabmemory_get_context({})` to check the connection or `hypersabmemory_task_context({ taskId, brief: true })` with the printed task ID to restore the saved next action. Restore returns `TASK_NOT_FOUND` if there is no active task. The CLI checkpoint JSON field is `next`. The MCP checkpoint field is `nextAction`.
+
+Codex CLI uses its own MCP registration. To opt in, run `codex mcp add hypersabmemory-preview -- node "$cli" mcp`, then check `codex mcp list`. The preview-specific name keeps the stable registration separate.
 
 Omit `--mcp-only` if you also want untracked IDE rule adapters written (`.cursor/rules/`, `.windsurfrules`, `.github/copilot-instructions.md`, `.agents/skills/hypersabmemory/SKILL.md`).
 
@@ -105,15 +128,17 @@ You can also pass `--supersede <ids...>` and `--reason <text>` directly on `reme
 # Start a tracked task pinning current source files
 node $cli task start "Audit request timeouts" --source src/api.ts --accept "Keep handler non-blocking"
 
-# View lean brief context scoped strictly to selected files (sole active task auto-resolves, or pass <id>)
+# Filter brief memory selection to a path (sole active task auto-resolves, or pass <id>)
 node $cli task show --brief --include src/api.ts --json
 
 # Or acquire/renew a lease while viewing the scoped brief
 node $cli task resume --agent dev-b --brief --include src/api.ts --json
 ```
 
-Over MCP (`hypersabmemory_task_context`), pass `{ taskId, brief: true, includePaths: ["src/api.ts"], excludePaths: ["src/other.ts"] }`:
-- If `coverage.historicalEvidenceStatus` is `"modified"`, `"missing"`, or `"unavailable"` (or if tracked task sources appear in `staleSources`), re-read or verify the changed file via `hypersabmemory_task_grounded_query` before relying on older guidance.
+Over MCP (`hypersabmemory_task_context`), pass `{ taskId, brief: true, includePaths: ["src/api.ts"], excludePaths: ["src/other.ts"] }`.
+
+- Brief filters apply to that call's memory selection. A subsequent grounded query uses the task's captured source and evidence references and can verify a file excluded from the brief.
+- If `coverage.historicalEvidenceStatus` or `staleSources` reports drift, reread the file first. To ground against its current bytes, [refresh the task's captured reference](WORKFLOWS.md#workflow-c--recovering-from-modified-files--stale-evidence) and then query again.
 - Use `hypersabmemory_task_checkpoint` (or `node $cli task checkpoint --input <file|->`) with `rememberItems` (`statement`, `rationale`, `errorsAndFixes`, `evidencePaths`, optional `supersedesIds` / `invalidationReason`) to promote scoped lessons with creation-time SHA-256 provenance. Task checkpoint persistence and durable memory promotion execute in **separate persistence steps**; if promotion fails after checkpointing, inspect the reported `persistedRevision`, `ownershipState`, and `completedPromotions` before retrying.
 
 ### Recovering from a crashed process holding `.lock`

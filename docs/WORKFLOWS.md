@@ -23,7 +23,7 @@ When your agent client has HyperSABMemory MCP wired (Antigravity, Codex CLI, Cur
 
 1. **Recover**:
    - **Published `1.5.0` compact capsule**: `hypersabmemory_task_context({ compact: true })`.
-   - **`1.6.0-preview.1` candidate lean scoped brief**: `hypersabmemory_task_context({ brief: true, includePaths: ["src/target.ts"] })` (or omit `includePaths` for best-effort scope, or pass `excludePaths` to omit unrelated files). Check `coverage.historicalEvidenceStatus` (flags `"modified"` / `"missing"` when memories matched via current task sources have drifted evidence) and `staleSources` / `coverage.reasons` (`"stale_or_missing_sources"` when tracked task sources changed); re-verify modified sources via `hypersabmemory_task_grounded_query` before relying on drifted memory.
+   - **`1.6.0-preview.1` candidate scoped brief**: `hypersabmemory_task_context({ brief: true, includePaths: ["src/target.ts"] })`. Use `excludePaths` to filter out unrelated memories for this call. The `sources` list may still show captured files outside the brief's selection. Check `coverage.historicalEvidenceStatus` and `staleSources` before relying on the handoff. See [Workflow C](#workflow-c--recovering-from-modified-files--stale-evidence) for scope and refresh steps.
    - **`1.6.0-preview.1` candidate opt-in adaptive ranking**: `hypersabmemory_task_context({ adaptive: true, selection: "lightweight", focus, includeExperience: true })` (use `selection: "git"` when tracked git changes matter).
 2. **Start + claim**:
    - Published `1.5.0`: `hypersabmemory_task_create` followed by `hypersabmemory_task_claim`.
@@ -138,12 +138,23 @@ node $cli task resume --agent cli-dev --brief --include src/routes.ts
 ```
 
 ### Workflow C — Recovering From Modified Files / Stale Evidence
-If a tracked file or evidence artifact changed on disk since the last checkpoint:
-```bash
-node $cli task show <shortId> --brief
-node $cli task resume <shortId> --agent migration-recovery
+Brief scope applies only to `hypersabmemory_task_context`. A follow-up `hypersabmemory_task_grounded_query` uses the task's captured source and evidence refs. It can verify an excluded file and rejects `includePaths` or `excludePaths` as unsupported arguments. `conflictingPaths` declares conflicts. Treat retrieval scope and edit permission separately.
+
+When a source changes, reread it and check the historical decision against current code or documentation. Rereading alone leaves the task's captured hash unchanged, so grounding may continue to report `STALE_EVIDENCE` until a checkpoint refreshes the reference.
+
+**CLI.** Resume the task and save the returned revision. Re-pass the reviewed stale file with `--source` or `--evidence`. By default the CLI refreshes that pin and keeps the other pins. If it reports `STALE_REF_REFRESH_BLOCKED`, review and explicitly re-pass each remaining stale pin.
+
+```powershell
+$PreviewAgent = 'migration-recovery'
+$PreviewTaskId = '<task ID>'
+$PreviewResumed = node "$cli" task resume "$PreviewTaskId" --agent "$PreviewAgent" --json | ConvertFrom-Json
+if (-not $PreviewResumed.ok) { throw 'Task claim failed' }
+node "$cli" task checkpoint "$PreviewTaskId" --agent "$PreviewAgent" --revision $PreviewResumed.task.revision --source src/routes.ts --json
 ```
-`task show` and `task resume` surface **`<file>: modified; re-read before relying on its recorded conclusions`** (`staleSources` with `coverage.reasons: [..., "stale_or_missing_sources"]` when all tracked task sources changed, or `coverage.historicalEvidenceStatus: "modified"` when matched memories carry modified evidence) and mark `decisionsStatus: "historical_unverified"` until the incoming agent re-reads the modified file and checkpoints updated `--source` / `--evidence` hashes.
+
+**MCP.** Claim the task and pass the returned `taskId`, `revision` as `expectedRevision`, and `leaseGeneration` to `hypersabmemory_task_checkpoint` with your `agentId`. `sourcePaths` replaces the full source list. Include every source you reviewed and intend to keep. Omit `evidencePaths` to leave evidence refs alone. If refreshing evidence too, supply the full intended evidence list. Set `release: true` if handing off the task.
+
+Retry grounding after the checkpoint. A refreshed pin lets the verifier inspect the current source. Check its status and citations before relying on an assertion. A checkpoint does not change a memory's historical provenance.
 
 ### Workflow D — Recording Rejected Approaches Explicitly
 Record failed attempts explicitly via `--issue`, `--blocker`, or `--state blocked`:
