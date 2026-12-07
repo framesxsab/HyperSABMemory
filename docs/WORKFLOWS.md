@@ -39,6 +39,7 @@ Setup for supported clients (non-destructive, workspace-local):
 - **Testing the unpublished `1.6.0-preview.1` qualification archive** (do **not** use unversioned `npx hypersabmemory`):
   - **Codex CLI**: `codex mcp add hypersabmemory-preview -- node <install-prefix>/node_modules/hypersabmemory/dist/cli/index.js mcp`
   - **IDE / MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: run `node <install-prefix>/node_modules/hypersabmemory/dist/cli/index.js setup --mcp-only` inside a disposable workspace.
+  - **Storage**: Different MCP names still use the same store in the same workspace. Run stable and preview writers in separate workspace copies with independent `.hypersabmemory/` directories. [Upgrade and mixed-version guidance](EXPERIMENTAL_INSTALL.md#upgrading-an-existing-v150-workspace)
 - **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `setup` (or `--mcp-only` for MCP configs only).
 
 ---

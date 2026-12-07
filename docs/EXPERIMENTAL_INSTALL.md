@@ -87,7 +87,7 @@ node "$cli" task show "$PreviewTaskId" --brief --include README.md --json
 
 `doctor` checks the configured stdio launch. After reloading your IDE, call `hypersabmemory_get_context({})` to check the connection or `hypersabmemory_task_context({ taskId, brief: true })` with the printed task ID to restore the saved next action. Restore returns `TASK_NOT_FOUND` if there is no active task. The CLI checkpoint JSON field is `next`. The MCP checkpoint field is `nextAction`.
 
-Codex CLI uses its own MCP registration. To opt in, run `codex mcp add hypersabmemory-preview -- node "$cli" mcp`, then check `codex mcp list`. The preview-specific name keeps the stable registration separate.
+Codex CLI uses its own MCP registration. To opt in, run `codex mcp add hypersabmemory-preview -- node "$cli" mcp`, then check `codex mcp list`. Separate registration names distinguish the server entries. Both servers use the same `.hypersabmemory/` store when launched in the same workspace. Keep stable and preview writers on separate stores. For side-by-side evaluation, use independent checkout copies with separate `.hypersabmemory/` directories.
 
 Omit `--mcp-only` if you also want untracked IDE rule adapters written (`.cursor/rules/`, `.windsurfrules`, `.github/copilot-instructions.md`, `.agents/skills/hypersabmemory/SKILL.md`).
 
@@ -97,7 +97,7 @@ Omit `--mcp-only` if you also want untracked IDE rule adapters written (`.cursor
 2. Back up the complete `.hypersabmemory/` directory, `.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json`, and any authored `Memory.md`. Test the upgrade in a disposable copy first.
 3. Run `node $cli setup --mcp-only` followed by `node $cli doctor`. Verify existing sibling MCP servers and tracked authored files remain intact while the `hypersabmemory` launch path points to the installed preview CLI.
 4. Run `node $cli list` to confirm prior active memories remain readable. Note that `list` prints only IDs, categories, and statements; use `node $cli task show --brief --json`, `hypersabmemory_task_context({ brief: true })`, or `hypersabmemory_query_evidence` to inspect `historicalEvidenceStatus` / `evidenceState` (prior `v1.5.0` memories without pinned origin digests report `unknown` / `unknown_unhashed`).
-5. **Single-writer coexistence caveat:** Do not continue mutating the same store with older `v1.5.0` binaries after forgetting or superseding records with `1.6.0-preview.1`, because `v1.5.0` does not read `.tombstones.ndjson` and does not expose `task` CLI subcommands.
+5. **One writer version per store.** Keep all stable MCP servers, watchers and CLI writers off the upgraded store. Alternating versions is unsafe even if only one process writes at a time. Stable `v1.5.0` ignores `.tombstones.ndjson`, so writing from it after preview forgetting or supersession can lose the invalidation guarantee.
 
 ---
 
