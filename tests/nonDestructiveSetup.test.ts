@@ -62,10 +62,10 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     expect(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).toBe(trackedClaudeJson);
     expect(git(dir, ['diff'])).toBe('');
 
-    // Functional MCP configs and local store still created cleanly
+    // Functional MCP configs and local store still created cleanly (only detected/default hosts)
     expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(true);
-    expect(fs.existsSync(path.join(dir, '.cursor', 'mcp.json'))).toBe(true);
-    expect(fs.existsSync(path.join(dir, '.vscode', 'mcp.json'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.cursor', 'mcp.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.vscode', 'mcp.json'))).toBe(false);
     expect(fs.existsSync(path.join(dir, '.hypersabmemory', 'memory_store.json'))).toBe(true);
 
     // Repeated setup remains idempotent and leaves tracked files clean
@@ -194,7 +194,7 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     expect(fs.existsSync(path.join(dir, '.windsurfrules'))).toBe(false);
     expect(fs.existsSync(path.join(dir, '.cursor', 'rules', 'hypersabmemory.mdc'))).toBe(false);
     expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(true);
-    expect(fs.existsSync(path.join(dir, '.cursor', 'mcp.json'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.cursor', 'mcp.json'))).toBe(false);
     const vscodeText = fs.readFileSync(path.join(dir, '.vscode', 'mcp.json'), 'utf8');
     expect(vscodeText).toContain('// Team MCP comment');
     expect(vscodeText).toContain('"hypersabmemory"');
@@ -250,7 +250,7 @@ describe('HyperSABMemory — Non-Destructive Setup & Tracked Instruction Preserv
     }
 
     const cleanRepo = makeTempDir('hm-protocol-copy-');
-    expect((await new OneShotSetupEngine(cleanRepo).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(cleanRepo).executeSetup({ all: true })).success).toBe(true);
     for (const rel of ['AGENTS.md', path.join('.cursor', 'rules', 'hypersabmemory.mdc')]) {
       const content = fs.readFileSync(path.join(cleanRepo, rel), 'utf8');
       expect(content).toContain('Periodic auto-checkpoints are off by default');

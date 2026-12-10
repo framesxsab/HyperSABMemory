@@ -6,6 +6,7 @@ import { StructuralGraphEngine } from '../src/memory/structuralGraph.js';
 import { MinimalChangeEngine } from '../src/harness/minimalChange.js';
 import { UniversalAdaptersEngine } from '../src/harness/universalAdapters.js';
 import { McpAccessEngine, resolveMcpLaunch } from '../src/harness/mcpAccess.js';
+import { formatNpxPackageSpec } from '../src/version.js';
 import { HybridSearchEngine } from '../src/memory/hybridSearch.js';
 import { buildContextBlock } from '../src/memory/contextBlock.js';
 import { SqliteStore } from '../src/memory/sqliteStore.js';
@@ -176,21 +177,37 @@ describe('HyperSABMemory — Context Harness Tests', () => {
   });
 
   it('should wrap explicit online npx fallback in cmd /c on win32 so shell-less hosts can spawn it', () => {
+    const pkgSpec = formatNpxPackageSpec();
     withPlatform('win32', () => {
       const launch = resolveMcpLaunch(os.tmpdir(), { packageRoot: null, allowOnlineFallback: true });
       expect(launch.command).toBe('cmd');
-      expect(launch.args).toEqual(['/c', 'npx', '-y', 'hypersabmemory', 'mcp']);
+      expect(launch.args).toEqual(['/c', 'npx', '-y', pkgSpec, 'mcp']);
       expect(launch.mode).toBe('online_npx');
+
+      const stableLaunch = resolveMcpLaunch(os.tmpdir(), {
+        packageRoot: null,
+        allowOnlineFallback: true,
+        packageVersion: '1.5.0'
+      });
+      expect(stableLaunch.args).toEqual(['/c', 'npx', '-y', 'hypersabmemory', 'mcp']);
     });
   });
 
   it('should keep the bare explicit online npx launch shape on darwin and linux', () => {
+    const pkgSpec = formatNpxPackageSpec();
     for (const platform of ['darwin', 'linux'] as const) {
       withPlatform(platform, () => {
         const launch = resolveMcpLaunch(os.tmpdir(), { packageRoot: null, allowOnlineFallback: true });
         expect(launch.command).toBe('npx');
-        expect(launch.args).toEqual(['-y', 'hypersabmemory', 'mcp']);
+        expect(launch.args).toEqual(['-y', pkgSpec, 'mcp']);
         expect(launch.mode).toBe('online_npx');
+
+        const stableLaunch = resolveMcpLaunch(os.tmpdir(), {
+          packageRoot: null,
+          allowOnlineFallback: true,
+          packageVersion: '1.5.0'
+        });
+        expect(stableLaunch.args).toEqual(['-y', 'hypersabmemory', 'mcp']);
       });
     }
   });

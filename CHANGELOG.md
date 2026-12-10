@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.0-preview.2] - 2026-12-10
+
+### Fixed
+
+- Pinned prerelease npm specs (`hypersabmemory@1.6.0-preview.2`) in generated `online_npx` MCP configs, CLI fallback commands (`AGENTS.md`, `SKILL.md`), and `.codex/hooks.json`, while keeping stable releases untagged.
+- Recorded all setup-created and setup-modified files (including `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `AGENTS.md`, and `.codex/hooks.json`) in `.hypersabmemory/managed_files.json` so `hypersabmemory remove` restores a clean git status.
+- Replaced blind multi-IDE adapter dumping in `setup` / `inject` with workspace tool marker auto-detection plus minimal default (`.mcp.json` + `AGENTS.md`) and explicit `--targets <csv>` / `--all` opt-in flags.
+- Replaced bash/python3 `.codex/hooks.json` snippets with a cross-platform `node -e` one-liner safe on Windows and POSIX.
+- Removed the dummy `"Initialized HyperSABMemory ..."` setup record from injected context blocks and normalized generated templates and seeded facts to plain ASCII (`--`, `...`).
+
 ## [1.6.0-preview.1] - 2026-12-06
 
 > **Experimental Release Candidate (`--tag preview`)**: Distinct from published npm `hypersabmemory@1.5.0`. Keeps `.hypersabmemory/memory_store.json` (JSON backend) as the default persistence engine. Experimental SQLite Schema V2 (`research/sqlite-v2-integration-v1`) is tracked separately and remains non-blocking for this JSON-backed preview candidate.

@@ -1,13 +1,16 @@
 /**
- * HyperSABMemory — Universal IDE Rule Adapter Generator
+ * HyperSABMemory -- Universal IDE Rule Adapter Generator
  * Ingests native rule formats already on disk, then safely writes un-tracked or
- * opt-in HyperSABMemory sections (Cursor MDC, AGENTS.md, CLAUDE.md, Copilot, Windsurf, Claude JSON).
+ * opt-in HyperSABMemory sections (Cursor MDC, AGENTS.md, CLAUDE.md, Copilot, Windsurf, Claude JSON, Codex hooks).
  */
 
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { formatCliInvocation, formatNpxPackageSpec } from '../version.js';
 import { checkContainedWorkspacePath } from './gitWorktree.js';
+import { recordManagedFiles } from './managedFiles.js';
+import { resolveSetupTargets, type SetupTarget } from './setupTargets.js';
 
 export type NativeRuleKind =
   | 'cursor-mdc'
@@ -17,6 +20,7 @@ export type NativeRuleKind =
   | 'windsurf'
   | 'copilot'
   | 'antigravity-skill'
+  | 'codex-hooks'
   | 'cline';
 
 export interface NativeRuleFile {
@@ -31,6 +35,12 @@ export interface AdapterSyncOptions {
   preserveTrackedFiles?: boolean;
   /** Optional pre-resolved normalized tracked paths (forward slashes, lowercased on win32). */
   trackedPaths?: ReadonlySet<string>;
+  /** Explicit setup targets (auto-detects existing tool markers + minimal default when omitted). */
+  targets?: ReadonlySet<SetupTarget> | SetupTarget[] | string;
+  /** Opt into writing all supported IDE adapters and configs. */
+  all?: boolean;
+  /** Override package version used to format CLI fallback examples and Codex hooks. */
+  cliVersion?: string;
 }
 
 export interface AdapterSyncResult {
@@ -40,9 +50,11 @@ export interface AdapterSyncResult {
   copilot: boolean;
   antigravity: boolean;
   agents: boolean;
+  codex?: boolean;
   ingested: NativeRuleFile[];
   createdFiles: string[];
   newlyCreatedFiles: string[];
+  modifiedFiles?: string[];
   skippedTrackedFiles: string[];
 }
 
@@ -54,6 +66,7 @@ const ADAPTER_TARGET_PATHS = [
   path.posix.join('.github', 'copilot-instructions.md'),
   path.posix.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md'),
   '.claude.json',
+  path.posix.join('.codex', 'hooks.json'),
   '.clinerules'
 ];
 
@@ -65,18 +78,26 @@ function normalizeTrackedKey(relativePath: string): string {
 const START = '<!-- HYPERSABMEMORY:START -->';
 const END = '<!-- HYPERSABMEMORY:END -->';
 
-const PROTOCOL = `# HyperSABMemory AI Agent Harness Protocol
-- **Selective Use**: Only create tasks for interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches — skip task creation for trivial single-turn edits.
+export function buildCodexHookCommand(cliVersion?: string): string {
+  const pkgSpec = formatNpxPackageSpec(cliVersion);
+  return `node -e "const fs=require('node:fs'),cp=require('node:child_process');if(fs.existsSync('.hypersabmemory')){cp.spawnSync(process.platform==='win32'?'npx.cmd':'npx',['-y','${pkgSpec}','handoff'],{stdio:'inherit',shell:process.platform==='win32'});}"`;
+}
+
+function buildProtocol(cliVersion?: string): string {
+  const cli = formatCliInvocation(cliVersion);
+  return `# HyperSABMemory AI Agent Harness Protocol
+- **Selective Use**: Only create tasks for interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches -- skip task creation for trivial single-turn edits.
 - **State Harness**: Keep context headers under 1500 tokens. Query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` as the authoritative source of current memory. Automatic \`Memory.md\` projection is retired; \`Memory.md\` contains historical or potentially outdated material (never trust cached Markdown as current memory), and any auto-injected Context Block in instruction files is a non-authoritative point-in-time snapshot.
 - **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
-- **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`hypersabmemory watch\` to enable them or \`hypersabmemory checkpoint\` for manual checkpoints.
+- **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`${cli} watch\` to enable them or \`${cli} checkpoint\` for manual checkpoints.
 - **MCP-First Task Lifecycle** (preferred when MCP tools are available):
   1. Restore: \`hypersabmemory_task_context({ compact: true })\` (or \`{ adaptive: true, selection: "lightweight", focus, includeExperience }\`; use \`selection: "git"\` when tracked changes matter).
   2. Start+claim atomically: \`hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })\`.
   3. Checkpoint/handoff/complete atomically: \`hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", ... })\`.
-- **CLI Fallback** (terminal-only agents): \`task start "<goal>" --source <path> --agent <id>\`, \`task show --adaptive --selection lightweight [--focus "..."] [--include-experience]\`, \`task resume --adaptive --selection lightweight --agent <id>\`, \`task checkpoint --input <file|-> --agent <id>\`.
+- **CLI Fallback** (terminal-only agents): \`${cli} task start "<goal>" --source <path> --agent <id>\`, \`${cli} task show --adaptive --selection lightweight [--focus "..."] [--include-experience]\`, \`${cli} task resume --adaptive --selection lightweight --agent <id>\`, \`${cli} task checkpoint --input <file|-> --agent <id>\`.
 `;
+}
 
 const DEFAULT_CURSOR_MDC_HEADER = `---
 description: HyperSABMemory agent rules
@@ -101,6 +122,8 @@ function describeKind(kind: NativeRuleKind): string {
       return 'Copilot';
     case 'antigravity-skill':
       return 'Antigravity skill';
+    case 'codex-hooks':
+      return 'Codex hooks';
     case 'cline':
       return 'Cline';
     default: {
@@ -150,6 +173,7 @@ export class UniversalAdaptersEngine {
       { kind: 'windsurf', relativePath: '.windsurfrules' },
       { kind: 'copilot', relativePath: path.join('.github', 'copilot-instructions.md') },
       { kind: 'antigravity-skill', relativePath: path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md') },
+      { kind: 'codex-hooks', relativePath: path.join('.codex', 'hooks.json') },
       { kind: 'cline', relativePath: '.clinerules' }
     ];
 
@@ -195,8 +219,15 @@ export class UniversalAdaptersEngine {
     const ingested = this.ingestNativeRules();
     const createdFiles: string[] = [];
     const newlyCreatedFiles: string[] = [];
+    const modifiedFiles: string[] = [];
     const skippedTrackedFiles: string[] = [];
-    const inner = this.buildInjectBody(options.contextBlock);
+    const inner = this.buildInjectBody(options.contextBlock, options.cliVersion);
+
+    const resolved = resolveSetupTargets(this.workspaceDir, {
+      targets: options.targets,
+      all: options.all
+    });
+    const activeTargets = resolved.targets;
 
     const preserveTracked = options.preserveTrackedFiles ?? true;
     const tracked = preserveTracked
@@ -207,6 +238,7 @@ export class UniversalAdaptersEngine {
     const cursorRel = path.posix.join('.cursor', 'rules', 'hypersabmemory.mdc');
     const copilotRel = path.posix.join('.github', 'copilot-instructions.md');
     const skillRel = path.posix.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md');
+    const codexRel = path.posix.join('.codex', 'hooks.json');
 
     const applyOrSkip = (relPath: string, writer: () => string): boolean => {
       if (isTracked(relPath)) {
@@ -215,26 +247,57 @@ export class UniversalAdaptersEngine {
       }
       const { exists } = this.requireContainedFile(relPath);
       createdFiles.push(writer());
+      const normalizedRel = relPath.replace(/\\/g, '/');
       if (!exists) {
-        newlyCreatedFiles.push(relPath.replace(/\\/g, '/'));
+        newlyCreatedFiles.push(normalizedRel);
+      } else {
+        modifiedFiles.push(normalizedRel);
       }
       return true;
     };
 
-    const cursor = applyOrSkip(cursorRel, () => this.writeCursorHypersabmemoryMdc(inner));
-    const agents = applyOrSkip('AGENTS.md', () => this.mergeMarkdown('AGENTS.md', inner));
-    const claudeMd = applyOrSkip('CLAUDE.md', () => this.mergeMarkdown('CLAUDE.md', inner));
-    const windsurf = applyOrSkip('.windsurfrules', () => this.mergeMarkdown('.windsurfrules', inner));
-    const copilot = applyOrSkip(copilotRel, () => this.mergeMarkdown(path.join('.github', 'copilot-instructions.md'), inner, true));
-    const antigravity = applyOrSkip(skillRel, () => this.mergeSkill(inner));
-    const claudeJson = applyOrSkip('.claude.json', () => this.mergeClaudeJson(inner));
+    const cursor = activeTargets.has('cursor')
+      ? applyOrSkip(cursorRel, () => this.writeCursorHypersabmemoryMdc(inner))
+      : false;
+    const agents = activeTargets.has('agents')
+      ? applyOrSkip('AGENTS.md', () => this.mergeMarkdown('AGENTS.md', inner))
+      : false;
 
-    const clineCheck = checkContainedWorkspacePath(this.workspaceDir, '.clinerules', 'file');
-    if (clineCheck.ok && clineCheck.exists) {
-      applyOrSkip('.clinerules', () => this.mergeMarkdown('.clinerules', inner));
+    let claudeMd = false;
+    let claudeJson = false;
+    if (activeTargets.has('claude')) {
+      const hasClaudeMdOrDir =
+        this.checkExists('CLAUDE.md') || this.checkExists('.claude');
+      const hasClaudeJson = this.checkExists('.claude.json');
+      if (resolved.explicit || hasClaudeMdOrDir) {
+        claudeMd = applyOrSkip('CLAUDE.md', () => this.mergeMarkdown('CLAUDE.md', inner));
+      }
+      if (resolved.explicit || hasClaudeJson) {
+        claudeJson = applyOrSkip('.claude.json', () => this.mergeClaudeJson(inner));
+      }
     }
 
-    this.recordManagedCreatedFiles(newlyCreatedFiles);
+    const windsurf = activeTargets.has('windsurf')
+      ? applyOrSkip('.windsurfrules', () => this.mergeMarkdown('.windsurfrules', inner))
+      : false;
+    const copilot = activeTargets.has('copilot')
+      ? applyOrSkip(copilotRel, () => this.mergeMarkdown(path.join('.github', 'copilot-instructions.md'), inner, true))
+      : false;
+    const antigravity = activeTargets.has('antigravity')
+      ? applyOrSkip(skillRel, () => this.mergeSkill(inner))
+      : false;
+    const codex = activeTargets.has('codex')
+      ? applyOrSkip(codexRel, () => this.mergeCodexHooks(options.cliVersion))
+      : false;
+
+    if (activeTargets.has('cline')) {
+      const clineCheck = checkContainedWorkspacePath(this.workspaceDir, '.clinerules', 'file');
+      if (clineCheck.ok && (clineCheck.exists || resolved.explicit)) {
+        applyOrSkip('.clinerules', () => this.mergeMarkdown('.clinerules', inner));
+      }
+    }
+
+    recordManagedFiles(this.workspaceDir, { created: newlyCreatedFiles, modified: modifiedFiles });
 
     return {
       cursor,
@@ -243,11 +306,22 @@ export class UniversalAdaptersEngine {
       copilot,
       antigravity,
       agents,
+      codex,
       ingested,
       createdFiles,
       newlyCreatedFiles,
+      modifiedFiles,
       skippedTrackedFiles
     };
+  }
+
+  private checkExists(relativePath: string): boolean {
+    try {
+      fs.lstatSync(path.join(this.workspaceDir, relativePath));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private requireContainedFile(relativePath: string): { absPath: string; exists: boolean } {
@@ -258,64 +332,14 @@ export class UniversalAdaptersEngine {
     return { absPath: check.absPath, exists: check.exists };
   }
 
-  private recordManagedCreatedFiles(newlyCreated: string[]): void {
-    if (newlyCreated.length === 0) return;
-    const storeCheck = checkContainedWorkspacePath(this.workspaceDir, '.hypersabmemory', 'dir');
-    if (!storeCheck.ok) {
-      throw new Error(`Unsafe store directory .hypersabmemory: ${storeCheck.reason}`);
-    }
-    if (!storeCheck.exists) {
-      return;
-    }
-
-    const manifestRel = path.join('.hypersabmemory', 'managed_files.json');
-    const manifestCheck = checkContainedWorkspacePath(this.workspaceDir, manifestRel, 'file');
-    if (!manifestCheck.ok) {
-      throw new Error(`Unsafe store manifest path: ${manifestCheck.reason}`);
-    }
-
-    const existing = new Set<string>();
-    if (manifestCheck.exists) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(manifestCheck.absPath, 'utf-8')) as { createdFiles?: unknown };
-        if (Array.isArray(parsed?.createdFiles)) {
-          for (const item of parsed.createdFiles) {
-            if (typeof item === 'string' && item.trim()) {
-              existing.add(item.replace(/\\/g, '/'));
-            }
-          }
-        }
-      } catch {
-        // Recompute cleanly if previous manifest was corrupt
-      }
-    }
-
-    for (const rel of newlyCreated) {
-      existing.add(rel.replace(/\\/g, '/'));
-    }
-
-    const payload = `${JSON.stringify({ version: 1, createdFiles: Array.from(existing).sort() }, null, 2)}\n`;
-    const tmp = path.join(storeCheck.absPath, `managed_files.json.tmp-${process.pid}-${Date.now()}`);
-    try {
-      fs.writeFileSync(tmp, payload, 'utf-8');
-      fs.renameSync(tmp, manifestCheck.absPath);
-    } catch (err) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // Ignore cleanup failure
-      }
-      throw err;
-    }
-  }
-
-  private buildInjectBody(contextBlock?: string): string {
+  private buildInjectBody(contextBlock?: string, cliVersion?: string): string {
+    const protocol = buildProtocol(cliVersion);
     const extra = contextBlock?.trim()
-      ? `\n## Auto-injected Context Block (Point-in-Time Snapshot — Non-Authoritative)\n` +
+      ? `\n## Auto-injected Context Block (Point-in-Time Snapshot -- Non-Authoritative)\n` +
         `> Point-in-time snapshot captured at ${new Date().toISOString()}. This injected block may become outdated after memory mutations (remember, forget, or supersede); query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` for authoritative current memory.\n\n` +
         `${contextBlock.trim()}\n`
       : '';
-    return `${PROTOCOL}${extra}`;
+    return `${protocol}${extra}`;
   }
 
   private writeCursorHypersabmemoryMdc(inner: string): string {
@@ -358,6 +382,59 @@ export class UniversalAdaptersEngine {
     }
     const current = typeof payload.instructions === 'string' ? payload.instructions : '';
     payload.instructions = injectHypersabmemorySection(current, inner);
+    this.writeWorkspaceFile(relativePath, `${JSON.stringify(payload, null, 2)}\n`);
+    return absPath;
+  }
+
+  private mergeCodexHooks(cliVersion?: string): string {
+    const relativePath = path.join('.codex', 'hooks.json');
+    const { absPath, exists } = this.requireContainedFile(relativePath);
+    let payload: { hooks?: Record<string, unknown>; [key: string]: unknown } = {};
+    if (exists) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(absPath, 'utf-8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as typeof payload;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+
+    const hooksObj: Record<string, unknown> =
+      payload.hooks && typeof payload.hooks === 'object' && !Array.isArray(payload.hooks)
+        ? { ...payload.hooks }
+        : {};
+    const existingSessionStart = Array.isArray(hooksObj.SessionStart) ? hooksObj.SessionStart : [];
+
+    const filteredSessionStart: unknown[] = [];
+    for (const group of existingSessionStart) {
+      if (!group || typeof group !== 'object' || Array.isArray(group)) {
+        filteredSessionStart.push(group);
+        continue;
+      }
+      const typedGroup = group as { matcher?: unknown; hooks?: unknown };
+      if (!Array.isArray(typedGroup.hooks)) {
+        filteredSessionStart.push(group);
+        continue;
+      }
+      const remainingHooks = typedGroup.hooks.filter((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+        const cmd = (entry as { command?: unknown }).command;
+        return typeof cmd !== 'string' || !/hypersabmemory/i.test(cmd);
+      });
+      if (remainingHooks.length > 0) {
+        filteredSessionStart.push({ ...typedGroup, hooks: remainingHooks });
+      }
+    }
+
+    filteredSessionStart.push({
+      matcher: '*',
+      hooks: [{ type: 'command', command: buildCodexHookCommand(cliVersion) }]
+    });
+
+    hooksObj.SessionStart = filteredSessionStart;
+    payload.hooks = hooksObj;
     this.writeWorkspaceFile(relativePath, `${JSON.stringify(payload, null, 2)}\n`);
     return absPath;
   }

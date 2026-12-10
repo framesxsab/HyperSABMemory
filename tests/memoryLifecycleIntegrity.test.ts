@@ -3307,7 +3307,8 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# Custom Team Rules\nPreserve custom guidance line.\n', 'utf-8');
     const adapters = new UniversalAdaptersEngine(dir);
     adapters.syncAllAdapters({
-      contextBlock: '[CONTEXT BLOCK]\nFacts:\n- 2026-12-04 [decision] Guidance parity check'
+      contextBlock: '[CONTEXT BLOCK]\nFacts:\n- 2026-12-04 [decision] Guidance parity check',
+      all: true
     });
 
     const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf-8');

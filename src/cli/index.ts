@@ -21,7 +21,7 @@ import { OneShotSetupEngine, printSetupOutcome } from './oneShotSetup.js';
 import { DashboardServer } from '../server/dashboardServer.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
 import { inspectMcpConfigFile, McpAccessEngine, MCP_HOST_TARGETS, MCP_TOOL_FLOW } from '../harness/mcpAccess.js';
-import { getPackageVersion } from '../version.js';
+import { formatCliInvocation, getPackageVersion } from '../version.js';
 import { parseIntervalMinutes, readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { registerMemoryCommands } from './memoryCommands.js';
 import { registerTaskCommands } from './taskCommands.js';
@@ -78,18 +78,22 @@ program
   .option('--checkpoint', 'Create an initial local Git checkpoint during setup')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .option('--mcp-only', 'Wire MCP configs and local store without creating IDE instruction/rule files', false)
+  .option('--targets <csv>', 'Comma-separated targets to configure (mcp,agents,cursor,vscode,claude,windsurf,copilot,codex,antigravity,cline)')
+  .option('--all', 'Configure all supported IDE adapters and MCP hosts', false)
   .action(async (options) => {
     console.log(picocolors.cyan('\n[HyperSABMemory :: One-Shot Setup] Deploying complete ecosystem...'));
     const setupEngine = new OneShotSetupEngine(process.cwd());
     const result = await setupEngine.executeSetup({
       checkpoint: options.checkpoint === true,
       injectTracked: options.injectTracked === true,
-      mcpOnly: options.mcpOnly === true
+      mcpOnly: options.mcpOnly === true,
+      ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
+      all: options.all === true
     });
     printSetupOutcome(result);
     if (!result.success) process.exitCode = 1;
     if (result.success) {
-      console.log(picocolors.cyan(`\n${setupNextStepsFlow(process.cwd())}`));
+      console.log(picocolors.cyan(`\n${setupNextStepsFlow(process.cwd(), result.wiredHosts)}`));
     }
   });
 
@@ -267,13 +271,17 @@ program
   .command('inject')
   .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and inject a non-authoritative point-in-time HyperSABMemory snapshot')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
+  .option('--targets <csv>', 'Comma-separated targets to inject (agents,cursor,claude,windsurf,copilot,codex,antigravity,cline)')
+  .option('--all', 'Inject into all supported IDE adapter targets', false)
   .action((options) => {
     try {
       const engine = new TemporalMemoryEngine(process.cwd());
       const adapters = new UniversalAdaptersEngine(process.cwd());
       const result = adapters.syncAllAdapters({
         contextBlock: engine.getContextBlock(),
-        preserveTrackedFiles: options.injectTracked !== true
+        preserveTrackedFiles: options.injectTracked !== true,
+        ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
+        all: options.all === true
       });
       console.log(picocolors.green(`✔ Injected ${result.createdFiles.length} adapter files (ingested ${result.ingested.length} native rules).`));
       for (const file of result.createdFiles) {
@@ -343,9 +351,10 @@ program
       console.log(picocolors.gray(`  ${tool}`));
     }
     if (anyUnwired) {
-      console.log(picocolors.cyan('\nIf a host is unwired, run `npx hypersabmemory connect` (or `setup --mcp-only`) then run `hypersabmemory doctor` and reload the IDE.\n'));
+      const cli = formatCliInvocation();
+      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --mcp-only\`) then run \`${cli} doctor\` and reload the IDE.\n`));
     } else {
-      console.log(picocolors.cyan('\nRun `hypersabmemory doctor` to test the live MCP handshake.\n'));
+      console.log(picocolors.cyan(`\nRun \`${formatCliInvocation()} doctor\` to test the live MCP handshake.\n`));
     }
   });
 

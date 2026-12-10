@@ -15,8 +15,11 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { seedWorkspace, writeGenesisRecord } from '../memory/seeding.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
-import { McpAccessEngine } from '../harness/mcpAccess.js';
+import { McpAccessEngine, type McpHost } from '../harness/mcpAccess.js';
 import { canonicalPath, isPathContained, resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
+import { recordManagedFiles } from '../harness/managedFiles.js';
+import { mcpHostsForTargets, resolveSetupTargets, type SetupTarget } from '../harness/setupTargets.js';
+import { formatCliInvocation } from '../version.js';
 import { withFileLock } from '../memory/fileLock.js';
 
 const execFileAsync = promisify(execFile);
@@ -79,8 +82,18 @@ export interface SetupOutcome {
   createdFiles: string[];
   skippedTrackedFiles?: string[];
   mcpOnly?: boolean;
+  wiredHosts?: McpHost[];
+  selectedTargets?: SetupTarget[];
   genesisHash?: string;
   error?: string;
+}
+
+export interface ExecuteSetupOptions {
+  checkpoint?: boolean;
+  injectTracked?: boolean;
+  mcpOnly?: boolean;
+  targets?: string | SetupTarget[];
+  all?: boolean;
 }
 
 export class OneShotSetupEngine {
@@ -93,7 +106,7 @@ export class OneShotSetupEngine {
   /**
    * Executes the full one-shot setup sequence.
    */
-  public async executeSetup(options: { checkpoint?: boolean; injectTracked?: boolean; mcpOnly?: boolean } = {}): Promise<SetupOutcome> {
+  public async executeSetup(options: ExecuteSetupOptions = {}): Promise<SetupOutcome> {
     let createdFiles: string[] = [];
 
     try {
@@ -107,8 +120,14 @@ export class OneShotSetupEngine {
         return { success: false, createdFiles: [], error: 'Target workspace must be an existing directory.' };
       }
 
+      const resolved = resolveSetupTargets(this.targetDir, {
+        targets: options.targets,
+        all: options.all
+      });
+      const mcpHosts = mcpHostsForTargets(resolved.targets);
+
       const access = new McpAccessEngine(this.targetDir);
-      const connected = access.connect();
+      const connected = access.connect({ hosts: mcpHosts });
       createdFiles = createdFiles.concat(connected.written);
 
       // 0. Cold-start bootstrap: seed first-boot facts before the engine loads the store.
@@ -116,25 +135,23 @@ export class OneShotSetupEngine {
 
       const mcpOnly = options.mcpOnly === true;
 
-      // 1. Sync Universal IDE Adapters (preserving Git-tracked instruction files unless explicitly opted in)
+      // 1. Sync selected/detected IDE adapters (preserving Git-tracked instruction files unless explicitly opted in)
       const memory = new TemporalMemoryEngine(this.targetDir);
-      memory.remember(
-        'architecture',
-        mcpOnly
-          ? 'Initialized HyperSABMemory MCP-only setup.'
-          : 'Initialized HyperSABMemory one-shot setup with universal IDE adapters.',
-        [],
-        undefined,
-        { syncMemoryFile: !mcpOnly }
-      );
-
       const adapterResult = mcpOnly
         ? { createdFiles: [] as string[], skippedTrackedFiles: [] as string[] }
         : new UniversalAdaptersEngine(this.targetDir).syncAllAdapters({
             contextBlock: memory.getContextBlock(),
-            preserveTrackedFiles: options.injectTracked !== true
+            preserveTrackedFiles: options.injectTracked !== true,
+            ...(options.targets !== undefined ? { targets: options.targets } : {}),
+            ...(options.all === true ? { all: true } : {})
           });
       createdFiles = createdFiles.concat(adapterResult.createdFiles);
+
+      recordManagedFiles(
+        this.targetDir,
+        { created: connected.newlyCreated, modified: connected.modified },
+        { createStoreDir: true }
+      );
 
       const contained = await containStoreInGit(this.targetDir);
 
@@ -158,6 +175,8 @@ export class OneShotSetupEngine {
         createdFiles,
         skippedTrackedFiles: adapterResult.skippedTrackedFiles,
         ...(mcpOnly ? { mcpOnly: true } : {}),
+        wiredHosts: connected.hosts ?? mcpHosts,
+        selectedTargets: Array.from(resolved.targets),
         ...(genesisHash ? { genesisHash } : {})
       };
     } catch (err) {
@@ -196,30 +215,34 @@ export class OneShotSetupEngine {
  * partial createdFiles list instead of a generic "check logs" pointer.
  */
 export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = process.cwd()): void {
+  const cli = formatCliInvocation();
   if (outcome.success) {
-    console.log(picocolors.green('✔ Structural graph support ready (uses local graph inputs when present).'));
-    console.log(picocolors.green('✔ Temporal memory store initialized.'));
+    console.log(picocolors.green('[OK] Structural graph support ready (uses local graph inputs when present).'));
+    console.log(picocolors.green('[OK] Temporal memory store initialized.'));
     if (outcome.mcpOnly) {
-      console.log(picocolors.yellow('ℹ Skipped IDE instruction/rule adapters (--mcp-only).'));
+      console.log(picocolors.yellow('[i] Skipped IDE instruction/rule adapters (--mcp-only).'));
+    } else if (outcome.selectedTargets && outcome.selectedTargets.length > 0) {
+      console.log(picocolors.green(`[OK] Configured targets: ${outcome.selectedTargets.join(', ')}.`));
     } else {
-      console.log(picocolors.green('✔ Minimal-change rules installed (.agents/skills/hypersabmemory/SKILL.md).'));
+      console.log(picocolors.green('[OK] Minimal-change rules installed.'));
     }
     if (outcome.skippedTrackedFiles && outcome.skippedTrackedFiles.length > 0) {
       console.log(
         picocolors.yellow(
-          `ℹ Preserved ${outcome.skippedTrackedFiles.length} Git-tracked instruction file(s) without modification: ${outcome.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`
+          `[i] Preserved ${outcome.skippedTrackedFiles.length} Git-tracked instruction file(s) without modification: ${outcome.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`
         )
       );
     }
-    console.log(picocolors.cyan('ℹ Periodic auto-checkpoints are off by default; run `hypersabmemory watch` to enable them.'));
+    console.log(picocolors.cyan(`[i] Periodic auto-checkpoints are off by default; run \`${cli} watch\` to enable them.`));
     console.log(picocolors.yellow('Setup does not create Git commits unless run with --checkpoint.'));
     console.log(picocolors.yellow('Note: checkpoints stage all trackable changes at the repository root; review ignore rules for private/generated files.'));
-    console.log(picocolors.green('✔ Direct MCP access written (Cursor, Claude Code, VS Code).'));
-    console.log(picocolors.cyan('\nFlow: run `hypersabmemory doctor` → reload the IDE → enable the hypersabmemory MCP server → call hypersabmemory_get_context.'));
+    const hostSummary = outcome.wiredHosts && outcome.wiredHosts.length > 0 ? outcome.wiredHosts.join(', ') : 'mcp';
+    console.log(picocolors.green(`[OK] Direct MCP access written (${hostSummary}).`));
+    console.log(picocolors.cyan(`\nFlow: run \`${cli} doctor\` -> reload the IDE -> enable the hypersabmemory MCP server -> call hypersabmemory_get_context.`));
     return;
   }
 
-  console.log(picocolors.red(`✖ Setup failed: ${outcome.error ?? 'unknown error'}`));
+  console.log(picocolors.red(`[ERR] Setup failed: ${outcome.error ?? 'unknown error'}`));
   if (outcome.createdFiles.length > 0) {
     console.log(picocolors.yellow(`Partially created files before failure (${outcome.createdFiles.length}):`));
     for (const file of outcome.createdFiles) {

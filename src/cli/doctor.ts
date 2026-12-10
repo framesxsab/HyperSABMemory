@@ -12,6 +12,7 @@ import { LockAcquireError } from '../memory/fileLock.js';
 import { MemoryStoreIntegrityError, type MemoryRecord } from '../memory/sqliteStore.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { readActiveTasks } from './cliUtils.js';
+import { formatCliInvocation } from '../version.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -166,10 +167,11 @@ function checkMcpConfigs(cwd: string): DoctorCheck {
       detail: `${presentWithoutEntry.join(', ')} present without hypersabmemory — run connect or setup --mcp-only`
     };
   }
+  const cli = formatCliInvocation();
   return {
     name: 'mcp-configs',
     ok: true,
-    detail: 'none yet — run `npx hypersabmemory connect` or `npx hypersabmemory setup --mcp-only`'
+    detail: `none yet -- run \`${cli} connect\` or \`${cli} setup --mcp-only\``
   };
 }
 

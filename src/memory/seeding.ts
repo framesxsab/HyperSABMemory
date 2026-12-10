@@ -31,7 +31,7 @@ const CONTENT_CLIP = 240;
 
 function clip(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > CONTENT_CLIP ? `${flat.slice(0, CONTENT_CLIP)}…` : flat;
+  return flat.length > CONTENT_CLIP ? `${flat.slice(0, CONTENT_CLIP)}...` : flat;
 }
 
 function draft(id: string, category: SeedCategory, content: string): SeedDraft {
@@ -52,7 +52,7 @@ function readReadmeIntro(workspaceDir: string): string | null {
       .map((l) => l.trim())
       .find((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('<') && !l.startsWith('!['));
     const parts = [heading, body].filter((s): s is string => Boolean(s));
-    return parts.length > 0 ? clip(parts.join(' — ')) : null;
+    return parts.length > 0 ? clip(parts.join(' -- ')) : null;
   }
   return null;
 }
@@ -76,7 +76,7 @@ function readPackageFacts(workspaceDir: string): { project: string | null; stack
         : 'JavaScript';
     const moduleKind = pkg.type === 'module' ? 'ESM' : 'CommonJS';
     const kind = pkg.bin ? ' CLI' : '';
-    const project = pkg.name ? clip([pkg.name, pkg.description].filter(Boolean).join(' — ')) : null;
+    const project = pkg.name ? clip([pkg.name, pkg.description].filter(Boolean).join(' -- ')) : null;
     return { project, stack: `${language} ${moduleKind}${kind}, ${depCount} runtime deps` };
   } catch {
     return { project: null, stack: null };
