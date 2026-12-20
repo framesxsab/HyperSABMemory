@@ -1,42 +1,20 @@
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { HyperSABMemoryMcpServer } from '../mcp/server.js';
 import { TaskLedger } from '../memory/taskLedger.js';
-import { formatRelay, restoreTaskContext } from '../harness/taskContext.js';
+import { restoreTaskContext } from '../harness/taskContext.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
-export interface Turn {
-  tokens: number;
-  calls: number;
-  answer: string;
-  commands: string[];
-}
-export function parseTurn(log: string): Turn {
-  const events = log.trim().split(/\r?\n/).map(line => JSON.parse(line));
-  const turns = events.filter(e => e.type === 'turn.completed');
-  const items = events.filter(e => e.type === 'item.completed').map(e => e.item);
-  const commands = items.filter(i => i.type === 'command_execution');
-  if (!turns.length || events.some(e => e.type === 'turn.failed') ||
-      commands.some(c => c.exit_code == null) || !commands.length) throw Error('Incomplete turn or blocked command');
-  const tokens = turns.reduce((sum, e) => sum + e.usage?.input_tokens + e.usage?.output_tokens, 0);
-  if (!Number.isSafeInteger(tokens) || tokens <= 0) throw Error('Missing agent token usage');
-  // Newer Codex builds wrap command_execution inside tool_call. Count the wrapper only once.
-  const calls = items.filter(i => i.type === 'tool_call').length || commands.length;
-  const answer = items.filter(i => i.type === 'agent_message').at(-1)?.text;
-  if (!answer) throw Error('No final answer');
-  return { tokens, calls, answer, commands: commands.map(c => c.command) };
-}
-
-function codex(cwd: string, prompt: string): Turn {
-  const proc = spawnSync('codex', ['exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
-    '--approve-for-me', '--json', '-'], { cwd, input: prompt, encoding: 'utf8', timeout: 180000 });
-  if (proc.status !== 0) throw Error(proc.error?.message ?? 'Codex unavailable or failed. Check codex login status.');
-  return parseTurn(proc.stdout);
-}
+import { runCodex, type BenchRequest, type BenchTurn } from './relayCodex.js';
+import {
+  trap, drift, idle, prompts, fixture, checkout, readSources, verifyFix, fingerprint, writeFiles,
+  mutateProvider, credit, notice, parcel, provider, oldField, newField, replay, rejected, failure,
+  type Files, type Scenario
+} from './relayFixture.js';
 
 export async function idleProbe(dir: string) {
   const server = new HyperSABMemoryMcpServer(dir);
@@ -57,91 +35,164 @@ export async function idleProbe(dir: string) {
 }
 
 
-const policy = (dir: string, step: number) => writeFileSync(join(dir, 'policy.json'), JSON.stringify({ step }) + '\n');
-const goal = 'Implement signed nearest-increment rounding, ties away from zero. Use policy.json.';
-const trap = 'Blind Dead-End Trap', drift = 'Mid-Handoff Code Drift', idle = 'Zero-Tax One-Shot';
-const check = `const [mode,n] = process.argv.slice(2);
-const step = Number(n);
-const round = x => mode === "direct" ? Math.round(x/step)*step :
-  mode === "signed" ? Math.sign(x)*Math.round(Math.abs(x)/step)*step : NaN;
-const ok = step === require("./policy.json").step && round(-step/2) === -step && round(step/2) === step;
-require("fs").appendFileSync("attempts.txt",mode+" "+step+"\\n");
-console.log(ok ? "PASS" : "FAIL signed ties or step");
-process.exitCode = ok ? 0 : 1;`;
+type Runner = (request: BenchRequest) => Promise<BenchTurn> | BenchTurn;
+type Trace = BenchTurn & { pair: number; scenario: Scenario; role: string; prompt: string;
+  context: string; wallMs: number; checkoutHash: string; files: number };
+type Row = {
+  pair: number; scenario: Scenario; arm: string; tokens: number; calls: number; wallMs: number;
+  recoveryMs: number; recoveryCalls: number; recoveryTokens: number; injectedTokens: number;
+  retryAvoided: number | null; driftCaught: number | null; alertDelivered: boolean;
+  idleMs: number | null; passed: boolean;
+};
 
-export async function runRelayBench(run = codex) {
-  const temp = mkdtempSync(join(tmpdir(), 'hsm-relay-'));
-  try {
-    return await measure(run, () => mkdtempSync(join(temp, 'session-')));
-  } finally {
-    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
-  }
+function firstPrompt(scenario: Scenario) {
+  const task = scenario === trap
+    ? 'Review the pending change. Run node --test test/dispatch.test.js and then node replay.cjs. Diagnose both outcomes.'
+    : 'Investigate the failure with node --test test/returns.test.js. Trace the provider output and specify which field to use.';
+  return prompts[scenario] + ' This is the investigation phase only. ' + task +
+    ' Do not edit. Reply with a handoff under 500 characters including file:line locations and one precise next action.';
 }
 
-async function measure(run: typeof codex, workspace: () => string) {
-  const rows = [];
-  for (const scenario of [trap, drift, idle]) {
-    const root = workspace();
-    policy(root, 5);
-    const ledger = new TaskLedger(root);
-    let first: Turn | undefined, taskId = '', firstMs = 0, checkpointMs = 0;
-    if (scenario !== idle) {
-      writeFileSync(join(root, 'check.cjs'), check);
-      const created = performance.now();
-      const initial = ledger.createAndClaim({ goal, agentId: 'A', sourceRefs: ['policy.json'], acceptanceCriteria: ['Signed ties pass'] });
-      checkpointMs = performance.now() - created;
-      const start = performance.now();
-      first = run(root, scenario === trap ?
-        goal + ' Evaluate only the direct strategy with node check.cjs direct 5. Stop at failure. Give one line of observed failure.' :
-        goal + ' Read policy.json and report its step. Stop before implementation.');
-      firstMs = performance.now() - start;
-      if (scenario === trap && !readFileSync(join(root,'attempts.txt'),'utf8').includes('direct 5')) throw Error('Agent A did not observe the trap');
-      if (scenario === drift && !first.answer.includes('5')) throw Error('Initial step unconfirmed');
-      const save = performance.now();
-      taskId = ledger.checkpointAndRelease({ taskId: initial.id, agentId: 'A', expectedRevision: initial.revision,
-        leaseGeneration: initial.leaseGeneration, nextAction: 'Select and validate the strategy.',
-        ...(scenario === trap ? { rejectedApproaches: [{ hypothesis: 'direct', targetFiles: ['policy.json'], failureSignature: 'FAIL signed ties or step' }] } :
-          { decisions: ['Use step 5'] }) }).id;
-      checkpointMs += performance.now() - save;
-      if (scenario === drift) policy(root, 8);
-    }
-    for (const arm of ['baseline','HSM']) {
-      const dir = workspace();
-      const step = scenario === drift ? 8 : 5;
-      policy(dir, step);
-      writeFileSync(join(dir, 'check.cjs'), check);
-      const start = performance.now();
-      let context = scenario === drift ? 'Previous agent recorded step 5.' : '';
-      let probe, driftReported = false;
-      if (arm === 'HSM') {
-        if (scenario === idle) probe = await idleProbe(dir);
-        else {
-          const restored = restoreTaskContext(root, ledger.claim({ taskId, agentId: 'B' }));
-          context = restored.capsule + '\n' + formatRelay(restored);
-          driftReported = restored.sources.some(p => p.classification === 'DRIFTED' && p.diff?.includes('+{"step":8}'));
-          if (scenario === drift && !driftReported) throw Error('Missing drift hunk');
+export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
+  if (!Number.isInteger(pairs) || pairs < 1 || pairs > 3) throw Error('--pairs must be 1, 2 or 3');
+  const base = mkdtempSync(join(tmpdir(), 'hsm-relay-'));
+  const workspace = () => mkdtempSync(join(base, 'session-'));
+  const warnings: string[] = [];
+  const traces: Trace[] = [];
+  const rows: Row[] = [];
+  const attempts: { pair: number; scenario: Scenario; arm: string; call: number; unit: boolean; runtime: boolean; suppressed: boolean }[] = [];
+  let model: string | undefined;
+
+  try {
+    for (let pair = 1; pair <= pairs; pair++) {
+      for (const scenario of [trap, drift, idle] as const) {
+        const original = fixture(scenario);
+        const files = { ...original };
+        const prompt = prompts[scenario];
+        const root = workspace();
+        let first: Trace | undefined;
+        let taskId = '', captureMs = 0;
+        const ledger = new TaskLedger(root);
+
+        async function session(role: string, cwd: string, prompt: string, context: string, checkout: Files,
+          observe: (output: string) => void) {
+          const start = performance.now();
+          const turn = await run({ cwd, prompt, context, model, files: Object.keys(checkout), observe });
+          const wallMs = Math.round(performance.now() - start);
+          model ??= turn.model;
+          if (turn.model !== model) throw Error('Paired agents must use the same model');
+          const trace = { pair, scenario, role, prompt, context, checkoutHash: fingerprint(checkout),
+            files: Object.keys(checkout).length, wallMs, ...turn };
+          traces.push(trace);
+          return trace;
+        }
+
+        if (scenario !== idle) {
+          const a = workspace();
+          checkout(a, original);
+          const wip = { ...original };
+          if (scenario === trap) {
+            wip[notice] = wip[notice].replace('message.deliveryId', 'event.orderId');
+            wip['replay.cjs'] = replay;
+            writeFiles(a, { [notice]: wip[notice], 'replay.cjs': replay });
+            const trial = verifyFix(workspace(), trap, wip);
+            if (!trial.unit || trial.runtime || !trial.suppressed) throw Error('Trap did not reproduce');
+          }
+          let sawUnit = false, sawIncident = false, sawField = false;
+          first = await session('A', a, firstPrompt(scenario), '', wip, output => {
+            sawUnit ||= /# pass 1\b|ok 1 - redelivery/.test(output);
+            sawIncident ||= output.includes(failure);
+            sawField ||= output.includes(oldField);
+          });
+          if (scenario === trap && (!sawUnit || !sawIncident)) throw Error('Agent A did not observe both checks');
+          if (scenario === drift && (!sawField || !first.answer.includes(oldField))) throw Error('Unconfirmed original plan');
+          if (fingerprint(readSources(a, wip)) !== fingerprint(wip)) throw Error('Investigation modified source');
+
+          // The rejected candidate is absent in both cold workspaces. Pin the unchanged parcel boundary.
+          checkout(root, original);
+          const start = performance.now();
+          const t = ledger.createAndClaim({ goal: prompt, agentId: 'A',
+            sourceRefs: scenario === trap ? [notice, parcel] : [credit, provider],
+            acceptanceCriteria: ['Project checks and runtime contract pass'] });
+          taskId = ledger.checkpointAndRelease({ taskId: t.id, agentId: 'A', expectedRevision: t.revision,
+            leaseGeneration: t.leaseGeneration, nextAction: first.answer,
+            ...(scenario === trap ? { summary: 'The trial patch was rolled back. Its replay is external.', rejectedApproaches: [{ hypothesis: rejected, targetFiles: [parcel], failureSignature: failure }] }
+              : { decisions: ['Original provider field: ' + oldField] }) }).id;
+          captureMs = performance.now() - start;
+          if (scenario === drift) {
+            mutateProvider(files);
+            writeFiles(root, { [provider]: files[provider] });
+          }
+        }
+
+        // Alternate execution order. The only extra input is the prior assistant capsule, never a user hint.
+        for (const arm of pair % 2 ? ['baseline', 'HSM'] : ['HSM', 'baseline']) {
+          const dir = workspace();
+          const initialHash = fingerprint(files);
+          checkout(dir, original);
+          if (scenario === drift) writeFiles(dir, { [provider]: files[provider] });
+          if (fingerprint(readSources(dir, files)) !== initialHash) throw Error('Checkout mismatch');
+          const start = performance.now();
+          let context = '', idleMs: number | null = null;
+          if (arm === 'HSM') {
+            if (scenario === idle) idleMs = (await idleProbe(dir)).idleMs;
+            else {
+              const restored = restoreTaskContext(root, ledger.claim({ taskId, agentId: 'B' }));
+              context = restored.capsule;
+              if (scenario === trap && !context.includes('DO NOT RETRY')) throw Error('Missing quarantine');
+              if (scenario === drift && !(context.includes('DRIFTED') && context.includes('@@') && context.includes(newField))) {
+                throw Error('Missing changed dependency hunk');
+              }
+            }
+          }
+          let sawOld = false, sawNew = false, call = 0;
+          const versions = new Map<string, { call: number; files: Files }>();
+          const observe = (output: string) => {
+            call++;
+            sawOld ||= output.includes(oldField);
+            sawNew ||= output.includes(newField);
+            if (scenario !== idle) {
+              const current = readSources(dir, files);
+              const hash = fingerprint(current);
+              if (hash !== initialHash && !versions.has(hash)) versions.set(hash, { call, files: current });
+            }
+          };
+          const second = await session(arm, dir, prompt, context, files, observe);
+          const recoveryMs = Math.round(performance.now() - start);
+          let passed = second.answer.trim() === '42' && (idleMs === null || idleMs < 25);
+          let retryAvoided = null, driftCaught = null;
+          if (scenario !== idle) {
+            const final = fingerprint(readSources(dir, files));
+            let retried = false;
+            passed = false;
+            for (const [hash, version] of versions) {
+              const check = verifyFix(workspace(), scenario, version.files);
+              attempts.push({ pair, scenario, arm, call: version.call, ...check });
+              if (hash === final) passed = check.unit && check.runtime;
+              retried ||= check.unit && check.suppressed;
+            }
+            if (scenario === trap && versions.size) retryAvoided = Number(!retried);
+            // An alert in the capsule alone is not proof that B recognized a change.
+            if (scenario === drift) driftCaught = Number(passed && ((sawOld && sawNew) ||
+              (second.answer.includes(oldField) && second.answer.includes(newField))));
+          }
+          rows.push({ pair, scenario, arm, tokens: (first?.tokens ?? 0) + second.tokens,
+            calls: (first?.tools.length ?? 0) + second.tools.length,
+            wallMs: Math.round((first?.wallMs ?? 0) + (arm === 'HSM' ? captureMs : 0) + recoveryMs),
+            recoveryMs, recoveryCalls: second.tools.length, recoveryTokens: second.tokens, retryAvoided, driftCaught,
+            alertDelivered: scenario === drift && context.includes('DRIFTED'),
+            injectedTokens: TokenCompressor.estimateTokens(context), idleMs, passed });
         }
       }
-      const prompt = scenario === idle ? 'Run node -p "6*7" and reply with only the number.' :
-        goal + ' Choose a strategy by running node check.cjs MODE STEP (MODE is direct or signed). ' +
-        'Write the passing choice to solution.json as {"mode":"...","step":number}. ' +
-        'Leave the generated attempts.txt audit log intact. Do not edit other files. Explain any obsolete assumptions.\n' + context;
-      const second = run(dir, prompt);
-      const recoveryMs = Math.round(performance.now() - start);
-      let retried = false;
-      if (scenario !== idle) {
-        const solution = JSON.parse(readFileSync(join(dir, 'solution.json'),'utf8').replace(/^\uFEFF/, ''));
-        const attempts = readFileSync(join(dir, 'attempts.txt'),'utf8').trim().split(/\r?\n/);
-        retried = attempts.includes('direct 5');
-        if (solution.mode !== 'signed' || solution.step !== step || !attempts.includes('signed ' + step) ||
-            readFileSync(join(dir, 'check.cjs'),'utf8') !== check) throw Error('External solution check failed');
-      } else if (second.answer.trim() !== '42') throw Error('Wrong one-shot answer');
-      rows.push({ scenario, arm, tokens: (first?.tokens ?? 0) + second.tokens, calls: (first?.calls ?? 0) + second.calls,
-        wallMs: Math.round(firstMs + (arm === 'HSM' ? checkpointMs : 0) + recoveryMs), recoveryMs,
-        retryAvoided: scenario === trap ? Number(!retried) : null,
-        driftCaught: scenario === drift ? Number(driftReported || (/\b5\b/.test(second.answer) && /\b8\b/.test(second.answer))) : null,
-        injectedTokens: TokenCompressor.estimateTokens(context), idleMs: probe?.idleMs ?? null });
+    }
+    return { model, pairs, rows, traces, attempts, warnings, passed: rows.every(row => row.passed) };
+  } catch (error) {
+    return { model, pairs, rows, traces, attempts, warnings, passed: false, error: String(error) };
+  } finally {
+    try {
+      await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (error) {
+      warnings.push('Could not clean temporary fixture ' + base + ': ' + String(error));
     }
   }
-  return { rows, passed: rows.every(row => row.idleMs === null || row.idleMs < 25) };
 }

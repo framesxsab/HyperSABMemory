@@ -5,7 +5,7 @@
  * Command Line Interface for initialization, real-time watcher, auto-commits, and MCP server.
  */
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import picocolors from 'picocolors';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -517,12 +517,21 @@ registerTaskCommands(program);
 
 program.command('bench')
   .description('Run paired synthetic Codex sessions (uses your Codex account and quota)')
-  .option('--json', 'Emit the full scorecard as JSON')
+  .addOption(new Option('--pairs <n>', 'Run paired trials per scenario').choices(['1', '2', '3']).default('1'))
+  .option('--json', 'Emit the full scorecard and per-response tool traces as JSON')
   .action(async options => {
     const { runRelayBench } = await import('../eval/relayBench.js');
-    const report = await runRelayBench();
+    const report = await runRelayBench(undefined, Number(options.pairs));
     if (options.json) console.log(JSON.stringify(report, null, 2));
-    else console.table(report.rows);
+    else {
+      console.table(report.rows.map(r => ({
+        pair: r.pair, scenario: r.scenario, arm: r.arm, calls: r.calls, 'B calls': r.recoveryCalls,
+        seconds: (r.wallMs / 1000).toFixed(2), tokens: r.tokens, result: r.passed ? 'PASS' : 'FAIL',
+        'retry avoided': r.retryAvoided ?? '-', drift: r.driftCaught ?? '-', 'idle ms': r.idleMs ?? '-'
+      })));
+      for (const warning of report.warnings) console.warn(warning);
+      if ('error' in report) console.error(report.error);
+    }
     if (!report.passed) process.exitCode = 1;
   });
 

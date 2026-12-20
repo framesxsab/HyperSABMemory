@@ -140,7 +140,7 @@ The live dashboard binds strictly to `127.0.0.1`. Checkpoints stay **local** —
 
 ## Local benchmarks
 
-On the validation branch, `hypersabmemory bench` runs a blind retry, a changed policy, and an idle MCP request in paired Codex sessions. Use `--json` for machine-readable scores. This command uses your signed-in Codex account and quota. See the [relay workflow and measurement definitions](docs/WORKFLOWS.md#agent-relay).
+`hypersabmemory bench --pairs 2 --json` compares cold Codex sessions on a shipment retry, a changed payment provider and an unrelated one-shot request. It uses your signed-in Codex account and quota. Omit `--json` for a terminal scorecard. See [measurement definitions and trace limits](docs/WORKFLOWS.md#reproduce-the-relay-benchmark).
 
 Deterministic fixture recall (`npm run eval`) and synthetic repository baseline latency (`npm run eval:baseline`) run in CI:
 

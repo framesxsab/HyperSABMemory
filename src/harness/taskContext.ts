@@ -50,29 +50,72 @@ function items(values: string[]): string {
   return values.map(text).join('; ') || '(none recorded)';
 }
 
-function references(values: TaskSource[]): string {
-  return values.map((source) => `${text(source.path)}#${source.sha256 ? source.sha256.slice(0, 8) : 'unverified'}`).join('; ') || '(none recorded)';
+function references(values: Array<TaskSource & Partial<TaskSourceInspection>>, anchors?: Map<string, Anchor>): string {
+  return values.map(source => {
+    const status = source.classification ? source.classification + ' ' : '';
+    const line = source.classification === 'VERIFIED' ? anchors?.get(source.path)?.line :
+      Number(source.diff?.match(/^@@ -[0-9,]+ \+(\d+)/)?.[1]);
+    const hash = source.sha256 ? source.sha256.slice(0, 8) : 'unverified';
+    return status + text(source.path) + (line ? ':' + line : '') + '#' + hash;
+  }).join('; ') || '(none recorded)';
+}
+
+interface Anchor { line: number; excerpt?: string }
+
+function recordedLine(source: TaskSourceContentInspection, notes: string, root: string, quote: boolean): Anchor | undefined {
+  if (!source.snapshot || !source.safeText || source.isProtectedMemoryFile) return;
+  const lines = source.safeText.split(/\r?\n/);
+  const marker = source.path + ':';
+  const position = notes.indexOf(marker);
+  if (position >= 0 && (position === 0 || !/[\w./-]/.test(notes[position - 1]))) {
+    const line = Number(notes.slice(position + marker.length).match(/^(\d+)\b/)?.[1]);
+    if (line > 0 && line <= lines.length) {
+      const value = lines[line - 1].trim();
+      // Quote only explicit locations, after rechecking today's ignore rules and snapshot policy.
+      if (quote && value && value.length <= 140 && baseline(root, source)) return { line, excerpt: value };
+      return { line };
+    }
+  }
+  const declaration = lines.findIndex(line => /^(?:export |module\.exports|exports\.|function |class |def )/.test(line));
+  return declaration >= 0 ? { line: declaration + 1 } : undefined;
 }
 
 /** Render all accepted state without clipping facts. The ledger enforces the 600-token bound before saving. */
-export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ?? []): string {
+export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ?? [],
+  pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> }): string {
   const lines = [
     `Task ${task.id} r${task.revision} [${task.state}]${task.owner ? ` owner:${text(task.owner)}` : ''}`,
     `Goal: ${text(task.goal)}`,
-    `Constraints: ${items(task.constraints)}`,
+    ...(task.constraints.length ? [`Constraints: ${items(task.constraints)}`] : []),
     `Acceptance: ${items(task.acceptanceCriteria)}`,
-    `Source refs (re-read before acting): ${references(task.sourceRefs)}`
+    `Source refs: ${references(pins?.sources ?? task.sourceRefs, pins?.anchors)}`
   ];
-  for (const q of active) lines.push('DO NOT RETRY: ' + text(q.hypothesis) + ' — ' + text(q.failureSignature));
+  for (const q of active) lines.push('DO NOT RETRY: ' + text(q.hypothesis) + ' [' + text(q.failureSignature) + ']');
   if (task.summary) lines.push(`Progress (reported): ${text(task.summary)}`);
   const decisions = task.decisions.filter(d => !task.supersededDecisions?.includes(d));
   if (decisions.length) lines.push(`Decisions (reported/unverified): ${items(decisions)}`);
   if (task.completedWork.length) lines.push(`Done (reported): ${items(task.completedWork)}`);
-  if (task.evidenceRefs.length) lines.push(`Evidence refs: ${references(task.evidenceRefs)}`);
+  if (task.evidenceRefs.length) lines.push(`Evidence refs: ${references(pins?.evidence ?? task.evidenceRefs, pins?.anchors)}`);
   if (task.checks.length) lines.push(`Checks (agent-reported): ${items(task.checks)}`);
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
-  lines.push(`Next action: ${text(task.nextAction) || '(not recorded)'}`);
+  const drifted = pins?.sources.some(s => s.classification === 'DRIFTED');
+  lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(task.nextAction) || '(not recorded)'));
+  const base = lines.join('\n');
+  if (!pins) return base;
+  // Never evict required facts to make room for derived status or a partial hunk.
+  if (TokenCompressor.estimateTokens(base) > TASK_CAPSULE_TOKEN_BUDGET) return renderTaskCapsule(task, active);
+  for (const pin of [...pins.sources, ...pins.evidence]) {
+    if (pin.classification !== 'DRIFTED' || !pin.diff) continue;
+    const hunk = text(pin.path) + '\n' + pin.diff;
+    if (TokenCompressor.estimateTokens([...lines, hunk].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) lines.push(hunk);
+  }
+  for (const pin of pins.sources) {
+    const anchor = pins.anchors.get(pin.path);
+    if (pin.classification !== 'VERIFIED' || !anchor?.excerpt) continue;
+    const excerpt = text(pin.path) + ':' + anchor.line + ' = ' + JSON.stringify(anchor.excerpt);
+    if (TokenCompressor.estimateTokens([...lines, excerpt].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) lines.push(excerpt);
+  }
   return lines.join('\n');
 }
 
@@ -140,18 +183,19 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   const started = performance.now();
   const quarantines = quarantineState(workspaceDir, task);
   const active = quarantines.filter(q => q.status === 'ACTIVE');
-  const capsule = renderTaskCapsule(task, active);
-  const estimatedTokens = TokenCompressor.estimateTokens(capsule);
-  if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);
-
+  const anchors = new Map<string, Anchor>();
+  const showDetails = typeof options !== 'object' || options.includeDiff !== false;
+  const notes = [task.nextAction, task.summary, ...task.decisions, ...task.checks].join('\n');
   const cold = new Map<string, number>();
   const current = (s: TaskSourceContentInspection) => {
     if (!s.isProtectedMemoryFile) cold.set(s.path, TokenCompressor.estimateTokens(s.safeText ?? ''));
+    const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2 && !task.supersededPaths?.includes(s.path));
+    if (anchor) anchors.set(s.path, anchor);
     onContent?.(s);
   };
   const historicalLinks = new Map<string, string>();
   const drift = (s: TaskSourceContentInspection) => {
-    const showDiff = (typeof options !== 'object' || options.includeDiff !== false) && !task.supersededPaths?.includes(s.path);
+    const showDiff = showDetails && !task.supersededPaths?.includes(s.path);
     const checkLinks = task.decisions.length && /\.md$/i.test(s.path);
     if (!showDiff && !checkLinks) return;
     const raw = baseline(workspaceDir, s);
@@ -218,6 +262,9 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
       pin.status === 'current' ? 'VERIFIED' : 'DRIFTED';
     if (pin.classification !== 'VERIFIED') cold.delete(pin.path);
   }
+  const capsule = renderTaskCapsule(task, active, { sources, evidence, anchors });
+  const estimatedTokens = TokenCompressor.estimateTokens(capsule);
+  if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);
   const decisionPins = task.decisions.map(decision => {
     const link = decisionEvidence.find(e => e.decision === decision);
     const path = historicalLinks.get(decision) ?? link?.sourcePath;

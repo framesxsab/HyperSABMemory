@@ -3,7 +3,7 @@ import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
-import { snapshot, type Quarantine, type Rejection, type RelayEvent } from '../harness/relay.js';
+import { snapshotPins, type Quarantine, type Rejection, type RelayEvent } from '../harness/relay.js';
 import { captureTaskSourceContents, type TaskSource } from '../harness/taskSources.js';
 import { renderTaskCapsule } from '../harness/taskContext.js';
 
@@ -193,7 +193,7 @@ export class TaskLedger {
     try {
       const pins = captureTaskSourceContents(this.workspaceDir, list);
       if (pins.length) this.safeStorage(true);
-      return pins.map(pin => snapshot(this.workspaceDir, pin));
+      return snapshotPins(this.workspaceDir, pins);
     } catch (error) {
       throw new TaskError('INVALID_SOURCE_PATH', error instanceof Error ? error.message : 'Invalid source path.');
     }

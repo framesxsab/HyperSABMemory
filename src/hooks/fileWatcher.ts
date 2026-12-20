@@ -11,6 +11,7 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { formatFileEventFact } from '../memory/contextBlock.js';
 import { ContextHarness, HarnessState } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from './autoCommit.js';
+import { defaultIgnoredPath } from '../harness/safeWorkspaceSource.js';
 
 export interface FileWatcherOptions {
   workspaceDir?: string;
@@ -44,37 +45,14 @@ export class FileWatcherHook {
   }
 
   /**
-   * Matches a normalized (forward-slash) path against an ignore glob such as node_modules under any directory.
-   */
-  private matchesGlob(normalized: string, pattern: string): boolean {
-    const core = pattern.replace(/^\*\*\//, '').replace(/\/\*\*$/, '');
-    return normalized.includes(`/${core}/`) || normalized.endsWith(`/${core}`);
-  }
-
-  /**
    * Starts watching workspace for file changes.
    */
   public start(): void {
-    const defaultIgnored = [
-      '**/node_modules/**',
-      '**/.scratch-sprint2-package/**',
-      '**/.git/**',
-      '**/dist/**',
-      '**/.hypersabmemory/**',
-      '**/Memory.md',
-      '**/.venv/**',
-      '**/target/**',
-      '**/build/**',
-      '**/out/**',
-      '**/coverage/**',
-      '**/vendor/**'
-    ];
-
     this.watcher = chokidar.watch(this.workspaceDir, {
       // Function matcher normalizes Windows backslashes so ignore globs actually match.
       ignored: (filePath: string) => {
         const normalized = filePath.split(path.sep).join('/');
-        if (defaultIgnored.some((pattern) => this.matchesGlob(normalized, pattern))) return true;
+        if (defaultIgnoredPath(normalized)) return true;
         return (this.options.ignoredPatterns ?? []).some((pattern) =>
           typeof pattern === 'string' ? normalized.includes(pattern) : pattern.test(normalized)
         );

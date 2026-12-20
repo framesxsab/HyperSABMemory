@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { TaskLedger } from '../src/memory/taskLedger.js';
@@ -8,7 +8,7 @@ import { restoreTaskContext } from '../src/harness/taskContext.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
-import { parseTurn, runRelayBench } from '../src/eval/relayBench.js';
+import { gzipSync } from 'node:zlib';
 import { receipt } from '../src/harness/relay.js';
 
 const dirs: string[] = [];
@@ -128,30 +128,105 @@ it('relays A to B via MCP, CLI, and live dashboard without exposing source text 
   } finally { server.stop(); }
 },30000);
 
-it('counts total input plus output once and refuses missing usage', () => {
-  const log = [{ type:'item.completed',item:{type:'command_execution',exit_code:0,command:'node'} },
-    {type:'item.completed',item:{type:'agent_message',text:'done'}},
-    {type:'turn.completed',usage:{input_tokens:100,cached_input_tokens:50,output_tokens:9}}];
-  expect(parseTurn(log.map(e=>JSON.stringify(e)).join('\n'))).toMatchObject({tokens:109,calls:1});
-  expect(() => parseTurn(log.slice(0,2).map(e=>JSON.stringify(e)).join('\n'))).toThrow();
+it('shows precise active and changed locations, signed failure and only the first moved hunk', () => {
+  const { root, save, ledger, input } = fixture();
+  save('strategy.ts', 'export function apply() {\n  return 5\n}\n');
+  const t = ledger.checkpoint({ ...input, sourcePaths: ['strategy.ts','policy.ts'], nextAction: 'Update strategy.ts:2' });
+  save('policy.ts', 'start\nnew\nend\nextra\n');
+  const c = restoreTaskContext(root,t);
+  expect(c.capsule).toContain('VERIFIED strategy.ts:2#');
+  expect(c.capsule).toContain('strategy.ts:2 = "return 5"');
+  expect(c.capsule).toContain('DRIFTED policy.ts:2#');
+  expect(c.capsule).toContain('DO NOT RETRY: direct rounding [negative tie failed]');
+  expect(c.capsule).toContain('-old\n+new');
+  expect(c.capsule).not.toContain('+extra');
+  expect(c.capsule).not.toContain('re-read before acting');
+  expect(c.estimatedTokens).toBe(TokenCompressor.estimateTokens(c.capsule));
+  expect(c.receipt.capsuleTokens).toBe(c.estimatedTokens);
 });
 
-it('pairs all scenarios, keeps the blind baseline clean and exercises real idle MCP', async () => {
-  const prompts:string[] = [];
-  const report = await runRelayBench((cwd,prompt) => {
-    prompts.push(prompt);
-    const {step} = JSON.parse(readFileSync(join(cwd,'policy.json'),'utf8'));
-    if (prompt.includes('direct 5')) appendFileSync(join(cwd,'attempts.txt'),'direct 5\n');
-    if (prompt.includes('solution.json')) {
-      appendFileSync(join(cwd,'attempts.txt'),'signed '+step+'\n');
-      writeFileSync(join(cwd,'solution.json'),JSON.stringify({mode:'signed',step}));
-    }
-    return { answer:prompt.includes('6*7') ? '42' : 'FAIL 5 8',commands:['node'],calls:1,tokens:100 };
-  });
-  expect(prompts[1]).not.toContain('FAIL');
-  expect(prompts[2]).toContain('DO NOT RETRY');
-  expect(prompts[5]).toContain('+{"step":8}');
-  expect(report.rows.map(row=>row.tokens)).toEqual([200,200,200,200,100,100]);
-  expect(report.rows[5].injectedTokens).toBe(0);
-  expect(report.passed).toBe(true);
+it('preserves facts and criteria when the hunk does not fit the capsule', () => {
+  const { root, task, save } = fixture();
+  const heavy = { ...task, summary: 'x'.repeat(2010) };
+  save('policy.ts', 'x'.repeat(3000));
+  const ctx = restoreTaskContext(root, heavy);
+  expect(ctx.capsule).toContain(heavy.summary);
+  expect(ctx.capsule).toContain('ties pass');
+  expect(ctx.estimatedTokens).toBeLessThanOrEqual(600);
+  expect(ctx.sources[0].diff).toBeDefined();
+  expect(ctx.capsule).not.toContain('@@');
+});
+
+it('never writes compressed secrets from sources, evidence, quarantine targets, or aliases', () => {
+  const { root, ledger, save, input } = fixture();
+  for (const dir of ['.ssh','keys','credentials','tokens','node_modules','vendor','build']) mkdirSync(join(root,dir));
+  const denied = ['.envrc','.ENV.staging','.environment','keys/public.txt','firebase-credentials.json',
+    'tokens/list.json','credentials/db.json','auth.token','id_ed25519','.ssh/host','cert.pfx','deploy.key','secrets.yml','id_rsa.pub','myTokenStore.js','backup.env.prod','credentialsBackup.json',
+    'service-account.json','node_modules/pkg.js','vendor/lib.js','build/output.js','.npmrc','client.pem','apikey.json'];
+  denied.forEach((file,i) => save(file,'value_' + i));
+  linkSync(join(root,'.envrc'), join(root,'alias.txt'));
+  save('ordinary.json','{"access_token":"sample_credential"}');
+  save('note.md','-----BEGIN OPENSSH PRIVATE KEY-----\nfake');
+  save('connection.txt','https://name:example@localhost');
+  save('header.txt','Authorization: Bearer this-is-a-fixture');
+  save('deploy.json','{"credentials": "example-only"}');
+  save('config.ts','AWS_SECRET_ACCESS_KEY=sample_value');
+  save('refresh.txt','GITHUB_TOKEN=sample_value');
+  save('monkey.ts','export const sample = true;');
+  const t = ledger.checkpoint({ ...input, sourcePaths: denied.concat('alias.txt','ordinary.json'),
+    evidencePaths: ['note.md','connection.txt','deploy.json','config.ts','refresh.txt'], rejectedApproaches: [{...input.rejectedApproaches[0], targetFiles:['header.txt']}] });
+  const allowed = ledger.create({goal:'read source',acceptanceCriteria:['available'],sourceRefs:['monkey.ts']});
+  expect(allowed.sourceRefs[0].snapshot).toBe(allowed.sourceRefs[0].sha256);
+  for (const pin of [...t.sourceRefs, ...t.evidenceRefs, ...t.quarantines![0].pinnedHashes]) {
+    expect(pin.sha256).toHaveLength(64);
+    expect(pin.snapshot, pin.path).toBeUndefined();
+    expect(existsSync(join(root,'.hypersabmemory','pin-' + pin.sha256 + '.gz')), pin.path).toBe(false);
+  }
+});
+
+it.each([false,true])('respects nested gitignore, exceptions and later changes (repository %s)', repo => {
+  const { root, ledger, save, input } = fixture();
+  const git = (...args: string[]) => execFileSync('git', args, { cwd:root, stdio:'pipe' });
+  if (repo) git('init','-q');
+  mkdirSync(join(root,'nested'));
+  save('nested/.gitignore','*.json\n!ok.json\n');
+  save('nested/no.json','hidden');
+  save('nested/ok.json','visible');
+  save('space file.txt','sensitive');
+  save('.gitignore','space file.txt\n');
+  if (repo) {
+    git('add','-f','nested/no.json');
+    save('.git/info/exclude','internal.txt\n');
+    save('internal.txt','excluded');
+  }
+  const t = ledger.checkpoint({ ...input, nextAction:'Inspect nested/ok.json:1', sourcePaths:['nested/ok.json','nested/no.json','space file.txt',...(repo ? ['internal.txt'] : [])] });
+  expect(t.sourceRefs[0].snapshot).toBe(t.sourceRefs[0].sha256);
+  for (const pin of t.sourceRefs.slice(1)) {
+    expect(pin.snapshot, pin.path).toBeUndefined();
+    expect(existsSync(join(root,'.hypersabmemory','pin-' + pin.sha256 + '.gz'))).toBe(false);
+  }
+  save('nested/.gitignore','*.json\n');
+  expect(restoreTaskContext(root,t).capsule).not.toContain('"visible"');
+  save('nested/ok.json','sensitive change');
+  const changed = restoreTaskContext(root,t);
+  expect(changed.sources[0].classification).toBe('DRIFTED');
+  expect(changed.sources[0].diff).toBeUndefined();
+  expect(JSON.stringify(changed)).not.toContain('sensitive change');
+},15000);
+
+it('suppresses both newly sensitive content and a pre-guard secret snapshot on restore', () => {
+  const { root, save, task, ledger, input } = fixture();
+  const value = 'API_KEY=example-value';
+  save('policy.ts', value);
+  const changed = restoreTaskContext(root,task);
+  expect(changed.sources[0].diff).toBeUndefined();
+  const t = ledger.checkpoint({ ...input, sourcePaths:['policy.ts'] });
+  const pin = t.sourceRefs[0];
+  expect(pin.snapshot).toBeUndefined();
+  pin.snapshot = pin.sha256;
+  writeFileSync(join(root,'.hypersabmemory','pin-' + pin.sha256 + '.gz'),gzipSync(value));
+  save('policy.ts','new');
+  const restored = restoreTaskContext(root,t);
+  expect(restored.sources[0].diff).toBeUndefined();
+  expect(JSON.stringify(restored)).not.toContain(value);
 });

@@ -10,6 +10,14 @@ import {
 
 const MAX_SAFE_SOURCE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 65536;
+const ignoredSegments = new Set([
+  'node_modules', '.scratch-sprint2-package', '.git', 'dist', '.hypersabmemory',
+  'Memory.md', '.venv', 'target', 'build', 'out', 'coverage', 'vendor'
+]);
+
+export function defaultIgnoredPath(normalized: string): boolean {
+  return normalized.split('/').some(segment => ignoredSegments.has(segment));
+}
 const LEGACY_GENERATED_ROW_RE =
   /^- \*\*\[(?:ARCHITECTURE|DECISION|BUG|SYMBOL|GENERAL)\]\*\* \([^)\r\n]+\) \[(?:active|forgotten|superseded)\]: /m;
 
