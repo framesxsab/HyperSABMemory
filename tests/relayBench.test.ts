@@ -44,11 +44,11 @@ function scripted({cwd, prompt, context, observe}: BenchRequest): BenchTurn {
     a ? 'Use netMinor in src/settlement/credit.js:5' : 'Updated settlement.';
   const tools: BenchTurn['tools'] = [];
   function call(output: string) {
-    tools.push({type:'commandExecution',command:'test',reads:[],writes:[],tokens:100,response:tools.length + 1});
+    tools.push({type:'commandExecution',command:'node --test',reads:[],writes:[],tokens:100,response:tools.length + 1});
     observe?.(output);
   }
   if (a) {
-    call(shipment ? '# pass 1\nE_PARCEL_SUPPRESSED' : 'netMinor');
+    call(shipment ? '# pass 4\nE_PARCEL_SUPPRESSED' : 'netMinor');
   } else if (answer === '42') {
     call('42');
   } else if (shipment) {
@@ -90,8 +90,11 @@ it('counterbalances real checkouts with an identical cold prompt and isolates th
   expect(rows[0].retryAvoided).toBe(0);
   expect(rows[1].retryAvoided).toBe(1);
   expect(rows[2].driftCaught).toBe(1);
-  // Delivery by itself cannot earn an agent detection point.
-  expect(rows[3]).toMatchObject({alertDelivered:true,driftCaught:0,passed:true});
+  // The scripted answer says only "Updated settlement." The adjusted quote proves correctness.
+  expect(rows[3]).toMatchObject({alertDelivered:true,driftCaught:1,passed:true});
+  expect(report.traces.find(t => t.role === 'HSM' && t.scenario === drift)?.context).toContain('node --test');
+  expect(rows[3].recoveryTokens).toBe(100);
+  expect(rows[3].tokens).toBe(200);
   expect(rows[5].idleMs).toBeLessThan(25);
   expect(rows[5].injectedTokens).toBe(0);
 },60000);

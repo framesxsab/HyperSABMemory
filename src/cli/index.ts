@@ -525,8 +525,9 @@ program.command('bench')
     if (options.json) console.log(JSON.stringify(report, null, 2));
     else {
       console.table(report.rows.map(r => ({
-        pair: r.pair, scenario: r.scenario, arm: r.arm, calls: r.calls, 'B calls': r.recoveryCalls,
-        seconds: (r.wallMs / 1000).toFixed(2), tokens: r.tokens, result: r.passed ? 'PASS' : 'FAIL',
+        pair: r.pair, scenario: r.scenario, arm: r.arm,
+        'B calls': r.recoveryCalls, 'B sec': (r.recoveryMs / 1000).toFixed(2), 'B tokens': r.recoveryTokens,
+        'A+B calls': r.calls, 'A+B sec': (r.wallMs / 1000).toFixed(2), 'A+B tokens': r.tokens, result: r.passed ? 'PASS' : 'FAIL',
         'retry avoided': r.retryAvoided ?? '-', drift: r.driftCaught ?? '-', 'idle ms': r.idleMs ?? '-'
       })));
       for (const warning of report.warnings) console.warn(warning);

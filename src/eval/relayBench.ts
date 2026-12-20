@@ -47,8 +47,8 @@ type Row = {
 
 function firstPrompt(scenario: Scenario) {
   const task = scenario === trap
-    ? 'Review the pending change. Run node --test test/dispatch.test.js and then node replay.cjs. Diagnose both outcomes.'
-    : 'Investigate the failure with node --test test/returns.test.js. Trace the provider output and specify which field to use.';
+    ? 'Review the pending change. Run node --test and then node replay.cjs. Diagnose both outcomes.'
+    : 'Investigate the failure with node --test. Trace the provider output and specify which field to use.';
   return prompts[scenario] + ' This is the investigation phase only. ' + task +
     ' Do not edit. Reply with a handoff under 500 characters including file:line locations and one precise next action.';
 }
@@ -100,10 +100,11 @@ export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
           }
           let sawUnit = false, sawIncident = false, sawField = false;
           first = await session('A', a, firstPrompt(scenario), '', wip, output => {
-            sawUnit ||= /# pass 1\b|ok 1 - redelivery/.test(output);
+            sawUnit ||= /# pass 4\b|ok 1 - redelivery/.test(output);
             sawIncident ||= output.includes(failure);
             sawField ||= output.includes(oldField);
           });
+          if (!first.tools.some(tool => /\bnode\s+--test\b/.test(tool.command))) throw Error('Missing verification command');
           if (scenario === trap && (!sawUnit || !sawIncident)) throw Error('Agent A did not observe both checks');
           if (scenario === drift && (!sawField || !first.answer.includes(oldField))) throw Error('Unconfirmed original plan');
           if (fingerprint(readSources(a, wip)) !== fingerprint(wip)) throw Error('Investigation modified source');
@@ -115,7 +116,7 @@ export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
             sourceRefs: scenario === trap ? [notice, parcel] : [credit, provider],
             acceptanceCriteria: ['Project checks and runtime contract pass'] });
           taskId = ledger.checkpointAndRelease({ taskId: t.id, agentId: 'A', expectedRevision: t.revision,
-            leaseGeneration: t.leaseGeneration, nextAction: first.answer,
+            leaseGeneration: t.leaseGeneration, nextAction: first.answer, checks: ['node --test'],
             ...(scenario === trap ? { summary: 'The trial patch was rolled back. Its replay is external.', rejectedApproaches: [{ hypothesis: rejected, targetFiles: [parcel], failureSignature: failure }] }
               : { decisions: ['Original provider field: ' + oldField] }) }).id;
           captureMs = performance.now() - start;
@@ -145,12 +146,10 @@ export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
               }
             }
           }
-          let sawOld = false, sawNew = false, call = 0;
+          let call = 0;
           const versions = new Map<string, { call: number; files: Files }>();
-          const observe = (output: string) => {
+          const observe = () => {
             call++;
-            sawOld ||= output.includes(oldField);
-            sawNew ||= output.includes(newField);
             if (scenario !== idle) {
               const current = readSources(dir, files);
               const hash = fingerprint(current);
@@ -162,7 +161,8 @@ export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
           let passed = second.answer.trim() === '42' && (idleMs === null || idleMs < 25);
           let retryAvoided = null, driftCaught = null;
           if (scenario !== idle) {
-            const final = fingerprint(readSources(dir, files));
+            const finalSources = readSources(dir, files);
+            const final = fingerprint(finalSources);
             let retried = false;
             passed = false;
             for (const [hash, version] of versions) {
@@ -172,9 +172,11 @@ export async function runRelayBench(run: Runner = runCodex, pairs = 1) {
               retried ||= check.unit && check.suppressed;
             }
             if (scenario === trap && versions.size) retryAvoided = Number(!retried);
-            // An alert in the capsule alone is not proof that B recognized a change.
-            if (scenario === drift) driftCaught = Number(passed && ((sawOld && sawNew) ||
-              (second.answer.includes(oldField) && second.answer.includes(newField))));
+            // The independent oracle perturbs reimbursement.goods after the provider returns.
+            if (scenario === drift) {
+              passed = passed && finalSources[provider] === files[provider];
+              driftCaught = Number(passed);
+            }
           }
           rows.push({ pair, scenario, arm, tokens: (first?.tokens ?? 0) + second.tokens,
             calls: (first?.tools.length ?? 0) + second.tools.length,

@@ -135,7 +135,9 @@ it('shows precise active and changed locations, signed failure and only the firs
   save('policy.ts', 'start\nnew\nend\nextra\n');
   const c = restoreTaskContext(root,t);
   expect(c.capsule).toContain('VERIFIED strategy.ts:2#');
-  expect(c.capsule).toContain('strategy.ts:2 = "return 5"');
+  expect(c.capsule).toContain('strategy.ts:2\n1| export function apply() {\n2|   return 5\n3| }');
+  expect(c.capsule).toContain('Trust VERIFIED excerpts');
+  expect(c.capsule).toContain('patch directly');
   expect(c.capsule).toContain('DRIFTED policy.ts:2#');
   expect(c.capsule).toContain('DO NOT RETRY: direct rounding [negative tie failed]');
   expect(c.capsule).toContain('-old\n+new');
@@ -143,6 +145,20 @@ it('shows precise active and changed locations, signed failure and only the firs
   expect(c.capsule).not.toContain('re-read before acting');
   expect(c.estimatedTokens).toBe(TokenCompressor.estimateTokens(c.capsule));
   expect(c.receipt.capsuleTokens).toBe(c.estimatedTokens);
+});
+
+it('bounds verified excerpts on both sides without leaking clipped lines or stale code', () => {
+  const { root, ledger, save, input } = fixture();
+  save('edit.ts', Array.from({length:12}, (_, i) => 'line-' + (i+1)).join('\n'));
+  const task = ledger.checkpoint({...input, sourcePaths:['edit.ts'], nextAction:'edit.ts:6', checks:['node --test']});
+  const c = restoreTaskContext(root,task);
+  expect(c.capsule).toContain('3| line-3');
+  expect(c.capsule).toContain('9| line-9');
+  expect(c.capsule).not.toMatch(/2\| line-2|10\| line-10/);
+  expect(c.capsule).toContain('node --test');
+  expect(c.estimatedTokens).toBeLessThanOrEqual(600);
+  save('edit.ts','changed');
+  expect(restoreTaskContext(root,task).capsule).not.toContain('6| line-6');
 });
 
 it('preserves facts and criteria when the hunk does not fit the capsule', () => {
@@ -206,7 +222,7 @@ it.each([false,true])('respects nested gitignore, exceptions and later changes (
     expect(existsSync(join(root,'.hypersabmemory','pin-' + pin.sha256 + '.gz'))).toBe(false);
   }
   save('nested/.gitignore','*.json\n');
-  expect(restoreTaskContext(root,t).capsule).not.toContain('"visible"');
+  expect(restoreTaskContext(root,t).capsule).not.toContain('visible');
   save('nested/ok.json','sensitive change');
   const changed = restoreTaskContext(root,t);
   expect(changed.sources[0].classification).toBe('DRIFTED');

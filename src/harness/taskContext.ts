@@ -67,17 +67,19 @@ function recordedLine(source: TaskSourceContentInspection, notes: string, root: 
   const lines = source.safeText.split(/\r?\n/);
   const marker = source.path + ':';
   const position = notes.indexOf(marker);
-  if (position >= 0 && (position === 0 || !/[\w./-]/.test(notes[position - 1]))) {
-    const line = Number(notes.slice(position + marker.length).match(/^(\d+)\b/)?.[1]);
-    if (line > 0 && line <= lines.length) {
-      const value = lines[line - 1].trim();
-      // Quote only explicit locations, after rechecking today's ignore rules and snapshot policy.
-      if (quote && value && value.length <= 140 && baseline(root, source)) return { line, excerpt: value };
-      return { line };
-    }
-  }
+  const recorded = position >= 0 && (position === 0 || !/[\w./-]/.test(notes[position - 1]))
+    ? Number(notes.slice(position + marker.length).match(/^(\d+)\b/)?.[1]) : 0;
   const declaration = lines.findIndex(line => /^(?:export |module\.exports|exports\.|function |class |def )/.test(line));
-  return declaration >= 0 ? { line: declaration + 1 } : undefined;
+  const line = recorded > 0 && recorded <= lines.length ? recorded : declaration + 1;
+  if (!line) return;
+  if (!quote || !lines[line - 1].trim() || lines[line - 1].length > 160 || !baseline(root, source)) return { line };
+  // Keep the focused line even when a neighbour is too large. Never splice partial lines.
+  let start = line - 1, end = line;
+  for (let radius = 1; radius <= 3; radius++) {
+    if (start > 0 && lines.slice(start - 1, end).join('\n').length <= 360) start--;
+    if (end < lines.length && lines.slice(start, end + 1).join('\n').length <= 360) end++;
+  }
+  return { line, excerpt: lines.slice(start, end).map((value, i) => (start + i + 1) + '| ' + value).join('\n') };
 }
 
 /** Render all accepted state without clipping facts. The ledger enforces the 600-token bound before saving. */
@@ -99,7 +101,7 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
   if (task.checks.length) lines.push(`Checks (agent-reported): ${items(task.checks)}`);
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
-  const drifted = pins?.sources.some(s => s.classification === 'DRIFTED');
+  const drifted = pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED');
   lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(task.nextAction) || '(not recorded)'));
   const base = lines.join('\n');
   if (!pins) return base;
@@ -110,12 +112,19 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
     const hunk = text(pin.path) + '\n' + pin.diff;
     if (TokenCompressor.estimateTokens([...lines, hunk].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) lines.push(hunk);
   }
+  const instruction = 'Trust VERIFIED excerpts as current code. Inspect only DRIFTED hunks, honor DO NOT RETRY, patch directly, then ' +
+    (task.checks.length ? 'run the recorded verification command.' : 'verify the fix.');
+  let included = false;
   for (const pin of pins.sources) {
     const anchor = pins.anchors.get(pin.path);
     if (pin.classification !== 'VERIFIED' || !anchor?.excerpt) continue;
-    const excerpt = text(pin.path) + ':' + anchor.line + ' = ' + JSON.stringify(anchor.excerpt);
-    if (TokenCompressor.estimateTokens([...lines, excerpt].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) lines.push(excerpt);
+    const excerpt = text(pin.path) + ':' + anchor.line + '\n' + anchor.excerpt;
+    if (TokenCompressor.estimateTokens([...lines, excerpt, instruction].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) {
+      lines.push(excerpt);
+      included = true;
+    }
   }
+  if (included) lines.push(instruction);
   return lines.join('\n');
 }
 
