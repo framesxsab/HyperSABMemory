@@ -1,4 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { AutoCommitEngine } from '../src/hooks/autoCommit.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -48,6 +50,40 @@ async function connectCliStdio(dir: string): Promise<Client> {
 function toolText(result: Awaited<ReturnType<Client['callTool']>>): string {
   return ((result.content as Array<{ type: string; text?: string }>)?.[0]?.text ?? '');
 }
+
+it('skips Git and returns zero context tokens on idle misses, preserving claimed task context', async () => {
+  const dir = tmpDir();
+  const client = await connectServer(dir);
+  const snapshot = vi.spyOn(AutoCommitEngine.prototype, 'getSnapshot');
+  const context = async (query?: string) => {
+    const result = await client.callTool({ name: 'hypersabmemory_get_context', arguments: { query } });
+    expect(result.isError).toBeFalsy();
+    return toolText(result);
+  };
+  try {
+    expect(await context()).toBe('');
+    new TemporalMemoryEngine(dir).remember('decision', 'Use decimal rounding for invoices');
+    const times = [];
+    for (let i = 0; i < 9; i++) {
+      const start = performance.now();
+      expect(await context('paint turquoise button')).toBe('');
+      times.push(performance.now() - start);
+    }
+    expect(times.sort((a, b) => a - b)[4]).toBeLessThan(25);
+    expect(await context('invoices')).toBe('');
+    expect(await context('for invoices')).toBe('');
+    expect(await context('decimal rounding')).toBe('Use decimal rounding for invoices');
+    new TemporalMemoryEngine(dir).remember('decision', 'Check decimal rounding separately');
+    expect(await context('decimal rounding')).toBe('');
+    expect(snapshot).not.toHaveBeenCalled();
+    new TaskLedger(dir).createAndClaim({ agentId: 'test', goal: 'Review invoices', acceptanceCriteria: ['Check totals'] });
+    expect(await context('paint turquoise button')).toContain('decimal rounding');
+    expect(snapshot).toHaveBeenCalledOnce();
+  } finally {
+    snapshot.mockRestore();
+    await client.close();
+  }
+});
 
 function resourceText(result: Awaited<ReturnType<Client['readResource']>>): string {
   return String((result.contents[0] as { text?: string })?.text ?? '');

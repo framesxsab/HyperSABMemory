@@ -91,7 +91,7 @@ Requires **Node 20+**.
 
 | Tool | What it does |
 |---|---|
-| `hypersabmemory_get_context` | Harness header + Context Block (< 1500 estimated tokens) |
+| `hypersabmemory_get_context` | Idle calls return empty text unless `query` matches one short active memory by exact phrase with two distinct search terms. Use `full: true` for the header. Open tasks and explicit file requests retain the header. |
 | `hypersabmemory_remember` | Save a decision / architecture / bug fact (with optional `intent`, `artifacts`, `errorsAndFixes`, `nextSteps`) |
 | `hypersabmemory_query` | Search active memories (hybrid BM25 + optional graph hints) |
 | `hypersabmemory_query_evidence` | Retrieve bounded recorded memories and hash-checked source excerpts |

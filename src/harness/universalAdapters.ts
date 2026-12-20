@@ -87,7 +87,7 @@ function buildProtocol(cliVersion?: string): string {
   const cli = formatCliInvocation(cliVersion);
   return `# HyperSABMemory AI Agent Harness Protocol
 - **Selective Use**: Only create tasks for interrupted engineering work, multi-session migrations, cross-agent handoffs, non-obvious decisions/constraints, or prior unsuccessful approaches -- skip task creation for trivial single-turn edits.
-- **State Harness**: Keep context headers under 1500 tokens. Query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` as the authoritative source of current memory. Automatic \`Memory.md\` projection is retired; \`Memory.md\` contains historical or potentially outdated material (never trust cached Markdown as current memory), and any auto-injected Context Block in instruction files is a non-authoritative point-in-time snapshot.
+- **State Harness**: Keep context headers under 1500 tokens. Query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` with \`full: true\` as the authoritative source of current memory. Automatic \`Memory.md\` projection is retired; \`Memory.md\` contains historical or potentially outdated material (never trust cached Markdown as current memory), and any auto-injected Context Block in instruction files is a non-authoritative point-in-time snapshot.
 - **Structural Knowledge**: Query the structural knowledge graph (graph.json) before writing new modules. Re-use existing components.
 - **Minimal-Change Rules**: Default to NO for unnecessary features. Use standard libraries. Write minimal code.
 - **Checkpoint Safety**: Periodic auto-checkpoints are off by default; run \`${cli} watch\` to enable them or \`${cli} checkpoint\` for manual checkpoints.
@@ -336,7 +336,7 @@ export class UniversalAdaptersEngine {
     const protocol = buildProtocol(cliVersion);
     const extra = contextBlock?.trim()
       ? `\n## Auto-injected Context Block (Point-in-Time Snapshot -- Non-Authoritative)\n` +
-        `> Point-in-time snapshot captured at ${new Date().toISOString()}. This injected block may become outdated after memory mutations (remember, forget, or supersede); query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` for authoritative current memory.\n\n` +
+        `> Point-in-time snapshot captured at ${new Date().toISOString()}. This injected block may become outdated after memory mutations (remember, forget, or supersede); query \`hypersabmemory://context-block\` or \`hypersabmemory_get_context\` with \`full: true\` for authoritative current memory.\n\n` +
         `${contextBlock.trim()}\n`
       : '';
     return `${protocol}${extra}`;

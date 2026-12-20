@@ -22,7 +22,7 @@ import {
 } from '../memory/temporalMemory.js';
 import { readSafeWorkspaceSource } from '../harness/safeWorkspaceSource.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
-import { HybridSearchEngine, HybridSearchResult } from '../memory/hybridSearch.js';
+import { HybridSearchEngine, HybridSearchResult, tokenizeSearchQuery } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
 import { captureTaskSourceContents, createTaskSourceContentInspector, inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
@@ -248,10 +248,12 @@ export class HyperSABMemoryMcpServer {
         tools: [
           {
             name: 'hypersabmemory_get_context',
-            description: 'Get active context harness state header and token-compressed context snapshot.',
+            description: 'Idle turns return only a precise query match or empty text. Request full for the complete context header.',
             inputSchema: {
               type: 'object',
               properties: {
+                query: { type: 'string', description: 'Specific phrase or file name for idle context' },
+                full: { type: 'boolean', description: 'Explicitly request the workspace header' },
                 activeFile: { type: 'string', description: 'Currently focused file path' },
                 cursorLine: { type: 'number', description: 'Cursor line position' }
               }
@@ -418,6 +420,17 @@ export class HyperSABMemoryMcpServer {
         if (name === 'hypersabmemory_get_context') {
           const activeFile = (args?.activeFile as string) || '';
           const cursorLine = (args?.cursorLine as number) || 1;
+          if (!activeFile && args?.full !== true &&
+              !this.tasks.list().some(task => task.state !== 'reported_complete')) {
+            const query = typeof args?.query === 'string' ? args.query.trim() : '';
+            const specific = query.length <= 200 && new Set(tokenizeSearchQuery(query)).size >= 2;
+            // Validate persisted state even on an empty query so corruption still fails closed.
+            const records = TemporalMemoryEngine.hasStoreArtifacts(this.workspaceDir) ? this.memory.getActive() : [];
+            const phrase = query.toLowerCase();
+            const matches = specific ? records.filter(record => record.content.toLowerCase().includes(phrase)) : [];
+            const text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            return { content: [{ type: 'text', text }] };
+          }
 
           let activeFileContent: string | undefined;
           if (activeFile) {

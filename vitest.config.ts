@@ -1,5 +1,5 @@
 import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
-  test: { exclude: [...configDefaults.exclude, '**/.scratch-sprint2-package/**'] }
+  test: { exclude: [...configDefaults.exclude, '**/.scratch-sprint2-package/**', 'scratch/**'] }
 });
