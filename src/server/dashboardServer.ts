@@ -25,6 +25,10 @@ const MAX_DASHBOARD_TASKS = 8;
 const TASK_SNAPSHOT_TTL_MS = 2500;
 
 export interface DashboardTaskEntry {
+  relay: import('../harness/relay.js').RelayEvent[];
+  receipt: import('../harness/relay.js').SessionReceipt;
+  alerts: Array<{ path: string; status: string }>;
+  quarantine: Array<{ hypothesis: string; status: string; reason: string }>;
   shortId: string;
   state: string;
   goal: string;
@@ -129,13 +133,17 @@ export class DashboardServer {
         return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id);
       });
       const tasks: DashboardTaskEntry[] = all.slice(0, MAX_DASHBOARD_TASKS).map((task) => {
-        const ctx = restoreTaskContext(this.workspaceDir, task);
+        const ctx = restoreTaskContext(this.workspaceDir, task, { includeDiff: false });
         const staleSources = [...new Set(
           [...ctx.sources, ...ctx.evidence]
             .filter((s) => s.status !== 'current' && !path.isAbsolute(s.path))
             .map((s) => s.path)
         )];
         return {
+          relay: task.relay ?? [],
+          receipt: ctx.receipt,
+          alerts: [...ctx.sources, ...ctx.evidence].map(p => ({ path: p.path, status: p.classification! })),
+          quarantine: ctx.quarantines.map(({ hypothesis, status, reason }) => ({ hypothesis, status, reason })),
           shortId: task.id.length > 13 ? task.id.slice(0, 13) : task.id,
           state: task.state,
           goal: truncateText(task.goal, 160),
@@ -568,6 +576,18 @@ export class DashboardServer {
     }
 
     .empty { color: var(--fg-faint); font-size: 12px; }
+    #relay select { max-width:100%; color:#e6f7fb; background:#102431; border:1px solid #406071; border-radius:6px; padding:6px }
+    #relay { order:-1; grid-column:1/-1; padding:22px; background:linear-gradient(115deg,#102731,#101825 75%); color:#ebf7ff; overflow-wrap:anywhere }
+    #relay h2 { margin:0; font:600 20px system-ui; letter-spacing:-.5px }
+    #relay small { color:#9db3c7; font:12px system-ui }
+    #relay .live, #relay .VERIFIED { color:#69e7c1 }
+    #relay .DRIFTED, #relay .ACTIVE { color:#ffbd76 }
+    #relay .steps { display:flex; flex-wrap:wrap; gap:12px; margin:18px 0; padding:0; list-style:none }
+    #relay li { border-left:2px solid #5bd5c3; padding:3px 12px; font-size:13px }
+    #relay .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(105px,1fr)); gap:8px; margin-top:18px }
+    #relay .metrics div { background:#081622; padding:12px; border-radius:9px }
+    #relay strong { display:block; font:600 21px system-ui; font-variant-numeric:tabular-nums }
+    #relay p { margin:6px 0; font:13px/1.5 monospace }
   </style>
 </head>
 <body>
@@ -611,6 +631,11 @@ export class DashboardServer {
         <span class="pane-meta">git · local only</span>
       </div>
       <ul class="history-list" id="history-log"><li class="empty">fetching checkpoints…</li></ul>
+    </section>
+    <section class="card" id="relay" aria-label="Agent Relay Timeline">
+      <h2>Agent Relay Timeline</h2>
+      <select hidden id="relay-task" aria-label="Choose task"></select>
+      <div id="relay-body" aria-live="polite">Loading task history…</div>
     </section>
     <section class="card" id="tasks-card">
       <div class="pane-head">
@@ -761,10 +786,31 @@ export class DashboardServer {
     loadContext();
     loadGraph();
     loadHistory();
+    function relay(t) {
+      if (!t) return '<small>Start a task to see its handoffs here.</small>';
+      const r = t.receipt;
+      const metrics = [['Capsule tokens',r.capsuleTokens],['Est. tokens saved',r.estimatedColdReadTokensAvoided],
+        ['Verified pins',r.verifiedPins],['Drift alerts',r.driftedPinsCaught],['Quarantined',r.deadEndsQuarantined],['Recovery ms',r.recoveryMs]];
+      return '<p><span class="live">● LIVE</span> · '+esc(t.shortId)+' · '+esc(t.goal)+'</p>'+
+        '<ol class="steps">'+t.relay.slice(-8).map(e => '<li>'+esc(e.agent)+' · '+esc(e.action)+
+        '<br><small>r'+e.revision+' · '+esc(new Date(e.at).toLocaleTimeString())+'</small></li>').join('')+'</ol>'+
+        t.alerts.map(a => '<p class="'+esc(a.status)+'">'+esc(a.status)+' · '+esc(a.path)+'</p>').join('')+
+        t.quarantine.map(q => '<p class="'+esc(q.status)+'">'+(q.status==='ACTIVE'?'DO NOT RETRY':esc(q.status))+' · '+esc(q.hypothesis)+' · '+esc(q.reason)+'</p>').join('')+
+        '<div class="metrics">'+metrics.map(m => '<div><strong>'+esc(m[1])+'</strong><small>'+m[0]+'</small></div>').join('')+'</div>';
+    }
     async function loadTasks() {
       const res = await fetch('/api/tasks');
       const data = await res.json();
       const tasks = data.tasks || [];
+      const picker = document.getElementById('relay-task');
+      const previous = picker.value;
+      picker.hidden = tasks.length < 2;
+      picker.replaceChildren(...tasks.map(t => new Option(t.shortId+' · '+t.goal, t.shortId)));
+      if (tasks.some(t => t.shortId === previous)) picker.value = previous;
+      picker.onchange = () => {
+        document.getElementById('relay-body').innerHTML = relay(tasks[picker.selectedIndex]);
+      };
+      picker.onchange();
       document.getElementById('tasks-status').textContent = (data.activeCount || 0) + ' active · ' + (data.totalCount || 0) + ' total';
       const list = document.getElementById('tasks-log');
       if (tasks.length === 0) {

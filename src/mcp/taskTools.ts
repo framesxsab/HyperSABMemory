@@ -770,6 +770,10 @@ function taskAnswerBundle(
     const { snapshotRevision: _rev, evaluatedAt: _evalAt, ...briefLease } = context.lease;
     return {
       mode: 'brief' as const,
+      receipt: context.receipt,
+      ...(!briefOptions?.explicitScope ? { relayMetadata: {
+        sources: context.sources, evidence: context.evidence, decisionPins: context.decisionPins, quarantines: context.quarantines
+      } } : {}),
       taskId: task.id,
       revision: task.revision,
       state: task.state,
@@ -817,8 +821,8 @@ function taskAnswerBundle(
 
   if (mode === 'compact') {
     const projectSource = (source: TaskSourceInspection) => source.status === 'current'
-      ? { path: source.path, sha256: source.sha256, status: source.status }
-      : { path: source.path, sha256: source.sha256, status: source.status, ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}), ...(source.detail ? { detail: source.detail } : {}) };
+      ? { path: source.path, sha256: source.sha256, status: source.status, classification: source.classification }
+      : { path: source.path, sha256: source.sha256, status: source.status, classification: source.classification, ...(source.diff ? { diff: source.diff } : {}), ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}), ...(source.detail ? { detail: source.detail } : {}) };
     const compactSources = context.sources.map(projectSource);
     const compactEvidence = context.evidence.map(projectSource);
     const changedReread = [...context.sources, ...context.evidence].filter(item => item.status !== 'current').map(item => item.path);
@@ -839,6 +843,9 @@ function taskAnswerBundle(
     const { snapshotRevision: _rev, evaluatedAt: _evalAt, ...compactLease } = context.lease;
     return {
       compact: true as const,
+      receipt: context.receipt,
+      ...(context.quarantines.length ? { quarantines: context.quarantines } : {}),
+      ...(context.decisionPins.length ? { decisionPins: context.decisionPins } : {}),
       taskId: task.id,
       revision: task.revision,
       state: task.state,
@@ -1019,6 +1026,12 @@ const progressProperties = {
   blockers: textList,
   nextAction: text,
   checks: textList,
+  supersededPaths: textList,
+  supersededDecisions: textList,
+  rejectedApproaches: { type: 'array', maxItems: 8, items: {
+    type: 'object', additionalProperties: false, required: ['hypothesis', 'failureSignature', 'targetFiles'],
+    properties: { hypothesis: text, failureSignature: text, targetFiles: textList }
+  } },
   sourcePaths: textList
 };
 
@@ -1131,16 +1144,19 @@ export const TASK_LIST_RESOURCE = {
 };
 
 interface TaskToolResult {
+  _meta?: Record<string, unknown>;
   [key: string]: unknown;
   content: Array<{ type: 'text'; text: string }>;
   structuredContent: Record<string, unknown>;
   isError?: boolean;
 }
 
-function result(payload: Record<string, unknown>, isError = false, compact = false): TaskToolResult {
+function result(data: Record<string, unknown>, isError = false, compact = false): TaskToolResult {
+  const { receipt, relayMetadata, ...payload } = data;
   return {
     content: [{ type: 'text', text: compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2) }],
     structuredContent: payload,
+    ...(receipt ? { _meta: { receipt, ...(relayMetadata as Record<string, unknown> | undefined) } } : {}),
     ...(isError ? { isError: true } : {})
   };
 }
@@ -1326,9 +1342,11 @@ export function executeTaskTool(
       }
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
-        return result(adaptiveTaskContext(workspaceDir, task, focus ?? '',
+        const view = adaptiveTaskContext(workspaceDir, task, focus ?? '',
           current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
-          { selection }), false, true);
+          { selection });
+        const { receipt, sources, evidence, quarantines, decisionPins } = restoreTaskContext(workspaceDir, task);
+        return { ...result(view, false, true), _meta: { receipt, sources, evidence, quarantines, decisionPins } };
       }
       const mode: TaskContextMode = brief === true ? 'brief' : compact === true ? 'compact' : 'full';
       return result(
@@ -1495,7 +1513,10 @@ export function executeTaskTool(
       blockers: listArg(args, 'blockers'),
       nextAction: stringArg(args, 'nextAction'),
       checks: listArg(args, 'checks'),
-      sourcePaths
+      sourcePaths,
+      rejectedApproaches: args.rejectedApproaches as import('../harness/relay.js').Rejection[] | undefined,
+      supersededPaths: listArg(args, 'supersededPaths'),
+      supersededDecisions: listArg(args, 'supersededDecisions')
     };
     const updated = release === true
       ? ledger.checkpointAndRelease(checkpointInput)
@@ -1591,6 +1612,7 @@ export function executeTaskTool(
 
     return result({
       ...taskMetadata(updated),
+      receipt: restoreTaskContext(workspaceDir, updated).receipt,
       ...(rememberedDecisions.length ? { rememberedDecisions } : {}),
       ...(rememberedItems.length ? { rememberedItems } : {})
     });

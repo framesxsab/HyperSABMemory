@@ -515,4 +515,15 @@ program
 registerMemoryCommands(program);
 registerTaskCommands(program);
 
+program.command('bench')
+  .description('Run paired synthetic Codex sessions (uses your Codex account and quota)')
+  .option('--json', 'Emit the full scorecard as JSON')
+  .action(async options => {
+    const { runRelayBench } = await import('../eval/relayBench.js');
+    const report = await runRelayBench();
+    if (options.json) console.log(JSON.stringify(report, null, 2));
+    else console.table(report.rows);
+    if (!report.passed) process.exitCode = 1;
+  });
+
 program.parse(process.argv);

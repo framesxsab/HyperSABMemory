@@ -21,9 +21,9 @@ const MAX_ITEMS = 64;
 const MAX_TEXT = 2400;
 
 const STRING_FIELDS = { task: 100, agent: 128, summary: MAX_TEXT, next: MAX_TEXT } as const;
-const ARRAY_FIELDS = ['decisions', 'done', 'issues', 'blockers', 'checks', 'sources', 'evidence'] as const;
+const ARRAY_FIELDS = ['decisions', 'done', 'issues', 'blockers', 'checks', 'sources', 'evidence', 'supersededPaths', 'supersededDecisions'] as const;
 const BOOLEAN_FIELDS = ['clearIssues', 'clearBlockers', 'complete', 'replace', 'rememberDecisions', 'release'] as const;
-const ALLOWED_FIELDS = [...Object.keys(STRING_FIELDS), ...ARRAY_FIELDS, ...BOOLEAN_FIELDS, 'revision', 'state', 'rememberItems'];
+const ALLOWED_FIELDS = [...Object.keys(STRING_FIELDS), ...ARRAY_FIELDS, ...BOOLEAN_FIELDS, 'revision', 'state', 'rememberItems', 'rejectedApproaches'];
 const STATES = ['claimed', 'blocked', 'reported_complete'] as const;
 
 export interface StructuredCheckpoint {
@@ -222,6 +222,9 @@ export function parseCheckpointInput(text: string): StructuredCheckpoint {
     openIssues: readStrings(record, 'issues'),
     blockers: readStrings(record, 'blockers'),
     checks: readStrings(record, 'checks'),
+    rejectedApproaches: record.rejectedApproaches as CheckpointTaskWorkflowInput['rejectedApproaches'],
+    supersededPaths: readStrings(record, 'supersededPaths'),
+    supersededDecisions: readStrings(record, 'supersededDecisions'),
     sourcePaths: readStrings(record, 'sources'),
     evidencePaths: readStrings(record, 'evidence'),
     clearIssues: readBoolean(record, 'clearIssues') === true,

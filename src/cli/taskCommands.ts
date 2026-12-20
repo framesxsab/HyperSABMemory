@@ -4,6 +4,7 @@
  */
 
 import { Command, Option } from 'commander';
+import { formatRelay } from '../harness/taskContext.js';
 import picocolors from 'picocolors';
 import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
 import { TaskError, type TaskState } from '../memory/taskLedger.js';
@@ -374,6 +375,7 @@ export function registerTaskCommands(program: Command): void {
         if (t.openIssues.length) console.log(`  Open issues: ${t.openIssues.join('; ')}`);
         if (t.blockers.length) console.log(`  Blockers: ${t.blockers.join('; ')}`);
         console.log(`  Next action: ${t.nextAction || '(not recorded)'}`);
+        console.log(formatRelay(c));
         printFreshnessAndWarnings(c.sources, c.evidence, c.warnings);
         if (options.capsule) {
           console.log(picocolors.cyan('\n  --- Capsule ---'));
@@ -487,6 +489,7 @@ export function registerTaskCommands(program: Command): void {
         if (result.rememberedItems?.length) {
           console.log(picocolors.gray(`  Promoted ${result.rememberedItems.length} scoped item(s) with creation-time evidence`));
         }
+        console.log(formatRelay(result.context));
         printFreshnessAndWarnings([], [], result.context.warnings);
       } catch (err) {
         handleFailure(err, id, options.json);
@@ -546,6 +549,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.yellow(identityHint(result.agentId)));
         }
         console.log(`  Next action: ${result.task.nextAction || '(not recorded)'}`);
+        console.log(formatRelay(result.context));
         printFreshnessAndWarnings(result.context.sources, result.context.evidence, result.context.warnings);
         if (options.capsule) {
           console.log(picocolors.cyan('\n  --- Capsule ---'));

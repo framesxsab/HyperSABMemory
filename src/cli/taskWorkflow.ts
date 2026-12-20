@@ -100,6 +100,9 @@ export interface ShowTaskResult {
 export type { CheckpointPromotionItem };
 
 export interface CheckpointTaskWorkflowInput {
+  rejectedApproaches?: import('../harness/relay.js').Rejection[];
+  supersededPaths?: string[];
+  supersededDecisions?: string[];
   agent?: string;
   revision?: number;
   state?: 'claimed' | 'blocked' | 'reported_complete';
@@ -527,6 +530,7 @@ export function checkpointTask(
   }
 
   const hasChanges =
+    input.rejectedApproaches !== undefined || input.supersededPaths !== undefined || input.supersededDecisions !== undefined ||
     input.summary !== undefined ||
     input.nextAction !== undefined ||
     input.decisions !== undefined ||
@@ -694,6 +698,9 @@ export function checkpointTask(
   const nextState = input.complete ? 'reported_complete' : input.state;
 
   const checkpointPayload = {
+    rejectedApproaches: input.rejectedApproaches,
+    supersededPaths: input.supersededPaths,
+    supersededDecisions: input.supersededDecisions,
     taskId: current.id,
     agentId,
     expectedRevision: input.revision ?? current.revision,

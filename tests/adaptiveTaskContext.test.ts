@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,8 +31,12 @@ it('ranks role and path signals and rechecks captured bytes while preserving the
   const { task, ledger } = fixture();
   const run = (args: Record<string, unknown>) =>
     executeTaskTool(workspace, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...args })!;
-  const stock = run({ compact: true });
-  expect(run({ compact: true, adaptive: false })).toEqual(stock);
+  // Compare the entire response, including the receipt, at the same elapsed time.
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(10);
+  try {
+    const stock = run({ compact: true });
+    expect(run({ compact: true, adaptive: false })).toEqual(stock);
+  } finally { clock.mockRestore(); }
   expect(run({ focus: 'test' }).isError).toBe(true);
   expect(run({ adaptive: 'true' }).isError).toBe(true);
   const args = { adaptive: true, focus: 'review versions test' };

@@ -45,6 +45,37 @@ Every `task` command operates directly on `.hypersabmemory/tasks.json` via `Task
 | `hypersabmemory task resume [id] [--agent <name>] [--adaptive] [--selection lightweight\|git]` | Acquire an unclaimed/expired task or renew your own active lease (optionally printing adaptive context) | Fails closed on active lease conflicts with the exact release command (never takes over active leases implicitly) |
 | `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release with `--revision <n>` fencing and actionable `PARTIAL_RELEASE_FAILURE` recovery |
 
+### Agent relay
+
+Record a failed attempt while its target files still contain the failing revision. For example, pass this document to `hypersabmemory task checkpoint <id> --agent A --input handoff.json` inside the workspace.
+
+```json
+{
+  "sources": ["src/round.ts", "policy.json"],
+  "rejectedApproaches": [{
+    "hypothesis": "Apply Math.round directly to signed amounts",
+    "targetFiles": ["src/round.ts"],
+    "failureSignature": "negative midpoint returned zero"
+  }],
+  "next": "Check negative ties against the current policy",
+  "release": true
+}
+```
+
+Use `sourcePaths` in MCP. The ledger computes `pinnedHashes` itself. Each checkpoint appends attempts, up to eight per task within the 600-token capsule budget. A changed target lifts the warning on restore. Missing or unreadable files cannot prove a change. Restoring the failing bytes reactivates the warning.
+
+Run `hypersabmemory task resume <id> --agent B --capsule`. A VERIFIED label confirms matching file bytes only. DRIFTED includes changes and pins that cannot be verified. For modified text the first zero-context Git hunk is clipped to 400 characters plus an anchor. Decision labels apply to linked source pins, falling back to the task pins when there is no explicit decision line. To retire pins or decisions, pass the complete `supersededPaths` or `supersededDecisions` list using exact recorded values. An empty list clears that override.
+
+**Local storage.** Eligible text up to 256 KiB is stored as compressed, unencrypted `.hypersabmemory/pin-<sha256>.gz` files. Keep this directory private. Avoid pinning secrets. Snapshots can outlive a replaced pin. Protected memory projections, binary data, and excluded key files have no diff. Older pins without a snapshot, unavailable Git, or damaged snapshots still receive a freshness status. Use the same runtime version for all writers because older strict readers can reject new ledger fields.
+
+`hypersabmemory dashboard` shows the last 32 recorded events per task, displaying the latest eight in the relay panel. The visible page polls every ten seconds. CLI and MCP receipts (`_meta.receipt`) measure local context restoration. Token estimates use four characters per token. Estimated savings subtract the capsule from the size of distinct verified source and evidence files, floored at zero. This is a cold-read comparison, not measured billing savings.
+
+### Reproduce the relay benchmark
+
+Run `hypersabmemory bench` or `hypersabmemory bench --json` with a signed-in Codex CLI supporting `exec --ephemeral --approve-for-me --ignore-user-config --json`. It uses real model calls on synthetic files in isolated temporary directories and consumes account quota. The two continuation pairs each share a first session. Both arms include that session in their totals. Baseline receives no failed-attempt hint in the trap and receives the old policy value in the drift case.
+
+The scorecard counts provider input (including cached input) plus output, agent tool calls and elapsed milliseconds. Recovery starts before context restoration. The trap counts whether the rejected strategy was absent from the attempt log. Drift requires a passing updated configuration and either a matching diff alert or acknowledgment of both step values. The idle gate measures median request latency over eleven in-process MCP calls, excluding server startup and the model turn. All eleven must return empty text. The one-shot wall time includes the model. One pair per scenario is a smoke comparison, not a statistical speedup claim.
+
 ### Structured Checkpoint Input (`--input <file|->`)
 Instead of chaining 10+ shell flags (which is error-prone across shells and triggers approval friction in coding agents), pass a single workspace-local JSON file or `-` (stdin):
 

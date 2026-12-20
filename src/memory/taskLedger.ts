@@ -3,12 +3,17 @@ import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
-import { captureTaskSources, type TaskSource } from '../harness/taskSources.js';
+import { snapshot, type Quarantine, type Rejection, type RelayEvent } from '../harness/relay.js';
+import { captureTaskSourceContents, type TaskSource } from '../harness/taskSources.js';
 import { renderTaskCapsule } from '../harness/taskContext.js';
 
 export type TaskState = 'ready' | 'claimed' | 'blocked' | 'reported_complete';
 
 export interface TaskRecord {
+  relay?: RelayEvent[];
+  quarantines?: Quarantine[];
+  supersededPaths?: string[];
+  supersededDecisions?: string[];
   id: string;
   schemaVersion: 1;
   goal: string;
@@ -61,6 +66,9 @@ export interface ClaimTaskInput {
 }
 
 export interface CheckpointTaskInput {
+  rejectedApproaches?: Rejection[];
+  supersededPaths?: string[];
+  supersededDecisions?: string[];
   taskId: string;
   agentId: string;
   expectedRevision: number;
@@ -96,12 +104,13 @@ interface TaskFile {
 }
 
 const TASK_KEYS = [
+  'relay', 'quarantines', 'supersededPaths', 'supersededDecisions',
   'id', 'schemaVersion', 'goal', 'constraints', 'acceptanceCriteria', 'sourceRefs',
   'decisions', 'completedWork', 'evidenceRefs', 'openIssues', 'blockers', 'nextAction',
   'summary', 'checks', 'revision', 'leaseGeneration', 'state', 'owner', 'leaseExpiresAt', 'createdAt', 'updatedAt'
 ];
 const CREATE_KEYS = ['goal', 'constraints', 'acceptanceCriteria', 'sourceRefs', 'decisions', 'completedWork', 'openIssues', 'blockers', 'nextAction', 'summary', 'checks', 'rejectDuplicateGoal'];
-const CHECKPOINT_KEYS = ['taskId', 'agentId', 'expectedRevision', 'leaseGeneration', 'state', 'summary', 'decisions', 'completedWork', 'evidencePaths', 'sourcePaths', 'openIssues', 'blockers', 'nextAction', 'checks'];
+const CHECKPOINT_KEYS = ['rejectedApproaches', 'supersededPaths', 'supersededDecisions', 'taskId', 'agentId', 'expectedRevision', 'leaseGeneration', 'state', 'summary', 'decisions', 'completedWork', 'evidencePaths', 'sourcePaths', 'openIssues', 'blockers', 'nextAction', 'checks'];
 const ARRAY_FIELDS = ['constraints', 'acceptanceCriteria', 'decisions', 'completedWork', 'openIssues', 'blockers', 'checks'] as const;
 const MAX_CAPSULE_TOKENS = 600;
 
@@ -182,7 +191,9 @@ export class TaskLedger {
   private capture(paths: unknown, field: string): TaskSource[] {
     const list = strings(paths, field);
     try {
-      return captureTaskSources(this.workspaceDir, list);
+      const pins = captureTaskSourceContents(this.workspaceDir, list);
+      if (pins.length) this.safeStorage(true);
+      return pins.map(pin => snapshot(this.workspaceDir, pin));
     } catch (error) {
       throw new TaskError('INVALID_SOURCE_PATH', error instanceof Error ? error.message : 'Invalid source path.');
     }
@@ -191,7 +202,8 @@ export class TaskLedger {
   private refs(value: unknown, field: string): void {
     if (!Array.isArray(value) || value.length > 64) throw new TaskError('INVALID_INPUT', `Invalid ${field}.`);
     for (const ref of value) {
-      const entry = keys(ref, ['path', 'sha256']);
+      const entry = keys(ref, ['path', 'sha256', 'snapshot']);
+      if (entry.snapshot !== undefined && (!entry.snapshot || entry.snapshot !== entry.sha256)) throw new TaskError('INVALID_INPUT', 'Invalid snapshot');
       const filename = text(entry.path, `${field}.path`, true);
       const relative = path.relative(this.workspaceDir, path.resolve(this.workspaceDir, filename));
       if (path.isAbsolute(filename) || !relative || relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -201,6 +213,26 @@ export class TaskLedger {
         throw new TaskError('INVALID_INPUT', `${field} contains an invalid content hash.`);
       }
     }
+  }
+
+  private rejections(value: unknown, persisted: boolean): Quarantine[] {
+    if (!Array.isArray(value) || value.length > 8) throw new TaskError('INVALID_INPUT', 'Expected up to eight rejected approaches');
+    return value.map(item => {
+      const q = keys(item, ['hypothesis', 'targetFiles', 'failureSignature', ...(persisted ? ['pinnedHashes'] : [])]);
+      const hypothesis = text(q.hypothesis, 'hypothesis', true, 240);
+      const failureSignature = text(q.failureSignature, 'failureSignature', true, 240);
+      const files = strings(q.targetFiles, 'targetFiles', true);
+      const pinnedHashes = persisted ? q.pinnedHashes as TaskSource[] : this.capture(files, 'targetFiles');
+      this.refs(pinnedHashes, 'pinnedHashes');
+      if (pinnedHashes.length !== files.length || pinnedHashes.some((p,i) => !p.sha256 || (persisted && p.path !== files[i]))) {
+        throw new TaskError('INVALID_INPUT', 'Each rejection needs unique readable targets');
+      }
+      return { hypothesis, failureSignature, targetFiles: pinnedHashes.map(p => p.path), pinnedHashes };
+    });
+  }
+
+  private step(task: TaskRecord, agent: string, action: string) {
+    task.relay = [...(task.relay ?? []), { revision: task.revision, agent, action, at: task.updatedAt }].slice(-32);
   }
 
   private validate(task: unknown): asserts task is TaskRecord {
@@ -213,6 +245,20 @@ export class TaskLedger {
     for (const field of ARRAY_FIELDS) strings(record[field], field, field === 'acceptanceCriteria');
     this.refs(record.sourceRefs, 'sourceRefs');
     this.refs(record.evidenceRefs, 'evidenceRefs');
+    if (record.quarantines !== undefined) this.rejections(record.quarantines, true);
+    for (const field of ['supersededPaths', 'supersededDecisions']) {
+      if (record[field] !== undefined) strings(record[field], field);
+    }
+    if (record.relay !== undefined) {
+      if (!Array.isArray(record.relay) || record.relay.length > 32) throw new TaskError('INVALID_INPUT', 'Invalid timeline');
+      for (const step of record.relay) {
+        const event = keys(step, ['revision','agent','action','at']);
+        text(event.agent, 'agent', true);
+        text(event.action, 'action', true, 32);
+        timestamp(event.at, 'at');
+        if (!Number.isSafeInteger(event.revision)) throw new TaskError('INVALID_INPUT', 'Invalid relay revision');
+      }
+    }
     if (!Number.isSafeInteger(record.revision) || (record.revision as number) < 1) throw new TaskError('INVALID_INPUT', 'Invalid task revision.');
     if (!Number.isSafeInteger(record.leaseGeneration) || (record.leaseGeneration as number) < 0) throw new TaskError('INVALID_INPUT', 'Invalid lease generation.');
     if (!['ready', 'claimed', 'blocked', 'reported_complete'].includes(record.state as string)) throw new TaskError('INVALID_INPUT', 'Invalid task state.');
@@ -371,6 +417,7 @@ export class TaskLedger {
       }
       task.revision++;
       task.updatedAt = now.toISOString();
+      this.step(task, agentId, String(action));
       return task;
     });
   }
@@ -387,6 +434,7 @@ export class TaskLedger {
       task.state = 'claimed';
       task.owner = agentId;
       task.leaseGeneration = 1;
+      this.step(task, agentId, 'start');
       task.leaseExpiresAt = new Date(now.getTime() + minutes * 60_000).toISOString();
       state.tasks.push(task);
       return task;
@@ -445,6 +493,16 @@ export class TaskLedger {
       if (record.nextAction !== undefined) task.nextAction = text(record.nextAction, 'nextAction');
       if (record.sourcePaths !== undefined) task.sourceRefs = this.capture(record.sourcePaths, 'sourcePaths');
       if (record.evidencePaths !== undefined) task.evidenceRefs = this.capture(record.evidencePaths, 'evidencePaths');
+      if (record.rejectedApproaches !== undefined) {
+        task.quarantines = [...(task.quarantines ?? []), ...this.rejections(record.rejectedApproaches, false)];
+      }
+      for (const field of ['supersededPaths', 'supersededDecisions'] as const) {
+        if (record[field] === undefined) continue;
+        const known = field === 'supersededPaths' ? [...task.sourceRefs, ...task.evidenceRefs].map(p => p.path) : task.decisions;
+        const replacements = strings(record[field], field);
+        if (replacements.some(item => !known.includes(item))) throw new TaskError('INVALID_INPUT', 'Unknown supersession target');
+        task[field] = replacements;
+      }
       task.state = (record.state as TaskState | undefined) ?? task.state;
       if (task.state === 'reported_complete') {
         if (!task.evidenceRefs.some((ref) => ref.sha256) || !task.checks.length) throw new TaskError('EVIDENCE_REQUIRED', 'Reported completion requires a readable evidence file and a reported check.');
@@ -452,6 +510,7 @@ export class TaskLedger {
       if (release || task.state === 'reported_complete') clearTaskLease(task);
       task.revision++;
       task.updatedAt = now.toISOString();
+      this.step(task, agentId, release ? 'handoff' : 'checkpoint');
       return task;
     });
   }

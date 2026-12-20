@@ -9,11 +9,14 @@ import {
 } from './safeWorkspaceSource.js';
 
 export interface TaskSource {
+  snapshot?: string;
   path: string;
   sha256: string;
 }
 
 export interface TaskSourceInspection extends TaskSource {
+  classification?: 'VERIFIED' | 'DRIFTED' | 'SUPERSEDED';
+  diff?: string;
   status: 'current' | 'modified' | 'missing' | 'unavailable';
   currentSha256?: string;
   detail?: string;
@@ -227,10 +230,11 @@ export function captureTaskSources(workspaceDir: string, sourcePaths: string[], 
 }
 
 /** Re-hash each source rather than trusting size or timestamps. */
-export function inspectTaskSources(workspaceDir: string, sources: TaskSource[], onContent?: (source: TaskSourceContentInspection) => void): TaskSourceInspection[] {
+export function inspectTaskSources(workspaceDir: string, sources: TaskSource[], onContent?: (source: TaskSourceContentInspection) => void, onDrift?: (source: TaskSourceContentInspection) => void): TaskSourceInspection[] {
   const inspect = createTaskSourceContentInspector(workspaceDir);
   return sources.map((source) => {
     const inspected = inspect([source])[0];
+    if (inspected.status === 'modified') onDrift?.(inspected);
     if (inspected.status === 'current' && inspected.content) onContent?.(inspected);
     const { content: _content, safeText: _safeText, isProtectedMemoryFile: _protected, ...inspection } = inspected;
     if (!source.sha256 && inspection.currentSha256) inspection.detail = 'no readable source was captured; re-read and checkpoint explicitly';

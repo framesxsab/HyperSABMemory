@@ -7,7 +7,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
-import { inspectTaskSources } from '../harness/taskSources.js';
+import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
@@ -100,21 +100,22 @@ interface TaskFreshness {
 interface ActiveTaskWithFreshness {
   task: TaskRecord;
   freshness: TaskFreshness;
+  context: RestoredTaskContext;
 }
 
-function inspectTaskFreshness(workspaceDir: string, task: TaskRecord): TaskFreshness {
+function inspectTaskFreshness(task: TaskRecord, context: RestoredTaskContext): TaskFreshness {
   const leaseExpired =
     typeof task.leaseExpiresAt === 'string' &&
     Number.isFinite(Date.parse(task.leaseExpiresAt)) &&
     Date.parse(task.leaseExpiresAt) <= Date.now();
 
-  const refs = [...(task.sourceRefs ?? []), ...(task.evidenceRefs ?? [])];
+  const refs = [...context.sources, ...context.evidence];
   if (refs.length === 0) {
     return { leaseExpired, staleSources: [] };
   }
 
   const stale = new Set<string>();
-  for (const item of inspectTaskSources(workspaceDir, refs)) {
+  for (const item of refs) {
     if (item.status !== 'current') {
       stale.add(item.path);
     }
@@ -151,10 +152,10 @@ function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFresh
 
 async function buildForwardBrief(workspaceDir: string): Promise<string> {
   const records = readStoreRecords(workspaceDir);
-  const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map((task) => ({
-    task,
-    freshness: inspectTaskFreshness(workspaceDir, task)
-  }));
+  const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map(task => {
+    const context = restoreTaskContext(workspaceDir, task);
+    return { task, context, freshness: inspectTaskFreshness(task, context) };
+  });
   const [focus, checkpoints] = await Promise.all([
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
@@ -166,7 +167,9 @@ async function buildForwardBrief(workspaceDir: string): Promise<string> {
   lines.push(...(focus.length > 0 ? focus : ['- no git state captured']));
   if (activeTasks.length > 0) {
     lines.push('', '## Active tasks');
-    lines.push(...activeTasks.map(formatTaskLine));
+    for (const entry of activeTasks) {
+      lines.push(formatTaskLine(entry), formatRelay(entry.context));
+    }
   }
   lines.push('', '## Top active facts');
   lines.push(...(facts.length > 0
