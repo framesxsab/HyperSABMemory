@@ -118,7 +118,9 @@ async function scenario(version, candidate, result) {
   for (let run = 0; run < 2; run++) cli(workspace, entry(candidate), 'setup');
   for (const record of legacyRecords) assert.deepEqual(readJson(primary).find(item => item.id === record.id), record);
   const projection = readFileSync(path.join(workspace, 'Memory.md'), 'utf8');
-  for (const excerpt of ['Keep this paragraph.', 'Keep these notes.', 'cobalt active upgrade record']) assert.ok(projection.includes(excerpt), excerpt);
+  assert.deepEqual(readFileSync(path.join(workspace, 'Memory.md')), originalMemory);
+  assert.equal(git(workspace, 'diff', '--', 'Memory.md'), '');
+  for (const excerpt of ['Keep this paragraph.', 'Keep these notes.']) assert.ok(projection.includes(excerpt), excerpt);
   assert.doesNotMatch(projection, /saffron forgotten|amber superseded/);
   assert.equal(readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8'), originalRules);
   assert.equal(git(workspace, 'rev-parse', 'HEAD'), baselineHead);
@@ -131,11 +133,17 @@ async function scenario(version, candidate, result) {
     assert.equal(path.resolve(config[key].hypersabmemory.args[0]), path.resolve(entry(candidate)));
   }
   assert.match(cli(workspace, entry(candidate), 'list', '-q', 'cobalt'), /cobalt active upgrade record/);
+  assert.doesNotMatch(cli(workspace, entry(candidate), 'list', '-q', 'saffron'), /saffron forgotten/);
+  assert.doesNotMatch(cli(workspace, entry(candidate), 'list', '-q', 'amber'), /amber superseded/);
 
   result.stage = 'restore task over candidate stdio and reassign the expired lease';
   const client = new Client({ name: 'upgrade-fixture', version: '1' });
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry(candidate), 'mcp'], cwd: workspace, stderr: 'pipe' }));
+    const contextBlock = await client.readResource({ uri: 'hypersabmemory://context-block' });
+    const contextText = contextBlock.contents?.[0]?.text ?? '';
+    assert.ok(contextText.includes('cobalt active upgrade record'), 'context-block missing active upgrade record');
+    assert.doesNotMatch(contextText, /saffron forgotten|amber superseded/);
     const restored = await client.callTool({ name: 'hypersabmemory_task_context', arguments: { taskId } });
     assert.equal(restored.isError, undefined, JSON.stringify(restored.structuredContent));
     assert.equal(restored.structuredContent.lease.status, 'expired');

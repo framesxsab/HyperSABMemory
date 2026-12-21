@@ -9,7 +9,8 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
-import { removeJsoncServerEntry } from '../harness/jsonc.js';
+import { hasJsoncSyntax, removeJsoncServerEntry } from '../harness/jsonc.js';
+import { normalizeManagedKey, readManagedFiles } from '../harness/managedFiles.js';
 
 // Marker literals mirror src/harness/universalAdapters.ts; redefined here because
 // that module is owned by another workstream and exports no marker constants.
@@ -67,11 +68,6 @@ function isGitTracked(workspaceDir: string, relativePath: string): boolean {
   }
 }
 
-function normalizeManagedKey(relativePath: string): string {
-  const posix = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  return process.platform === 'win32' ? posix.toLowerCase() : posix;
-}
-
 function pruneEmptyParents(workspaceDir: string, relativeFilePath: string, stopAtRelDirs: string[]): void {
   const stopSet = new Set(stopAtRelDirs.map(normalizeManagedKey));
   let currentRel = path.dirname(relativeFilePath);
@@ -89,25 +85,6 @@ function pruneEmptyParents(workspaceDir: string, relativeFilePath: string, stopA
       break;
     }
   }
-}
-
-function readManagedCreatedFiles(workspaceDir: string): Set<string> {
-  const check = checkContainedWorkspacePath(workspaceDir, path.join('.hypersabmemory', 'managed_files.json'), 'file');
-  const out = new Set<string>();
-  if (!check.ok || !check.exists) return out;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(check.absPath, 'utf-8')) as { createdFiles?: unknown };
-    if (Array.isArray(parsed?.createdFiles)) {
-      for (const item of parsed.createdFiles) {
-        if (typeof item === 'string' && item.trim()) {
-          out.add(normalizeManagedKey(item));
-        }
-      }
-    }
-  } catch {
-    return out;
-  }
-  return out;
 }
 
 function atomicWriteFile(absPath: string, content: string): void {
@@ -148,6 +125,9 @@ function pruneDirsForRule(relativePath: string): string[] {
   }
   if (relativePath === path.join('.cursor', 'rules', 'hypersabmemory.mdc')) {
     return [path.join('.cursor', 'rules'), '.cursor'];
+  }
+  if (relativePath === path.join('.github', 'copilot-instructions.md')) {
+    return ['.github'];
   }
   return [];
 }
@@ -194,10 +174,27 @@ function stripRuleFile(
   }
 }
 
+function canDeleteEmptiedMcpFile(text: string, key: 'mcpServers' | 'servers'): boolean {
+  if (hasJsoncSyntax(text)) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const keys = Object.keys(parsed);
+    if (keys.length === 0) return true;
+    if (keys.length !== 1 || keys[0] !== key) return false;
+    const bucket = (parsed as Record<string, unknown>)[key];
+    return Boolean(bucket && typeof bucket === 'object' && !Array.isArray(bucket) && Object.keys(bucket).length === 0);
+  } catch {
+    return false;
+  }
+}
+
 function removeMcpEntry(
   workspaceDir: string,
   target: { file: string; key: 'mcpServers' | 'servers' },
+  managedCreated: ReadonlySet<string>,
   cleaned: string[],
+  removed: string[],
   errors: RemoveError[]
 ): void {
   const relPosix = target.file.replace(/\\/g, '/');
@@ -212,6 +209,21 @@ function removeMcpEntry(
     const raw = fs.readFileSync(check.absPath, 'utf-8');
     const updated = removeJsoncServerEntry(raw, target.key, 'hypersabmemory');
     if (!updated.changed) return;
+
+    if (
+      canDeleteEmptiedMcpFile(updated.text, target.key) &&
+      !isGitTracked(workspaceDir, target.file) &&
+      managedCreated.has(normalizeManagedKey(target.file))
+    ) {
+      fs.rmSync(check.absPath, { force: true });
+      removed.push(check.absPath);
+      const parentRel = path.dirname(target.file);
+      if (parentRel && parentRel !== '.') {
+        pruneEmptyParents(workspaceDir, target.file, [parentRel]);
+      }
+      return;
+    }
+
     atomicWriteFile(check.absPath, updated.text);
     cleaned.push(check.absPath);
   } catch (err) {
@@ -219,7 +231,13 @@ function removeMcpEntry(
   }
 }
 
-function cleanClaudeJson(workspaceDir: string, cleaned: string[], errors: RemoveError[]): void {
+function cleanClaudeJson(
+  workspaceDir: string,
+  managedCreated: ReadonlySet<string>,
+  cleaned: string[],
+  removed: string[],
+  errors: RemoveError[]
+): void {
   const check = checkContainedWorkspacePath(workspaceDir, '.claude.json', 'file');
   if (!check.ok) {
     errors.push({ file: '.claude.json', reason: check.reason });
@@ -249,10 +267,108 @@ function cleanClaudeJson(workspaceDir: string, cleaned: string[], errors: Remove
     delete payload.instructions;
   }
   try {
+    if (
+      Object.keys(payload).length === 0 &&
+      !isGitTracked(workspaceDir, '.claude.json') &&
+      managedCreated.has(normalizeManagedKey('.claude.json'))
+    ) {
+      fs.rmSync(check.absPath, { force: true });
+      removed.push(check.absPath);
+      return;
+    }
     atomicWriteFile(check.absPath, `${JSON.stringify(payload, null, 2)}\n`);
     cleaned.push(check.absPath);
   } catch (err) {
     errors.push({ file: '.claude.json', reason: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+function cleanCodexHooks(
+  workspaceDir: string,
+  managedCreated: ReadonlySet<string>,
+  cleaned: string[],
+  removed: string[],
+  errors: RemoveError[]
+): void {
+  const relPath = path.join('.codex', 'hooks.json');
+  const relPosix = '.codex/hooks.json';
+  const check = checkContainedWorkspacePath(workspaceDir, relPath, 'file');
+  if (!check.ok) {
+    errors.push({ file: relPosix, reason: check.reason });
+    return;
+  }
+  if (!check.exists) return;
+
+  let payload: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(check.absPath, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      errors.push({ file: relPosix, reason: 'expected a JSON object' });
+      return;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch (err) {
+    errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+
+  const hooksRaw = payload.hooks;
+  if (!hooksRaw || typeof hooksRaw !== 'object' || Array.isArray(hooksRaw)) return;
+  const hooksObj = { ...(hooksRaw as Record<string, unknown>) };
+  if (!Array.isArray(hooksObj.SessionStart)) return;
+
+  let changed = false;
+  const remainingGroups: unknown[] = [];
+  for (const group of hooksObj.SessionStart) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      remainingGroups.push(group);
+      continue;
+    }
+    const typedGroup = group as { hooks?: unknown; [key: string]: unknown };
+    if (!Array.isArray(typedGroup.hooks)) {
+      remainingGroups.push(group);
+      continue;
+    }
+    const keptHooks = typedGroup.hooks.filter((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+      const cmd = (entry as { command?: unknown }).command;
+      const isHm = typeof cmd === 'string' && /hypersabmemory/i.test(cmd);
+      if (isHm) changed = true;
+      return !isHm;
+    });
+    if (keptHooks.length > 0) {
+      remainingGroups.push({ ...typedGroup, hooks: keptHooks });
+    }
+  }
+
+  if (!changed) return;
+
+  if (remainingGroups.length > 0) {
+    hooksObj.SessionStart = remainingGroups;
+  } else {
+    delete hooksObj.SessionStart;
+  }
+  if (Object.keys(hooksObj).length > 0) {
+    payload.hooks = hooksObj;
+  } else {
+    delete payload.hooks;
+  }
+
+  try {
+    if (
+      Object.keys(payload).length === 0 &&
+      !isGitTracked(workspaceDir, relPosix) &&
+      managedCreated.has(normalizeManagedKey(relPosix))
+    ) {
+      fs.rmSync(check.absPath, { force: true });
+      removed.push(check.absPath);
+      pruneEmptyParents(workspaceDir, relPath, ['.codex']);
+      return;
+    }
+    atomicWriteFile(check.absPath, `${JSON.stringify(payload, null, 2)}\n`);
+    cleaned.push(check.absPath);
+  } catch (err) {
+    errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -264,15 +380,16 @@ export function removeInjection(workspaceDir: string): RemoveResult {
   const cleanedFiles: string[] = [];
   const removedFiles: string[] = [];
   const errors: RemoveError[] = [];
-  const managedCreated = readManagedCreatedFiles(workspaceDir);
+  const { createdFiles: managedCreated } = readManagedFiles(workspaceDir);
 
   for (const relativePath of MARKER_RULE_FILES) {
     stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles, errors);
   }
-  cleanClaudeJson(workspaceDir, cleanedFiles, errors);
+  cleanClaudeJson(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
+  cleanCodexHooks(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
 
   for (const target of MCP_TARGETS) {
-    removeMcpEntry(workspaceDir, target, cleanedFiles, errors);
+    removeMcpEntry(workspaceDir, target, managedCreated, cleanedFiles, removedFiles, errors);
   }
 
   let storeRemoved = false;

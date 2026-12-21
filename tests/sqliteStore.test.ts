@@ -65,15 +65,18 @@ describe('HyperSABMemory — Crash-safe Memory Store (P8)', () => {
     expect(warnSpy).toHaveBeenCalled();
   });
 
-  it('boots clean without throwing when nothing is readable', () => {
+  it('fails closed with MEMORY_STORE_UNREADABLE and preserves corrupt bytes when nothing is readable', () => {
     const dir = tmpDir();
-    fs.writeFileSync(path.join(dir, 'memory_store.json'), 'not json at all', 'utf-8');
+    const corruptBytes = 'not json at all';
+    const primaryPath = path.join(dir, 'memory_store.json');
+    fs.writeFileSync(primaryPath, corruptBytes, 'utf-8');
 
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(() => new SqliteStore(dir)).not.toThrow();
-    const store = new SqliteStore(dir);
-    expect(store.getAll()).toHaveLength(0);
-    expect(warnSpy).toHaveBeenCalled();
+    expect(() => new SqliteStore(dir)).toThrow(/unreadable or corrupt/i);
+    expect(fs.readFileSync(primaryPath, 'utf-8')).toBe(corruptBytes);
+
+    const store = new SqliteStore(dir, true);
+    expect(() => store.getAll()).toThrow(/unreadable or corrupt/i);
+    expect(fs.readFileSync(primaryPath, 'utf-8')).toBe(corruptBytes);
   });
 
   it('keeps the on-disk format byte-identical (array, 2-space indent)', () => {

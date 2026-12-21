@@ -134,7 +134,7 @@ describe('F1 genesis ritual — terminal setup step', () => {
     expect(result.success).toBe(true);
     expect(revCount(fx)).toBe(before);
     expect(git(fx, ['log', '--pretty=%s'])).not.toContain('feat: HyperSABMemory One-Shot Setup Complete');
-    expect(fs.existsSync(path.join(fx, '.cursor', 'mcp.json'))).toBe(true);
+    expect(fs.existsSync(path.join(fx, '.mcp.json'))).toBe(true);
     expect(fs.existsSync(path.join(fx, '.hypersabmemory', 'memory_store.json'))).toBe(true);
   }, 60000);
 

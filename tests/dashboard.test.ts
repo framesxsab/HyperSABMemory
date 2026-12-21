@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
@@ -6,6 +6,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
+import { startTask, checkpointTask } from '../src/cli/taskWorkflow.js';
 
 describe('HyperSABMemory — Dashboard Server API', () => {
   let server: DashboardServer;
@@ -239,5 +241,131 @@ describe('HyperSABMemory — Dashboard Swarm Visibility (F5)', () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('id="swarm-card"');
+  });
+});
+
+describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () => {
+  it('exposes read-only task workflow snapshots and handles empty workspaces cleanly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-tasks-'));
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      const emptyRes = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(emptyRes.status).toBe(200);
+      const emptyData = await emptyRes.json() as { activeCount: number; totalCount: number; truncated: boolean; tasks: unknown[] };
+      expect(emptyData).toEqual({ activeCount: 0, totalCount: 0, truncated: false, tasks: [] });
+
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+      const started = startTask(dir, {
+        goal: 'Dashboard read-only workflow check',
+        sourcePaths: ['src/index.ts'],
+        agent: 'codex-ui',
+        nextAction: 'Verify stale warning'
+      });
+      // Mutate source after pinning -> /api/tasks should surface staleSources cleanly
+      fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const x = 2;\n', 'utf8');
+      checkpointTask(dir, started.shortId, { agent: 'codex-ui', summary: 'Updated handler' });
+
+      const populatedRes = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(populatedRes.status).toBe(200);
+      const pop = await populatedRes.json() as {
+        activeCount: number;
+        totalCount: number;
+        tasks: Array<{ shortId: string; owner: string; staleSources: string[]; revision: number }>;
+      };
+      expect(pop.activeCount).toBe(1);
+      expect(pop.totalCount).toBe(1);
+      expect(pop.tasks[0].shortId).toBe(started.shortId);
+      expect(pop.tasks[0].owner).toBe('codex-ui');
+      expect(pop.tasks[0].revision).toBe(2);
+      expect(pop.tasks[0].staleSources).toContain('src/index.ts');
+
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+      const html = await htmlRes.text();
+      expect(html).toContain('id="tasks-card"');
+      expect(html).toContain('&quot;');
+      expect(html).toContain('&#39;');
+      expect(html).toContain('document.hidden');
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards /api/tasks against non-loopback hosts, bounds payload size, and caches snapshots briefly', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-tasks-hardened-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+
+    // Create 10 tasks so MAX_DASHBOARD_TASKS = 8 truncation triggers cleanly
+    const longGoal = 'G'.repeat(220);
+    for (let i = 0; i < 10; i++) {
+      const t = startTask(dir, {
+        goal: i === 0 ? `${longGoal} tail` : `Task ${i}`,
+        nextAction: i === 0 ? 'N'.repeat(200) : 'Proceed',
+        summary: 'SENSITIVE_SUMMARY_DO_NOT_LEAK',
+        decisions: ['DECISION_TEXT_DO_NOT_LEAK'],
+        sourcePaths: ['src/a.ts'],
+        agent: `agent-${i}`
+      });
+      if (i > 0 && i <= 3) {
+        checkpointTask(dir, t.shortId, {
+          agent: `agent-${i}`,
+          evidencePaths: ['src/a.ts'],
+          checks: ['unit pass'],
+          complete: true
+        });
+      }
+    }
+
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      // Non-loopback Host header on GET /api/tasks must be rejected (403)
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: '/api/tasks', method: 'GET', headers: { host: 'evil.example' } },
+          (res) => { res.resume(); resolve(res.statusCode ?? 0); }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(rebindStatus).toBe(403);
+
+      const methodRes = await fetch(`http://127.0.0.1:${port}/api/tasks`, { method: 'DELETE' });
+      expect(methodRes.status).toBe(405);
+
+      const listSpy = vi.spyOn(TaskLedger.prototype, 'list');
+      const r1 = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(r1.status).toBe(200);
+      const snap = await r1.json() as {
+        activeCount: number;
+        totalCount: number;
+        truncated: boolean;
+        tasks: Array<Record<string, unknown>>;
+      };
+      expect(snap.totalCount).toBe(10);
+      expect(snap.activeCount).toBe(7);
+      expect(snap.truncated).toBe(true);
+      expect(snap.tasks).toHaveLength(8);
+      // Active tasks prioritized ahead of reported_complete tasks
+      expect(snap.tasks.slice(0, 7).every((t) => t.state !== 'reported_complete')).toBe(true);
+
+      const first = snap.tasks.find((t) => String(t.goal).startsWith('GGGG'))!;
+      expect(String(first.goal).length).toBeLessThanOrEqual(160);
+      expect(String(first.nextAction).length).toBeLessThanOrEqual(140);
+      expect(first.summary).toBeUndefined();
+      expect(first.decisions).toBeUndefined();
+
+      // Immediate second poll within 2.5s TTL hits cache instead of re-reading/re-hashing
+      const r2 = await fetch(`http://127.0.0.1:${port}/api/tasks`);
+      expect(r2.status).toBe(200);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      listSpy.mockRestore();
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

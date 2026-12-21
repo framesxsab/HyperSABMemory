@@ -12,7 +12,7 @@ import { HybridSearchEngine, HybridSearchResult } from '../src/memory/hybridSear
 import * as fs from 'fs';
 import fsDefault from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { removeTestDirs, matchesTargetFile } from './testUtils.js';
+import { removeTestDirs, spyWorkspaceFileReads } from './testUtils.js';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -389,17 +389,13 @@ describe('HyperSABMemory — Hybrid MCP Query (P7)', () => {
       expect(nearMiss.answerVerified).toBe(false);
       searchSpy.mockRestore();
 
-      const origRead = fsDefault.readFileSync;
       let mutatedAfterCapture = false;
-      const readSpy = vi.spyOn(fsDefault, 'readFileSync').mockImplementation(((file: Parameters<typeof origRead>[0], options?: Parameters<typeof origRead>[1]) => {
-        const result = origRead(file, options);
-        if (matchesTargetFile(file, targetPath) && !mutatedAfterCapture) {
+      spyWorkspaceFileReads(targetPath, () => {
+        if (!mutatedAfterCapture) {
           mutatedAfterCapture = true;
           fs.writeFileSync(targetPath, rewrittenService);
         }
-        return result;
-      }) as typeof origRead);
-      syncBuiltinESMExports();
+      });
       try {
         const staleRes = await client.callTool({
           name: 'hypersabmemory_query_evidence',
@@ -410,7 +406,7 @@ describe('HyperSABMemory — Hybrid MCP Query (P7)', () => {
         expect(stalePacket.evidence.some((item: any) => item.source.path === 'service.ts')).toBe(false);
         expect(stalePacket.staleSources).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'service.ts', status: 'modified' })]));
       } finally {
-        readSpy.mockRestore();
+        vi.restoreAllMocks();
         syncBuiltinESMExports();
       }
     } finally {

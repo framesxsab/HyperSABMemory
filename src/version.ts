@@ -14,3 +14,15 @@ export function getPackageVersion(): string {
     return '0.0.0';
   }
 }
+
+export function isPrereleaseVersion(version: string): boolean {
+  return version.includes('-');
+}
+
+export function formatNpxPackageSpec(version: string = getPackageVersion()): string {
+  return isPrereleaseVersion(version) ? `hypersabmemory@${version}` : 'hypersabmemory';
+}
+
+export function formatCliInvocation(version: string = getPackageVersion()): string {
+  return isPrereleaseVersion(version) ? `npx -y hypersabmemory@${version}` : 'hypersabmemory';
+}

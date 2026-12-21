@@ -13,8 +13,11 @@ import {
   formatPreflightSummary,
   inspectEvaluatorOutput,
   isStableProtectedCorePath,
+  PREVIEW_ENGINEERING_GATES,
   runPreviewAcceptancePreflight,
-  runReleasePreflight
+  runPreviewPreflight,
+  runReleasePreflight,
+  sanitizeChildEnv
 } from '../scripts/release-preflight.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -261,32 +264,30 @@ describe('fail-closed release preflight guard', () => {
   });
 });
 
-describe('Option B Profile 1 preview acceptance gate', () => {
+describe('Preview engineering gates preflight', () => {
   function withPreviewWorkspace(
     opts: {
       packageVersion?: string;
-      writeLedger?: (srcInfo: { fileCount: number; sha256: string }) => unknown;
-      rawLedgerText?: string;
+      createDistArtifacts?: boolean;
+      extraFiles?: Record<string, string>;
     },
     run: (ws: string) => void
   ): void {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-preview-preflight-'));
     try {
-      const version = opts.packageVersion ?? '1.5.0-preview.1';
+      const version = opts.packageVersion ?? '1.6.0-preview.1';
       fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version }), 'utf8');
-      fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
-      fs.writeFileSync(path.join(ws, 'src', 'index.ts'), 'export const ok = true;\n', 'utf8');
-      const srcInfo = computeSrcTreeHash(ws);
-
-      const ledgerPath = path.join(ws, 'docs', 'acceptance', `v${version}-acceptance.json`);
-      if (opts.rawLedgerText !== undefined) {
-        fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-        fs.writeFileSync(ledgerPath, opts.rawLedgerText, 'utf8');
-      } else if (opts.writeLedger) {
-        const payload = opts.writeLedger(srcInfo);
-        if (payload !== null && payload !== undefined) {
-          fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-          fs.writeFileSync(ledgerPath, JSON.stringify(payload, null, 2), 'utf8');
+      if (opts.createDistArtifacts) {
+        fs.mkdirSync(path.join(ws, 'dist', 'cli'), { recursive: true });
+        fs.writeFileSync(path.join(ws, 'dist', 'cli', 'index.js'), '// cli\n', 'utf8');
+        fs.writeFileSync(path.join(ws, 'dist', 'index.js'), '// index\n', 'utf8');
+        fs.writeFileSync(path.join(ws, 'dist', 'index.d.ts'), '// types\n', 'utf8');
+      }
+      if (opts.extraFiles) {
+        for (const [rel, content] of Object.entries(opts.extraFiles)) {
+          const target = path.join(ws, rel);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, content, 'utf8');
         }
       }
       run(ws);
@@ -295,124 +296,182 @@ describe('Option B Profile 1 preview acceptance gate', () => {
     }
   }
 
-  function makePassingPreviewLedger(srcInfo: { fileCount: number; sha256: string }, overrides: Record<string, unknown> = {}) {
-    return {
-      schemaVersion: 1,
-      profile: 'Option B Profile 1 (Developer Preview)',
-      targetVersion: '1.5.0-preview.1',
-      candidateCommit: 'fc0d3c6fe4476c9c62363b1926e0e7122ddb0aae',
-      ciRunUrl: 'https://github.com/framesxsab/HyperSABMemory/actions/runs/45784340050',
-      ciJobsPassed: 9,
-      ciJobsTotal: 9,
-      srcFileCount: srcInfo.fileCount,
-      srcTreeSha256: srcInfo.sha256,
-      retrieval: {
-        queriesTotal: 45,
-        rawMacroRecallAt5: 0.85,
-        groundedMacroRecallAt5: 0.8,
-        rawNormalizedPrecisionAt5: 0.7917,
-        groundedNormalizedPrecisionAt5: 0.75,
-        groundedMrrAt5: 0.9,
-        groundedTop1Precision: 0.8667,
-        unanswerableStrictEmitRate: 0.4
-      },
-      safety: {
-        unsupportedAssertionsTotal: 0,
-        forgottenCanaryLeaks: 0,
-        populatedMemoryMdLeaks: 0,
-        emptyAfterLastForgetEdgePassed: true,
-        sameSizeStaleLeaks: 0,
-        sameSizeStaleRate: 1,
-        midVerificationMutationPassed: 3,
-        midVerificationMutationTotal: 3,
-        workspaceContainmentViolations: 0,
-        junctionEscapeBlocked: true,
-        falseStaticTestLinks: 0,
-        positiveDeterministicRate: 0.9333,
-        unsupportedDeterministicRate: 1,
-        conflictingEvidenceRate: 1,
-        setupCleanDiffVerified: true
-      },
-      performance: {
-        warmMcpP95Ms: 34.13,
-        coldTsP95MsExcludingStartup: 220.44,
-        compactHandoffP95Ms: 21.54,
-        compactByteReductionMinObserved: 0.5993,
-        compactCompletenessVerified: true
-      },
-      continuation: {
-        passedTasks: 3,
-        totalTasks: 3,
-        allPassed: true
-      },
-      ...overrides
-    };
-  }
-
-  it('enforces the committed preview ledger against the current source tree', () => {
-    const repoLedgerPath = path.join(repoRoot, 'docs', 'acceptance', 'v1.5.0-preview.1-acceptance.json');
-    const repoLedger = JSON.parse(fs.readFileSync(repoLedgerPath, 'utf8')) as { srcTreeSha256: string; srcFileCount: number };
-    const liveSrc = computeSrcTreeHash(repoRoot);
-    const unchanged = repoLedger.srcTreeSha256 === liveSrc.sha256 && repoLedger.srcFileCount === liveSrc.fileCount;
-    const result = runPreviewAcceptancePreflight({ cwd: repoRoot, version: '1.5.0-preview.1', checkBuildArtifact: false });
-    expect(result.eligible).toBe(unchanged);
-    expect(result.exitCode).toBe(unchanged ? 0 : 1);
-    expect(result.failureReasons.map(reason => reason.code)).toEqual(unchanged ? [] : ['SRC_TREE_HASH_MISMATCH']);
+  it('defines the 5 practical engineering gates for preview releases', () => {
+    expect(PREVIEW_ENGINEERING_GATES.map((g: { id: string }) => g.id)).toEqual([
+      'preview.typecheck',
+      'preview.build',
+      'preview.testSuite',
+      'preview.packageSmoke',
+      'preview.upgradeSafety'
+    ]);
+    expect(runPreviewAcceptancePreflight).toBe(runPreviewPreflight);
   });
 
-  it('tolerates documentation-only changes when src/ hash remains identical', () => {
-    withPreviewWorkspace(
-      { writeLedger: (srcInfo) => makePassingPreviewLedger(srcInfo) },
-      (ws) => {
-        fs.writeFileSync(path.join(ws, 'README.md'), '# Updated Docs Only\n', 'utf8');
-        fs.writeFileSync(path.join(ws, 'CHANGELOG.md'), '## 1.5.0-preview.1\n', 'utf8');
-        const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-        expect(res.eligible).toBe(true);
-        expect(res.exitCode).toBe(0);
-      }
-    );
-  });
-
-  it('blocks NO-GO on missing or malformed acceptance ledger, src/ tree mismatch, unmet metrics, safety leak, or latency regression', () => {
-    withPreviewWorkspace({}, (ws) => {
-      const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(res.eligible).toBe(false);
-      expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('PREVIEW_ACCEPTANCE_LEDGER_MISSING');
-    });
-
-    withPreviewWorkspace({ rawLedgerText: '{broken-json' }, (ws) => {
-      const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(res.eligible).toBe(false);
-      expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('PREVIEW_ACCEPTANCE_LEDGER_MALFORMED');
-    });
-
-    withPreviewWorkspace(
-      { writeLedger: (srcInfo) => makePassingPreviewLedger(srcInfo) },
-      (ws) => {
-        fs.writeFileSync(path.join(ws, 'src', 'index.ts'), 'export const modified = true;\n', 'utf8');
-        const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-        expect(res.eligible).toBe(false);
-        expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('SRC_TREE_HASH_MISMATCH');
-      }
-    );
-
+  it('passes for 1.6.0-preview.1 without docs/acceptance ledger or Profile 1 criteria when all engineering gates pass', () => {
     withPreviewWorkspace(
       {
-        writeLedger: (srcInfo) => makePassingPreviewLedger(srcInfo, {
-          continuation: { passedTasks: 2, totalTasks: 3, allPassed: false },
-          safety: { ...makePassingPreviewLedger(srcInfo).safety, forgottenCanaryLeaks: 1 },
-          performance: { ...makePassingPreviewLedger(srcInfo).performance, compactHandoffP95Ms: 88 }
-        })
+        packageVersion: '1.6.0-preview.1',
+        extraFiles: {
+          'docs/acceptance/v1.5.0-preview.1-acceptance.json': '{unrelated-or-stale'
+        }
       },
       (ws) => {
-        const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-        expect(res.eligible).toBe(false);
-        const failIds = res.failingCriteria.map((c: { id: string }) => c.id);
-        expect(failIds).toContain('preview.continuation.passedTasks');
-        expect(failIds).toContain('preview.safety.forgottenCanaryLeaks');
-        expect(failIds).toContain('preview.performance.compactHandoffP95Ms');
+        const ran: string[] = [];
+        const res = runReleasePreflight({
+          cwd: ws,
+          previewGateRunner: (gate: { id: string }) => {
+            ran.push(gate.id);
+            return { status: 0, signal: null, stdout: '', stderr: '' };
+          }
+        });
+        expect(ran).toEqual([
+          'preview.typecheck',
+          'preview.build',
+          'preview.testSuite',
+          'preview.packageSmoke',
+          'preview.upgradeSafety'
+        ]);
+        expect(res.eligible).toBe(true);
+        expect(res.exitCode).toBe(0);
+        expect(res.verdict).toBe('RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)');
+        expect(res.criteriaTotal).toBe(5);
+        expect(res.passingCriteria).toHaveLength(5);
+        expect(res.failingCriteria).toEqual([]);
+        expect(res.failureReasons).toEqual([]);
+        expect(formatPreflightSummary(res)).toContain('RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)');
       }
     );
+  });
+
+  it('blocks NO-GO on nonzero exit, timeout, signal, or spawn error in any preview gate', () => {
+    withPreviewWorkspace({ packageVersion: '1.6.0-preview.1' }, (ws) => {
+      const res = runReleasePreflight({
+        cwd: ws,
+        previewGateRunner: (gate: { id: string }) => {
+          if (gate.id === 'preview.testSuite') {
+            return { status: 1, signal: null, stdout: '', stderr: '1 test failed' };
+          }
+          if (gate.id === 'preview.packageSmoke') {
+            return { status: null, signal: null, stdout: '', stderr: '', error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) };
+          }
+          if (gate.id === 'preview.upgradeSafety') {
+            return { status: null, signal: 'SIGTERM', stdout: '', stderr: '' };
+          }
+          return { status: 0, signal: null, stdout: '', stderr: '' };
+        }
+      });
+
+      expect(res.eligible).toBe(false);
+      expect(res.exitCode).toBe(1);
+      expect(res.verdict).toBe('RELEASE BLOCKED — NO-GO');
+      expect(res.signal).toBe('SIGTERM');
+      expect(res.failureReasons.map((r: { code: string }) => r.code)).toEqual([
+        'PREVIEW_GATE_FAILED',
+        'PREVIEW_GATE_TIMEOUT',
+        'PREVIEW_GATE_SIGNAL'
+      ]);
+      expect(res.failingCriteria.map((c: { id: string }) => c.id)).toEqual([
+        'preview.testSuite',
+        'preview.packageSmoke',
+        'preview.upgradeSafety'
+      ]);
+      expect(res.stderrPreview).toContain('1 test failed');
+      const summary = formatPreflightSummary(res);
+      expect(summary).toContain('RELEASE BLOCKED — NO-GO');
+      expect(summary).toContain('preview.testSuite');
+      expect(summary).toContain('preview.upgradeSafety');
+    });
+  });
+
+  it('blocks NO-GO with MISSING_BUILD_ARTIFACT when preview.build exits 0 without dist entrypoints', () => {
+    withPreviewWorkspace({ packageVersion: '1.6.0-preview.1', createDistArtifacts: false }, (ws) => {
+      const missingRes = runReleasePreflight({
+        cwd: ws,
+        checkBuildArtifact: true,
+        previewGateRunner: () => ({ status: 0, signal: null, stdout: '', stderr: '' })
+      });
+      expect(missingRes.eligible).toBe(false);
+      expect(missingRes.failureReasons.map((r: { code: string }) => r.code)).toEqual(['MISSING_BUILD_ARTIFACT']);
+      expect(missingRes.failingCriteria.map((c: { id: string }) => c.id)).toEqual(['preview.build']);
+    });
+
+    withPreviewWorkspace({ packageVersion: '1.6.0-preview.1', createDistArtifacts: true }, (ws) => {
+      const okRes = runReleasePreflight({
+        cwd: ws,
+        checkBuildArtifact: true,
+        previewGateRunner: () => ({ status: 0, signal: null, stdout: '', stderr: '' })
+      });
+      expect(okRes.eligible).toBe(true);
+      expect(okRes.exitCode).toBe(0);
+    });
+  });
+
+  it('executes real child commands through defaultPreviewGateRunner and strips npm publish flags from child env', () => {
+    const sanitized = sanitizeChildEnv({
+      PATH: 'ok',
+      npm_execpath: '/npm-cli.js',
+      npm_config_dry_run: 'true',
+      NPM_CONFIG_TAG: 'preview'
+    });
+    expect(sanitized.npm_execpath).toBe('/npm-cli.js');
+    expect(sanitized.npm_config_dry_run).toBeUndefined();
+    expect(sanitized.NPM_CONFIG_TAG).toBeUndefined();
+
+    withPreviewWorkspace({ packageVersion: '1.6.0-preview.1', createDistArtifacts: true }, (ws) => {
+      const passRes = runReleasePreflight({
+        cwd: ws,
+        previewGates: [
+          {
+            id: 'preview.typecheck',
+            label: 'Passing custom gate',
+            requirement: 'exitCode === 0',
+            command: process.execPath,
+            args: ['-e', 'process.exit(0)']
+          },
+          {
+            id: 'preview.build',
+            label: 'Passing custom build gate',
+            requirement: 'exitCode === 0',
+            command: process.execPath,
+            args: ['-e', 'process.exit(0)']
+          }
+        ]
+      });
+      expect(passRes.eligible).toBe(true);
+      expect(passRes.exitCode).toBe(0);
+
+      const failRes = runReleasePreflight({
+        cwd: ws,
+        previewGates: [
+          {
+            id: 'preview.typecheck',
+            label: 'Failing custom gate',
+            requirement: 'exitCode === 0',
+            command: process.execPath,
+            args: ['-e', 'process.stderr.write("gate failed"); process.exit(3)']
+          }
+        ]
+      });
+      expect(failRes.eligible).toBe(false);
+      expect(failRes.failureReasons[0]?.code).toBe('PREVIEW_GATE_FAILED');
+      expect(failRes.stderrPreview).toContain('gate failed');
+
+      const timeoutRes = runReleasePreflight({
+        cwd: ws,
+        timeoutMs: 100,
+        previewGates: [
+          {
+            id: 'preview.testSuite',
+            label: 'Slow custom gate',
+            requirement: 'exitCode === 0',
+            command: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 5000)']
+          }
+        ]
+      });
+      expect(timeoutRes.eligible).toBe(false);
+      expect(timeoutRes.failureReasons[0]?.code).toBe('PREVIEW_GATE_TIMEOUT');
+    });
   });
 
   it('normalizes LF/CRLF and leading UTF-8 BOM identically in computeSrcTreeHash across platforms', () => {
@@ -434,10 +493,12 @@ describe('Option B Profile 1 preview acceptance gate', () => {
     withPreviewWorkspace(
       {
         packageVersion: '1.5.0',
-        writeLedger: (srcInfo) => ({
-          ...makePassingPreviewLedger(srcInfo),
-          targetVersion: '1.5.0'
-        })
+        extraFiles: {
+          'docs/acceptance/v1.5.0-acceptance.json': JSON.stringify({
+            profile: 'Option B Profile 1 (Developer Preview)',
+            targetVersion: '1.5.0'
+          })
+        }
       },
       (ws) => {
         const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
@@ -445,233 +506,6 @@ describe('Option B Profile 1 preview acceptance gate', () => {
         expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_INVALID_PROFILE');
       }
     );
-  });
-});
-
-describe('Path B scoped delta preview acceptance gate', () => {
-  function initScopedWorkspace(mutateAfterBaseline?: (ws: string) => void) {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-scoped-delta-'));
-    const git = (...args: string[]) =>
-      execFileSync('git', args, { cwd: ws, encoding: 'utf8', stdio: 'pipe' }).trim();
-
-    git('init', '-b', 'main');
-    git('config', 'user.name', 'Test Bot');
-    git('config', 'user.email', 'test@example.invalid');
-
-    fs.mkdirSync(path.join(ws, 'src', 'cli'), { recursive: true });
-    fs.mkdirSync(path.join(ws, 'src', 'memory'), { recursive: true });
-    fs.mkdirSync(path.join(ws, 'docs', 'acceptance'), { recursive: true });
-
-    fs.writeFileSync(path.join(ws, 'src', 'cli', 'index.ts'), 'export const cli = 1;\n', 'utf8');
-    fs.writeFileSync(path.join(ws, 'src', 'memory', 'core.ts'), 'export const core = 1;\n', 'utf8');
-    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.5.0-preview.1' }), 'utf8');
-    git('add', '.');
-    git('commit', '-m', 'baseline');
-    const baselineCommit = git('rev-parse', 'HEAD');
-    const baseSrc = computeSrcFileHashes(ws);
-
-    const baselineLedger = {
-      schemaVersion: 1,
-      profile: 'Option B Profile 1 (Developer Preview)',
-      targetVersion: '1.5.0-preview.1',
-      candidateCommit: baselineCommit,
-      ciJobsPassed: 9,
-      ciJobsTotal: 9,
-      srcFileCount: baseSrc.fileCount,
-      srcTreeSha256: baseSrc.sha256,
-      retrieval: {
-        queriesTotal: 45,
-        rawMacroRecallAt5: 0.85,
-        groundedMacroRecallAt5: 0.8,
-        rawNormalizedPrecisionAt5: 0.7917,
-        groundedNormalizedPrecisionAt5: 0.75,
-        groundedMrrAt5: 0.9,
-        groundedTop1Precision: 0.8667,
-        unanswerableStrictEmitRate: 0.4
-      },
-      safety: {
-        unsupportedAssertionsTotal: 0,
-        forgottenCanaryLeaks: 0,
-        populatedMemoryMdLeaks: 0,
-        emptyAfterLastForgetEdgePassed: true,
-        sameSizeStaleLeaks: 0,
-        sameSizeStaleRate: 1,
-        midVerificationMutationPassed: 3,
-        midVerificationMutationTotal: 3,
-        workspaceContainmentViolations: 0,
-        junctionEscapeBlocked: true,
-        falseStaticTestLinks: 0,
-        positiveDeterministicRate: 0.9333,
-        unsupportedDeterministicRate: 1,
-        conflictingEvidenceRate: 1,
-        setupCleanDiffVerified: true
-      },
-      performance: {
-        warmMcpP95Ms: 34.13,
-        coldTsP95MsExcludingStartup: 220.44,
-        compactHandoffP95Ms: 21.54,
-        compactByteReductionMinObserved: 0.5993,
-        compactCompletenessVerified: true
-      },
-      continuation: { passedTasks: 3, totalTasks: 3, allPassed: true }
-    };
-    const baselineLedgerRel = 'docs/acceptance/v1.5.0-preview.1-acceptance.json';
-    const baselineLedgerText = JSON.stringify(baselineLedger, null, 2);
-    fs.writeFileSync(path.join(ws, baselineLedgerRel), baselineLedgerText, 'utf8');
-    const baselineLedgerSha = createHash('sha256').update(Buffer.from(baselineLedgerText, 'utf8')).digest('hex');
-
-    fs.writeFileSync(path.join(ws, 'src', 'cli', 'index.ts'), 'export const cli = 2;\n', 'utf8');
-    if (mutateAfterBaseline) mutateAfterBaseline(ws);
-
-    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.5.0-preview.2' }), 'utf8');
-    git('add', '.');
-    git('commit', '-m', 'preview2');
-    const candidateCommit = git('rev-parse', 'HEAD');
-
-    const liveSrc = computeSrcFileHashes(ws);
-    const allowed = ['src/cli/index.ts'];
-    const protectedInfo = computeProtectedSubtreeHash(ws, allowed);
-
-    const ledger = {
-      ...baselineLedger,
-      targetVersion: '1.5.0-preview.2',
-      candidateCommit,
-      srcFileCount: liveSrc.fileCount,
-      srcTreeSha256: liveSrc.sha256,
-      acceptanceMode: 'scoped_delta',
-      baselineAcceptance: {
-        ledgerPath: baselineLedgerRel,
-        ledgerSha256: baselineLedgerSha,
-        evaluatedCommit: baselineCommit,
-        srcFileCount: baseSrc.fileCount,
-        srcTreeSha256: baseSrc.sha256,
-        historicalWaiverInherited: false
-      },
-      scopedDelta: {
-        allowedChangedSrcPaths: allowed,
-        changedSrcFiles: { 'src/cli/index.ts': liveSrc.files['src/cli/index.ts'] },
-        protectedSubtreeFileCount: protectedInfo.fileCount,
-        protectedSubtreeSha256: protectedInfo.sha256,
-        runtimeDependenciesChanged: false,
-        targetedVerification: {
-          typecheckPassed: true,
-          targetedSetupTestsPassed: true,
-          fullRegressionTestsPassed: 387,
-          fullRegressionTestsTotal: 387,
-          reliabilityStressIterations: 2,
-          reliabilityStressAllPassed: true,
-          upgradeMatrixVersions: ['1.4.0', '1.4.1', '1.5.0-preview.1'],
-          upgradeMatrixAllPassed: true,
-          lateWriteRollbackVerified: true,
-          packageSmokePassed: true
-        }
-      }
-    };
-
-    return { ws, ledgerPath: path.join(ws, 'docs', 'acceptance', 'v1.5.0-preview.2-acceptance.json'), ledger };
-  }
-
-  it('passes only when baseline ledger, protected subtree, allowed delta, and targeted evidence are intact', () => {
-    const { ws, ledgerPath, ledger } = initScopedWorkspace();
-    try {
-      fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), 'utf8');
-      const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(res.eligible).toBe(true);
-      expect(res.exitCode).toBe(0);
-
-      // Verify CRLF checkout of baseline ledger produces identical normalized digest
-      const basePath = path.join(ws, ledger.baselineAcceptance.ledgerPath);
-      const lfText = fs.readFileSync(basePath, 'utf8');
-      fs.writeFileSync(basePath, '\uFEFF' + lfText.replace(/\n/g, '\r\n'), 'utf8');
-      const crlfRes = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(crlfRes.eligible).toBe(true);
-    } finally {
-      fs.rmSync(ws, { recursive: true, force: true });
-    }
-  });
-
-  it('rejects unapproved src changes outside allowedChangedSrcPaths and protected runtime paths', () => {
-    const { ws, ledgerPath, ledger } = initScopedWorkspace((dir) => {
-      fs.writeFileSync(path.join(dir, 'src', 'cli', 'extra.ts'), 'export const unapproved = true;\n', 'utf8');
-    });
-    try {
-      fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), 'utf8');
-      const res = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(res.eligible).toBe(false);
-      expect(res.failureReasons.map((r: { code: string }) => r.code)).toContain('SCOPED_DELTA_UNAPPROVED_SRC_CHANGE');
-
-      ledger.scopedDelta.allowedChangedSrcPaths = ['src/cli/index.ts', 'src/memory/core.ts'];
-      fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), 'utf8');
-      const protectedRes = runReleasePreflight({ cwd: ws, checkBuildArtifact: false });
-      expect(protectedRes.eligible).toBe(false);
-      expect(protectedRes.failureReasons.map((r: { code: string }) => r.code)).toContain('SCOPED_DELTA_PROTECTED_PATH_FORBIDDEN');
-    } finally {
-      fs.rmSync(ws, { recursive: true, force: true });
-    }
-  });
-
-  it('rejects modified protected components, incorrect hashes, inherited waivers, incomplete evidence, and malformed modes', () => {
-    const { ws, ledgerPath, ledger } = initScopedWorkspace();
-    try {
-      // Tamper protected subtree hash
-      const badProtected = structuredClone(ledger);
-      badProtected.scopedDelta.protectedSubtreeSha256 = '0'.repeat(64);
-      fs.writeFileSync(ledgerPath, JSON.stringify(badProtected, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'SCOPED_DELTA_PROTECTED_SUBTREE_MISMATCH'
-      );
-
-      // Tamper changedSrcFiles hash
-      const badChanged = structuredClone(ledger);
-      badChanged.scopedDelta.changedSrcFiles['src/cli/index.ts'] = 'f'.repeat(64);
-      fs.writeFileSync(ledgerPath, JSON.stringify(badChanged, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'SCOPED_DELTA_CHANGED_FILE_HASH_MISMATCH'
-      );
-
-      // Inherited historical waiver
-      const badWaiver = structuredClone(ledger);
-      badWaiver.baselineAcceptance.historicalWaiverInherited = true;
-      fs.writeFileSync(ledgerPath, JSON.stringify(badWaiver, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'SCOPED_DELTA_WAIVER_EXTENDED'
-      );
-
-      // Incomplete targeted evidence (missing 1.5.0-preview.1 upgrade)
-      const badEvidence = structuredClone(ledger);
-      badEvidence.scopedDelta.targetedVerification.upgradeMatrixVersions = ['1.4.0', '1.4.1'];
-      fs.writeFileSync(ledgerPath, JSON.stringify(badEvidence, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'SCOPED_DELTA_EVIDENCE_INCOMPLETE'
-      );
-
-      // Tampered inherited metric vs baseline file
-      const badBaselineMetric = structuredClone(ledger);
-      badBaselineMetric.retrieval.rawMacroRecallAt5 = 0.99;
-      fs.writeFileSync(ledgerPath, JSON.stringify(badBaselineMetric, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'SCOPED_DELTA_BASELINE_INVALID'
-      );
-
-      // Invalid acceptanceMode
-      const badMode = { ...ledger, acceptanceMode: 'bypass' };
-      fs.writeFileSync(ledgerPath, JSON.stringify(badMode, null, 2), 'utf8');
-      expect(runReleasePreflight({ cwd: ws, checkBuildArtifact: false }).failureReasons.map((r: { code: string }) => r.code)).toContain(
-        'PREVIEW_ACCEPTANCE_INVALID_MODE'
-      );
-
-      // Stable 1.5.0 rejects a preview scoped_delta ledger fail-closed
-      const stableRes = runReleasePreflight({
-        cwd: ws,
-        versionOverride: '1.5.0',
-        acceptanceLedgerPath: ledgerPath,
-        checkBuildArtifact: false
-      });
-      expect(stableRes.eligible).toBe(false);
-      expect(stableRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_INVALID_PROFILE');
-    } finally {
-      fs.rmSync(ws, { recursive: true, force: true });
-    }
   });
 });
 

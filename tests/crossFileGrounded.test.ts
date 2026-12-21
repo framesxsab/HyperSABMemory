@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
-import { matchesTargetFile } from './testUtils.js';
+import { spyWorkspaceFileReads } from './testUtils.js';
 
 it('answers an explicitly referenced decision and constraint from two current task sources', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-cross-file-'));
@@ -69,14 +69,11 @@ it('rechecks both supporting sources before returning the cross-file assertion',
     fs.writeFileSync(constraint, original);
     const ledger = new TaskLedger(dir);
     const task = ledger.create({ goal: 'check', acceptanceCriteria: ['inspect'], sourceRefs: ['decision.md', 'constraint.md'] });
-    const read = fs.readFileSync;
     let reads = 0;
-    vi.spyOn(fsDefault, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, options?: unknown) => {
-      const value = read(file, options as never);
-      if (matchesTargetFile(file, constraint) && ++reads === 1) fs.writeFileSync(constraint, original.replace('Survive', 'Changed'));
-      return value;
-    }) as typeof fs.readFileSync);
-    syncBuiltinESMExports();
+    spyWorkspaceFileReads(constraint, (count) => {
+      reads = count;
+      if (count === 1) fs.writeFileSync(constraint, original.replace('Survive', 'Changed'));
+    });
     const response = executeTaskTool(dir, ledger, 'hypersabmemory_task_grounded_query', { taskId: task.id, query: 'What constraint in `constraint.md` is recorded for the decision in `decision.md`?' });
     expect(response?.structuredContent).toMatchObject({ status: 'STALE_EVIDENCE', canAssert: false, evidence: [], assertions: [] });
   } finally { vi.restoreAllMocks(); syncBuiltinESMExports(); fs.rmSync(dir, { recursive: true, force: true }); }

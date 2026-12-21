@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -91,8 +91,10 @@ try {
   assertSameInstalledCliEntry(generatedEntry.args[0], cli, 'setup points directly to the installed dist/cli/index.js entry');
   assert.equal(generatedEntry.args[1], 'mcp', 'setup passes the mcp subcommand');
   const cursorConfigPath = path.join(workspace, '.cursor', 'mcp.json');
+  assert.ok(!existsSync(cursorConfigPath), 'default setup skips .cursor/mcp.json when no Cursor marker exists');
+  execFileSync(process.execPath, [cli, 'setup', '--targets', 'cursor'], { cwd: workspace, stdio: 'pipe' });
   const cursorConfig = JSON.parse(readFileSync(cursorConfigPath, 'utf8'));
-  assert.deepEqual(cursorConfig.mcpServers.hypersabmemory, generatedEntry, 'setup writes the direct Cursor MCP entry');
+  assert.deepEqual(cursorConfig.mcpServers.hypersabmemory, generatedEntry, 'setup --targets cursor writes the direct Cursor MCP entry');
   const handshake = await verifyMcpLaunch(workspace, 10_000);
   assert.ok(handshake.ok, handshake.detail);
 

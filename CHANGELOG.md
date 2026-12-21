@@ -6,6 +6,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.0-preview.3] - 2026-12-21
+
+Resume work across coding agents with a compact handoff that identifies the edit target, failed approaches, and changes since the previous checkpoint.
+
+- **Time-Travel Drift Engine** checks SHA-256 pins and labels them VERIFIED, DRIFTED, or SUPERSEDED. Eligible changed files include a bounded Git diff.
+- **Active Dead-End Quarantine** flags rejected approaches with their failure signatures. A changed target hash lifts the warning.
+- **2 ms Zero-Tax Gate** returned zero injected tokens on unrelated requests. The two measured MCP medians were 2.18 and 1.86 ms, below the 25 ms gate.
+- **Session ROI Receipt + Relay Dashboard** shows handoffs, pin status, quarantine counts, recovery time and estimated cold-read savings. Open it with `hypersabmemory dashboard`.
+
+### Matched Codex benchmark
+
+Two counterbalanced pairs per scenario on the 29-file ParcelDesk fixture at [602e630](https://github.com/framesxsab/HyperSABMemory/commit/602e63016aaf552b5c43f0bebb5798389ce336cd). All 12 arms passed. Each cell gives mean calls / wall seconds / total input and output tokens, with tokens rounded to whole numbers.
+
+| Scenario | Arm | Agent B recovery | Full A+B |
+|---|---|---|---|
+| Dead-End | Baseline | 5.5 / 46.93 / 141,825 | 7.5 / 70.93 / 217,074 |
+| Dead-End | HSM | 4.5 / 38.87 / 135,267 | 6.5 / 63.09 / 210,516 |
+| Drift | Baseline | 5 / 51.05 / 151,699 | 8 / 79.74 / 250,403 |
+| Drift | HSM | 4.5 / 38.70 / 135,781 | 7.5 / 67.55 / 234,486 |
+
+Recovery averaged 17.2% faster on Dead-End and 24.2% faster on Drift. These are small synthetic comparisons using real Codex sessions. Results may vary. Run `hypersabmemory bench --pairs 2 --json` with a signed-in Codex CLI to reproduce the comparison using your quota.
+
+## [1.6.0-preview.2] - 2026-12-10
+
+### Fixed
+
+- Pinned prerelease npm specs (`hypersabmemory@1.6.0-preview.2`) in generated `online_npx` MCP configs, CLI fallback commands (`AGENTS.md`, `SKILL.md`), and `.codex/hooks.json`, while keeping stable releases untagged.
+- Recorded all setup-created and setup-modified files (including `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `AGENTS.md`, and `.codex/hooks.json`) in `.hypersabmemory/managed_files.json` so `hypersabmemory remove` restores a clean git status.
+- Replaced blind multi-IDE adapter dumping in `setup` / `inject` with workspace tool marker auto-detection plus minimal default (`.mcp.json` + `AGENTS.md`) and explicit `--targets <csv>` / `--all` opt-in flags.
+- Replaced bash/python3 `.codex/hooks.json` snippets with a cross-platform `node -e` one-liner safe on Windows and POSIX.
+- Removed the dummy `"Initialized HyperSABMemory ..."` setup record from injected context blocks and normalized generated templates and seeded facts to plain ASCII (`--`, `...`).
+
+## [1.6.0-preview.1] - 2026-12-06
+
+> **Experimental Release Candidate (`--tag preview`)**: Distinct from published npm `hypersabmemory@1.5.0`. Keeps `.hypersabmemory/memory_store.json` (JSON backend) as the default persistence engine. Experimental SQLite Schema V2 (`research/sqlite-v2-integration-v1`) is tracked separately and remains non-blocking for this JSON-backed preview candidate.
+
+### Added
+
+- Explicit task-brief retrieval scope (`includePaths` / `excludePaths` on `hypersabmemory_task_context({ brief: true })` and CLI `task show/resume --brief --include --exclude`) separating explicit, inferred, and unspecified coverage guarantees.
+- Creation-time memory evidence provenance (`MemoryEvidenceRef` with immutable origin `path`, `sha256`, `capturedAt`, `sourceKind`) distinguishing `current`, `modified`, `missing`, `unavailable`, and `unknown` across cross-task drift without backfilling origin digests.
+- Explicit decision supersession (`supersedesIds`, `invalidationReason`, `supersededBy`, `TemporalMemoryEngine.supersedeDecision`, `getInvalidationHistory`, CLI `supersede`, `remember --supersede --reason --pin-evidence`, and `memory-history`) with lock-validated exclusive target selection and terminal successor rejection.
+- Scoped engineering experience reuse (`rememberItems` with `decision | bug | architecture`, `rationale`, `errorsAndFixes`, explicit `evidencePaths`, creation-time hash pinning, corrupt-store pre-checkpoint refusal, partial-promotion state disclosure, and unlinked fallback when no file citation confirms support).
+- Practical installation guide at `docs/EXPERIMENTAL_INSTALL.md`.
+
+### Fixed
+
+- Preserved exact-duplicate auto-supersession for unhashed baseline records while keeping materially distinct creation-time evidence digests and guidance intact across active queries.
+
 ## [1.5.0] - 2026-11-29
 
 ### Added

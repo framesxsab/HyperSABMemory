@@ -41,7 +41,7 @@ function seedFixtureWorkspace(): Fixture {
   memory.remember('architecture', 'Remove fixture fact about the store');
 
   const adapters = new UniversalAdaptersEngine(dir);
-  adapters.syncAllAdapters({ contextBlock: memory.getContextBlock() });
+  adapters.syncAllAdapters({ contextBlock: memory.getContextBlock(), all: true });
 
   const access = new McpAccessEngine(dir);
   access.connect();
@@ -85,11 +85,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(cursorConfig.mcpServers.hypersabmemory).toBeUndefined();
 
     for (const rel of ['.mcp.json', path.join('.vscode', 'mcp.json')]) {
-      const config = JSON.parse(fs.readFileSync(path.join(fixture.dir, rel), 'utf-8')) as {
-        mcpServers?: Record<string, unknown>;
-        servers?: Record<string, unknown>;
-      };
-      expect(config.mcpServers?.hypersabmemory ?? config.servers?.hypersabmemory).toBeUndefined();
+      expect(fs.existsSync(path.join(fixture.dir, rel))).toBe(false);
     }
   });
 
@@ -113,10 +109,14 @@ describe('HyperSABMemory — remove command (H1)', () => {
   it('cleans the injected instructions field out of .claude.json', () => {
     const fixture = seedFixtureWorkspace();
     const claudeJson = path.join(fixture.dir, '.claude.json');
+    const existing = JSON.parse(fs.readFileSync(claudeJson, 'utf-8')) as Record<string, unknown>;
+    existing.keepKey = 'user-value';
+    fs.writeFileSync(claudeJson, `${JSON.stringify(existing, null, 2)}\n`, 'utf-8');
 
     removeInjection(fixture.dir);
 
-    const payload = JSON.parse(fs.readFileSync(claudeJson, 'utf-8')) as { instructions?: string };
+    const payload = JSON.parse(fs.readFileSync(claudeJson, 'utf-8')) as { keepKey?: string; instructions?: string };
+    expect(payload.keepKey).toBe('user-value');
     expect(payload.instructions === undefined || !payload.instructions.includes('HYPERSABMEMORY:START')).toBe(true);
   });
 
@@ -131,7 +131,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
 
     const memory = new TemporalMemoryEngine(dir);
     memory.remember('architecture', 'Clean uninstall check');
-    new UniversalAdaptersEngine(dir).syncAllAdapters({ contextBlock: memory.getContextBlock() });
+    new UniversalAdaptersEngine(dir).syncAllAdapters({ contextBlock: memory.getContextBlock(), all: true });
     new McpAccessEngine(dir).connect();
 
     const result = removeInjection(dir);
@@ -169,8 +169,8 @@ describe('HyperSABMemory — remove command (H1)', () => {
     fs.writeFileSync(path.join(dir, '.vscode', 'mcp.json'), initialVscode, 'utf8');
 
     // Repeated setup -> setup -> remove -> remove -> setup -> remove
-    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
-    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup({ all: true })).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup({ all: true })).success).toBe(true);
 
     const firstRemove = removeInjection(dir);
     expect(fs.existsSync(emptyAgents)).toBe(true);
@@ -194,7 +194,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(secondRemove.storeRemoved).toBe(false);
 
     // Second full cycle continues to preserve pre-existing empty files
-    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup({ all: true })).success).toBe(true);
     removeInjection(dir);
     expect(fs.existsSync(emptyAgents)).toBe(true);
     expect(fs.existsSync(emptyClaude)).toBe(true);
@@ -230,7 +230,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
     const dir = tmpDir();
     const { OneShotSetupEngine } = await import('../src/cli/oneShotSetup.js');
 
-    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup({ targets: ['cursor'] })).success).toBe(true);
     const cursorRule = path.join(dir, '.cursor', 'rules', 'hypersabmemory.mdc');
     expect(fs.existsSync(cursorRule)).toBe(true);
     const initialBody = fs.readFileSync(cursorRule, 'utf8');
@@ -239,7 +239,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
 
     // Append user-authored rules after generation
     fs.appendFileSync(cursorRule, '\n# User Custom Cursor Rule\nAlways run strict typechecks.\n', 'utf8');
-    expect((await new OneShotSetupEngine(dir).executeSetup()).success).toBe(true);
+    expect((await new OneShotSetupEngine(dir).executeSetup({ targets: ['cursor'] })).success).toBe(true);
     const afterReSetup = fs.readFileSync(cursorRule, 'utf8');
     expect(afterReSetup).toContain('# User Custom Cursor Rule');
     expect(afterReSetup).toContain('Always run strict typechecks.');

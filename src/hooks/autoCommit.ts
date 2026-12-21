@@ -7,7 +7,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as fs from 'fs';
 import * as path from 'path';
-import { acquireFileLockAsync, releaseFileLock } from '../memory/fileLock.js';
+import { acquireFileLockAsync, releaseFileLock, type FileLockLease } from '../memory/fileLock.js';
 import { resolveVerifiedGitWorktree, verifyGitWorktree } from '../harness/gitWorktree.js';
 
 const execFileAsync = promisify(execFile);
@@ -110,6 +110,7 @@ export class AutoCommitEngine {
 
   private async runCheckpoint(customReason?: string): Promise<CheckpointResult> {
     let heldLock: string | undefined;
+    let heldLease: FileLockLease | undefined;
     try {
       const revParse = await this.execAllSettled([
         ['rev-parse', '--git-dir'],
@@ -131,7 +132,7 @@ export class AutoCommitEngine {
 
       const gitDir = verified.worktree.gitDir;
       const lockPath = path.join(gitDir, 'hypersabmemory-checkpoint.lock');
-      await acquireFileLockAsync(lockPath, 30_000);
+      heldLease = await acquireFileLockAsync(lockPath, 30_000);
       heldLock = lockPath;
 
       // Safety: staging mid-merge/rebase concludes the user's operation with conflict markers baked in.
@@ -195,7 +196,7 @@ export class AutoCommitEngine {
       }
       return { committed: false, status: 'failed' };
     } finally {
-      if (heldLock) releaseFileLock(heldLock);
+      if (heldLock) releaseFileLock(heldLock, heldLease);
     }
   }
 

@@ -5,17 +5,60 @@
  * structural graph data, and guarded rollback.
  */
 
+import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { LockAcquireError } from '../memory/fileLock.js';
+import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HybridSearchEngine } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
+import { TaskLedger } from '../memory/taskLedger.js';
+import { restoreTaskContext } from '../harness/taskContext.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
 const TOKEN_CEILING = 1500;
+const MAX_DASHBOARD_TASKS = 8;
+const TASK_SNAPSHOT_TTL_MS = 2500;
+
+export interface DashboardTaskEntry {
+  relay: import('../harness/relay.js').RelayEvent[];
+  receipt: import('../harness/relay.js').SessionReceipt;
+  alerts: Array<{ path: string; status: string }>;
+  quarantine: Array<{ hypothesis: string; status: string; reason: string }>;
+  shortId: string;
+  state: string;
+  goal: string;
+  owner: string | null;
+  leaseStatus: string;
+  leaseExpiresAt: string | null;
+  revision: number;
+  leaseGeneration: number;
+  nextAction: string;
+  openIssueCount: number;
+  blockerCount: number;
+  staleSourceCount: number;
+  staleSources: string[];
+  estimatedTokens: number;
+  warningsCount: number;
+  updatedAt: string;
+}
+
+export interface DashboardTaskSnapshot {
+  activeCount: number;
+  totalCount: number;
+  truncated: boolean;
+  tasks: DashboardTaskEntry[];
+}
+
+function truncateText(value: string | undefined, maxLen: number): string {
+  const cleaned = (value ?? '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
+}
 
 export class DashboardServer {
   private port: number;
@@ -28,6 +71,7 @@ export class DashboardServer {
   private hybridSearch: HybridSearchEngine;
   private swarm: SwarmMeshEngine;
   private harness: ContextHarness;
+  private taskSnapshotCache: { key: string; expiresAt: number; payload: DashboardTaskSnapshot } | null = null;
 
   constructor(port: number = 4321, workspaceDir: string = process.cwd()) {
     this.port = port;
@@ -48,6 +92,7 @@ export class DashboardServer {
    */
   private async buildLiveHeader(): Promise<string> {
     const snapshot = await this.autoCommit.getSnapshot();
+    const memSnapshot = this.memory.getContextSnapshot();
     return this.harness.generateHeader({
       workspaceName: path.basename(this.workspaceDir),
       modifiedFiles: snapshot.modifiedFiles,
@@ -55,10 +100,84 @@ export class DashboardServer {
       lastCommitHash: snapshot.lastCommitHash,
       lastCommitTime: snapshot.lastCommitTime,
       recentDiff: snapshot.recentDiff,
-      memorySummary: this.memory.getSummary(),
-      contextBlock: this.memory.getContextBlock(),
+      memorySummary: memSnapshot.summary,
+      contextBlock: memSnapshot.contextBlock,
       structuralGraphSummary: this.graph.getGraphSummary()
     });
+  }
+
+  private getTaskFileCacheKey(): string {
+    const tasksFile = path.join(this.workspaceDir, '.hypersabmemory', 'tasks.json');
+    try {
+      const stat = fs.statSync(tasksFile);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return 'absent';
+    }
+  }
+
+  private getTaskWorkflowSnapshot(): DashboardTaskSnapshot {
+    const cacheKey = this.getTaskFileCacheKey();
+    const now = Date.now();
+    if (this.taskSnapshotCache && this.taskSnapshotCache.key === cacheKey && now < this.taskSnapshotCache.expiresAt) {
+      return this.taskSnapshotCache.payload;
+    }
+
+    let payload: DashboardTaskSnapshot;
+    try {
+      const ledger = new TaskLedger(this.workspaceDir);
+      const all = ledger.list().sort((a, b) => {
+        const aActive = a.state !== 'reported_complete' ? 0 : 1;
+        const bActive = b.state !== 'reported_complete' ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id);
+      });
+      const tasks: DashboardTaskEntry[] = all.slice(0, MAX_DASHBOARD_TASKS).map((task) => {
+        const ctx = restoreTaskContext(this.workspaceDir, task, { includeDiff: false });
+        const staleSources = [...new Set(
+          [...ctx.sources, ...ctx.evidence]
+            .filter((s) => s.status !== 'current' && !path.isAbsolute(s.path))
+            .map((s) => s.path)
+        )];
+        return {
+          relay: task.relay ?? [],
+          receipt: ctx.receipt,
+          alerts: [...ctx.sources, ...ctx.evidence].map(p => ({ path: p.path, status: p.classification! })),
+          quarantine: ctx.quarantines.map(({ hypothesis, status, reason }) => ({ hypothesis, status, reason })),
+          shortId: task.id.length > 13 ? task.id.slice(0, 13) : task.id,
+          state: task.state,
+          goal: truncateText(task.goal, 160),
+          owner: task.owner ? truncateText(task.owner, 64) : null,
+          leaseStatus: ctx.lease.status,
+          leaseExpiresAt: ctx.lease.expiresAt ?? null,
+          revision: task.revision,
+          leaseGeneration: task.leaseGeneration,
+          nextAction: truncateText(task.nextAction, 140),
+          openIssueCount: task.openIssues.length,
+          blockerCount: task.blockers.length,
+          staleSourceCount: staleSources.length,
+          staleSources: staleSources.slice(0, 5),
+          estimatedTokens: ctx.estimatedTokens,
+          warningsCount: ctx.warnings.length,
+          updatedAt: task.updatedAt
+        };
+      });
+      payload = {
+        activeCount: all.filter((t) => t.state !== 'reported_complete').length,
+        totalCount: all.length,
+        truncated: all.length > MAX_DASHBOARD_TASKS,
+        tasks
+      };
+    } catch {
+      payload = { activeCount: 0, totalCount: 0, truncated: false, tasks: [] };
+    }
+
+    this.taskSnapshotCache = {
+      key: cacheKey,
+      expiresAt: now + TASK_SNAPSHOT_TTL_MS,
+      payload
+    };
+    return payload;
   }
 
   private readBody(req: http.IncomingMessage): Promise<string> {
@@ -69,6 +188,15 @@ export class DashboardServer {
     });
   }
 
+  private isAllowedLocalHost(hostHeader: string | undefined): boolean {
+    const host = hostHeader || '';
+    return (
+      host === `127.0.0.1:${this.boundPort}` ||
+      host === `localhost:${this.boundPort}` ||
+      host === `[::1]:${this.boundPort}`
+    );
+  }
+
   /**
    * Guards state-changing POSTs against CSRF and DNS rebinding. Only loopback
    * Host names pass (defeats rebinding to 127.0.0.1), and requiring both a
@@ -76,8 +204,7 @@ export class DashboardServer {
    * cross-origin no-cors requests cannot pass (defeats drive-by POSTs).
    */
   private guardStateChange(req: http.IncomingMessage): { status: number; error: string } | null {
-    const host = req.headers.host || '';
-    if (host !== `127.0.0.1:${this.boundPort}` && host !== `localhost:${this.boundPort}`) {
+    if (!this.isAllowedLocalHost(req.headers.host)) {
       return { status: 403, error: 'Forbidden host' };
     }
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
@@ -118,46 +245,63 @@ export class DashboardServer {
           }
         }
 
-        // Endpoint: /api/status
-        if (url.pathname === '/api/status') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+        try {
+          // Endpoint: /api/status
+          if (url.pathname === '/api/status') {
+            const mem = this.memory.getDashboardSnapshot(24);
+            const payload = JSON.stringify({
+              status: 'online',
+              workspace: this.workspaceDir,
+              graph: this.graph.getGraphSummary(),
+              memory: mem.summary,
+              records: mem.records,
+              counts: mem.counts,
+              timestamp: new Date().toISOString()
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(payload);
+            return;
+          }
+
+          // Endpoint: /api/search
+          if (url.pathname === '/api/search') {
+            const q = url.searchParams.get('q') || '';
+            const results = this.hybridSearch.search(q);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(results));
+            return;
+          }
+
+          // Endpoint: /api/history
+          if (url.pathname === '/api/history') {
+            const history = await this.autoCommit.getHistory(15);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(history));
+            return;
+          }
+
+          // Endpoint: /api/context (live context harness header + token meter)
+          if (url.pathname === '/api/context') {
+            const header = await this.buildLiveHeader();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              header,
+              tokens: TokenCompressor.estimateTokens(header),
+              ceiling: TOKEN_CEILING
+            }));
+            return;
+          }
+        } catch (err) {
+          const isIntegrity = err instanceof MemoryStoreIntegrityError || err instanceof LockAcquireError;
+          res.writeHead(isIntegrity ? 503 : 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
-            status: 'online',
-            workspace: this.workspaceDir,
-            graph: this.graph.getGraphSummary(),
-            memory: this.memory.getSummary(),
-            records: this.memory.getLedger(24),
-            counts: this.memory.getCounts(),
-            timestamp: new Date().toISOString()
-          }));
-          return;
-        }
-
-        // Endpoint: /api/search
-        if (url.pathname === '/api/search') {
-          const q = url.searchParams.get('q') || '';
-          const results = this.hybridSearch.search(q);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(results));
-          return;
-        }
-
-        // Endpoint: /api/history
-        if (url.pathname === '/api/history') {
-          const history = await this.autoCommit.getHistory(15);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(history));
-          return;
-        }
-
-        // Endpoint: /api/context (live context harness header + token meter)
-        if (url.pathname === '/api/context') {
-          const header = await this.buildLiveHeader();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            header,
-            tokens: TokenCompressor.estimateTokens(header),
-            ceiling: TOKEN_CEILING
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            ...(err instanceof MemoryStoreIntegrityError
+              ? { code: err.code, outcome: err.outcome, reason: err.reason }
+              : err instanceof LockAcquireError
+                ? { code: 'RECOVERY_LOCK_UNAVAILABLE', reason: err.reason }
+                : {})
           }));
           return;
         }
@@ -170,6 +314,23 @@ export class DashboardServer {
           );
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ nodes: data.nodes, edges }));
+          return;
+        }
+
+        // Endpoint: /api/tasks (read-only engineering task workflow snapshot)
+        if (url.pathname === '/api/tasks') {
+          if (!this.isAllowedLocalHost(req.headers.host)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Forbidden host' }));
+            return;
+          }
+          if (req.method !== 'GET') {
+            res.writeHead(405, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(this.getTaskWorkflowSnapshot()));
           return;
         }
 
@@ -415,6 +576,18 @@ export class DashboardServer {
     }
 
     .empty { color: var(--fg-faint); font-size: 12px; }
+    #relay select { max-width:100%; color:#e6f7fb; background:#102431; border:1px solid #406071; border-radius:6px; padding:6px }
+    #relay { order:-1; grid-column:1/-1; padding:22px; background:linear-gradient(115deg,#102731,#101825 75%); color:#ebf7ff; overflow-wrap:anywhere }
+    #relay h2 { margin:0; font:600 20px system-ui; letter-spacing:-.5px }
+    #relay small { color:#9db3c7; font:12px system-ui }
+    #relay .live, #relay .VERIFIED { color:#69e7c1 }
+    #relay .DRIFTED, #relay .ACTIVE { color:#ffbd76 }
+    #relay .steps { display:flex; flex-wrap:wrap; gap:12px; margin:18px 0; padding:0; list-style:none }
+    #relay li { border-left:2px solid #5bd5c3; padding:3px 12px; font-size:13px }
+    #relay .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(105px,1fr)); gap:8px; margin-top:18px }
+    #relay .metrics div { background:#081622; padding:12px; border-radius:9px }
+    #relay strong { display:block; font:600 21px system-ui; font-variant-numeric:tabular-nums }
+    #relay p { margin:6px 0; font:13px/1.5 monospace }
   </style>
 </head>
 <body>
@@ -459,6 +632,18 @@ export class DashboardServer {
       </div>
       <ul class="history-list" id="history-log"><li class="empty">fetching checkpoints…</li></ul>
     </section>
+    <section class="card" id="relay" aria-label="Agent Relay Timeline">
+      <h2>Agent Relay Timeline</h2>
+      <select hidden id="relay-task" aria-label="Choose task"></select>
+      <div id="relay-body" aria-live="polite">Loading task history…</div>
+    </section>
+    <section class="card" id="tasks-card">
+      <div class="pane-head">
+        <span class="pane-label">Engineering Workflows</span>
+        <span class="pane-meta" id="tasks-status">syncing…</span>
+      </div>
+      <ul class="ledger" id="tasks-log"><li class="empty">checking tasks…</li></ul>
+    </section>
     <section class="card" id="swarm-card">
       <div class="pane-head">
         <span class="pane-label">Swarm Mesh</span>
@@ -494,7 +679,12 @@ export class DashboardServer {
       }).join('');
     }
     function esc(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
     async function loadData() {
       const res = await fetch('/api/status');
@@ -596,9 +786,55 @@ export class DashboardServer {
     loadContext();
     loadGraph();
     loadHistory();
+    function relay(t) {
+      if (!t) return '<small>Start a task to see its handoffs here.</small>';
+      const r = t.receipt;
+      const metrics = [['Capsule tokens',r.capsuleTokens],['Est. tokens saved',r.estimatedColdReadTokensAvoided],
+        ['Verified pins',r.verifiedPins],['Drift alerts',r.driftedPinsCaught],['Quarantined',r.deadEndsQuarantined],['Recovery ms',r.recoveryMs]];
+      return '<p><span class="live">● LIVE</span> · '+esc(t.shortId)+' · '+esc(t.goal)+'</p>'+
+        '<ol class="steps">'+t.relay.slice(-8).map(e => '<li>'+esc(e.agent)+' · '+esc(e.action)+
+        '<br><small>r'+e.revision+' · '+esc(new Date(e.at).toLocaleTimeString())+'</small></li>').join('')+'</ol>'+
+        t.alerts.map(a => '<p class="'+esc(a.status)+'">'+esc(a.status)+' · '+esc(a.path)+'</p>').join('')+
+        t.quarantine.map(q => '<p class="'+esc(q.status)+'">'+(q.status==='ACTIVE'?'DO NOT RETRY':esc(q.status))+' · '+esc(q.hypothesis)+' · '+esc(q.reason)+'</p>').join('')+
+        '<div class="metrics">'+metrics.map(m => '<div><strong>'+esc(m[1])+'</strong><small>'+m[0]+'</small></div>').join('')+'</div>';
+    }
+    async function loadTasks() {
+      const res = await fetch('/api/tasks');
+      const data = await res.json();
+      const tasks = data.tasks || [];
+      const picker = document.getElementById('relay-task');
+      const previous = picker.value;
+      picker.hidden = tasks.length < 2;
+      picker.replaceChildren(...tasks.map(t => new Option(t.shortId+' · '+t.goal, t.shortId)));
+      if (tasks.some(t => t.shortId === previous)) picker.value = previous;
+      picker.onchange = () => {
+        document.getElementById('relay-body').innerHTML = relay(tasks[picker.selectedIndex]);
+      };
+      picker.onchange();
+      document.getElementById('tasks-status').textContent = (data.activeCount || 0) + ' active · ' + (data.totalCount || 0) + ' total';
+      const list = document.getElementById('tasks-log');
+      if (tasks.length === 0) {
+        list.innerHTML = '<li class="empty">no tasks yet · run hypersabmemory task start</li>';
+        return;
+      }
+      list.innerHTML = tasks.slice(0, 8).map(function (t) {
+        const lease = t.owner ? (t.owner + ' (' + t.leaseStatus + ')') : t.leaseStatus;
+        const stale = t.staleSources && t.staleSources.length ? ' · stale: ' + t.staleSources.join(', ') : '';
+        return '<li><span class="cat">[' + esc(t.state) + ']</span><span class="fact">' + esc(t.shortId) + ' r' + t.revision + ' · ' + esc(t.goal) + (t.nextAction ? ' → ' + esc(t.nextAction) : '') + '</span><span class="date">' + esc(lease + stale) + '</span></li>';
+      }).join('');
+    }
     loadSwarm();
-    setInterval(loadContext, 5000);
-    setInterval(loadSwarm, 5000);
+    loadTasks();
+    function pollIfVisible() {
+      if (document.hidden) return;
+      loadTasks();
+      loadContext();
+      loadSwarm();
+    }
+    setInterval(pollIfVisible, 10000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) pollIfVisible();
+    });
   </script>
 </body>
 </html>`);

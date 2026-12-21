@@ -1,13 +1,15 @@
 /**
- * HyperSABMemory — Direct MCP access for Cursor, Claude Code, and VS Code.
+ * HyperSABMemory -- Direct MCP access for Cursor, Claude Code, and VS Code.
  * Merges a hypersabmemory server entry into native JSON or JSONC MCP config files without wiping other servers.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { formatCliInvocation, formatNpxPackageSpec, getPackageVersion } from '../version.js';
 import { checkContainedWorkspacePath } from './gitWorktree.js';
 import { hasJsoncSyntax, parseJsonc, upsertJsoncServerEntry } from './jsonc.js';
+import { recordManagedFiles } from './managedFiles.js';
 
 export type McpHost = 'cursor' | 'claude' | 'vscode';
 export type McpLaunchMode = 'workspace' | 'installed' | 'online_npx';
@@ -19,17 +21,28 @@ export interface McpLaunch {
 }
 
 export interface ResolveMcpLaunchOptions {
-  /** Whether to fall back to `npx -y hypersabmemory mcp` when no installed CLI entry is found (default: true). */
+  /** Whether to fall back to `npx -y hypersabmemory[@version] mcp` when no installed CLI entry is found (default: true). */
   allowOnlineFallback?: boolean;
   /** Override the package root holding `package.json` + `dist/cli/index.js`; pass `null` to skip self-package lookup. */
   packageRoot?: string | null;
   /** Override the Node executable path (default: `process.execPath`). */
   nodeExecutable?: string;
+  /** Override the package version used when formatting `online_npx` fallback args. */
+  packageVersion?: string;
+}
+
+export interface McpConnectOptions {
+  hosts?: McpHost[];
+  packageVersion?: string;
+  trackManagedFiles?: boolean;
 }
 
 export interface McpConnectResult {
   launch: McpLaunch;
   written: string[];
+  newlyCreated?: string[];
+  modified?: string[];
+  hosts?: McpHost[];
 }
 
 export interface McpConfigInspection {
@@ -85,6 +98,19 @@ function validatePackageCliEntry(packageRoot: string): string | null {
   }
 }
 
+function readPackageVersion(packageRoot: string | null | undefined): string | null {
+  if (!packageRoot) return null;
+  try {
+    const manifestPath = path.join(packageRoot, 'package.json');
+    if (!fs.existsSync(manifestPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as { name?: unknown; version?: unknown };
+    if (!parsed || typeof parsed !== 'object' || parsed.name !== 'hypersabmemory') return null;
+    return typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveMcpLaunch(workspaceDir: string, options: ResolveMcpLaunchOptions = {}): McpLaunch {
   const nodeExecutable = options.nodeExecutable ?? process.execPath;
 
@@ -112,10 +138,13 @@ export function resolveMcpLaunch(workspaceDir: string, options: ResolveMcpLaunch
     );
   }
 
+  const resolvedVersion = options.packageVersion ?? readPackageVersion(packageRoot) ?? getPackageVersion();
+  const pkgSpec = formatNpxPackageSpec(resolvedVersion);
+
   if (process.platform === 'win32') {
-    return { command: 'cmd', args: ['/c', 'npx', '-y', 'hypersabmemory', 'mcp'], mode: 'online_npx' };
+    return { command: 'cmd', args: ['/c', 'npx', '-y', pkgSpec, 'mcp'], mode: 'online_npx' };
   }
-  return { command: 'npx', args: ['-y', 'hypersabmemory', 'mcp'], mode: 'online_npx' };
+  return { command: 'npx', args: ['-y', pkgSpec, 'mcp'], mode: 'online_npx' };
 }
 
 export function inspectMcpConfigFile(
@@ -212,13 +241,26 @@ export class McpAccessEngine {
     this.workspaceDir = workspaceDir;
   }
 
-  public connect(): McpConnectResult {
-    const launch = resolveMcpLaunch(this.workspaceDir);
-    const configs = [
-      this.planConfig('.cursor/mcp.json', 'mcpServers', launch),
-      this.planConfig('.mcp.json', 'mcpServers', launch),
-      this.planConfig('.vscode/mcp.json', 'servers', launch, { type: 'stdio' })
-    ];
+  public connect(options: McpConnectOptions = {}): McpConnectResult {
+    const launch = resolveMcpLaunch(
+      this.workspaceDir,
+      options.packageVersion ? { packageVersion: options.packageVersion } : {}
+    );
+    const selectedTargets = options.hosts
+      ? MCP_HOST_TARGETS.filter((target) => options.hosts!.includes(target.host))
+      : MCP_HOST_TARGETS;
+    if (selectedTargets.length === 0) {
+      return { launch, written: [], newlyCreated: [], modified: [], hosts: [] };
+    }
+
+    const configs = selectedTargets.map((target) =>
+      this.planConfig(
+        target.file,
+        target.key,
+        launch,
+        target.host === 'vscode' ? { type: 'stdio' } : {}
+      )
+    );
     const staging = fs.mkdtempSync(path.join(this.workspaceDir, '.hypersabmemory-mcp-'));
     const createdDirs: string[] = [];
     const written: typeof configs = [];
@@ -259,23 +301,41 @@ export class McpAccessEngine {
     } finally {
       if (!recoveryRequired) fs.rmSync(staging, { recursive: true, force: true, maxRetries: 5 });
     }
-    return { launch, written: written.map(config => config.abs) };
+
+    const newlyCreated = written.filter((config) => config.original === undefined).map((config) => config.rel);
+    const modified = written.filter((config) => config.original !== undefined).map((config) => config.rel);
+    if (options.trackManagedFiles !== false) {
+      recordManagedFiles(this.workspaceDir, { created: newlyCreated, modified }, { createStoreDir: true });
+    }
+
+    return {
+      launch,
+      written: written.map((config) => config.abs),
+      newlyCreated,
+      modified,
+      hosts: selectedTargets.map((target) => target.host)
+    };
   }
 
   public describeFlow(result: McpConnectResult): string {
-    const tools = MCP_TOOL_FLOW.map((name) => `  • ${name}`).join('\n');
+    const tools = MCP_TOOL_FLOW.map((name) => `  - ${name}`).join('\n');
+    const hosts = (result.hosts && result.hosts.length > 0
+      ? result.hosts
+      : MCP_HOST_TARGETS.map((target) => target.host)
+    )
+      .map((host) => `  - ${hostLabel(host)}`)
+      .join('\n');
+    const cli = formatCliInvocation();
     const launchLabel =
       result.launch.mode === 'online_npx'
-        ? 'Launch (online npx fallback — requires npm registry or local npx cache)'
+        ? 'Launch (online npx fallback -- requires npm registry or local npx cache)'
         : 'Launch (offline local)';
-    return `Direct access is wired. Reload the IDE (or run \`hypersabmemory doctor\` to verify), then use these tools:
+    return `Direct access is wired. Reload the IDE (or run \`${cli} doctor\` to verify), then use these tools:
 
 ${tools}
 
 Hosts:
-  • ${hostLabel('cursor')}
-  • ${hostLabel('claude')}
-  • ${hostLabel('vscode')}
+${hosts}
 
 ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
   }
@@ -285,7 +345,7 @@ ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
     key: 'mcpServers' | 'servers',
     launch: McpLaunch,
     extra: Record<string, string> = {}
-  ): { abs: string; content: string; original?: Buffer; mode?: number } {
+  ): { rel: string; abs: string; content: string; original?: Buffer; mode?: number } {
     const entryValue = { command: launch.command, args: launch.args, ...extra };
     let original: Buffer | undefined;
     let mode: number | undefined;
@@ -303,7 +363,7 @@ ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
         baseText = original.toString('utf-8');
       }
       const content = upsertJsoncServerEntry(baseText, key, 'hypersabmemory', entryValue);
-      return { abs, content, original, mode };
+      return { rel: relativePath.replace(/\\/g, '/'), abs, content, original, mode };
     } catch (error) {
       const detail = error instanceof SyntaxError
         ? (/duplicate key/i.test(error.message) ? error.message : 'invalid JSON/JSONC')

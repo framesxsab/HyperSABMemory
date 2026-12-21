@@ -1,3 +1,5 @@
+> Historical qualification instructions for preview.1. For the published preview.3 use `npx -y hypersabmemory@preview setup` in a separate checkout. The package status table below describes the earlier trial.
+
 # HyperSABMemory — Upcoming Developer Preview (`v1.6.0-preview.1`) Technical & Install Guide
 
 This guide covers qualification status, local archive verification, upgrading, and testing for the **upcoming JSON-backed developer preview** (`hypersabmemory@1.6.0-preview.1` at commit [`13f5969`](https://github.com/framesxsab/HyperSABMemory/commit/13f5969092aa8debf7df1ed670837d9e1a45e76e) on branch [`release/1.6.0-preview.1-qualification-13f59690`](https://github.com/framesxsab/HyperSABMemory/tree/release/1.6.0-preview.1-qualification-13f59690)), kept strictly distinct from published npm releases.

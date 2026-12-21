@@ -502,347 +502,239 @@ function evaluateSpec(subject, spec) {
   return { failingCriteria, passingCriteria };
 }
 
-export function runPreviewAcceptancePreflight(options = {}) {
+export const PREVIEW_REQUIRED_BUILD_ARTIFACTS = ['dist/cli/index.js', 'dist/index.js', 'dist/index.d.ts'];
+
+export function sanitizeChildEnv(baseEnv = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!/^npm_config_(dry_run|tag)$/i.test(key)) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+export function invokeNpm(args, options = {}) {
+  const { nodePath = process.execPath, ...spawnOptions } = options;
+  const npmCli = process.env.npm_execpath;
+  if (npmCli && npmCli.endsWith('.js')) {
+    return spawnSync(nodePath, [npmCli, ...args], spawnOptions);
+  }
+  if (process.platform === 'win32') {
+    return spawnSync('cmd.exe', ['/d', '/c', 'npm', ...args], spawnOptions);
+  }
+  return spawnSync('npm', args, spawnOptions);
+}
+
+export const PREVIEW_ENGINEERING_GATES = [
+  {
+    id: 'preview.typecheck',
+    label: 'TypeScript typecheck (tsc --noEmit)',
+    requirement: 'exitCode === 0',
+    run: ({ cwd, timeoutMs, nodePath }, helpers) => {
+      const tscBin = path.join(cwd, 'node_modules', 'typescript', 'bin', 'tsc');
+      const spawnOpts = {
+        cwd,
+        env: helpers.sanitizeChildEnv(),
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024
+      };
+      if (existsSync(tscBin)) {
+        return helpers.spawnSync(nodePath, [tscBin, '--noEmit'], spawnOpts);
+      }
+      return helpers.invokeNpm(['exec', '--no', '--', 'tsc', '--noEmit'], { ...spawnOpts, nodePath });
+    }
+  },
+  {
+    id: 'preview.build',
+    label: 'Package build (npm run build)',
+    requirement: 'exitCode === 0 and dist entrypoints present',
+    run: ({ cwd, timeoutMs, nodePath }, helpers) =>
+      helpers.invokeNpm(['run', 'build'], {
+        cwd,
+        nodePath,
+        env: helpers.sanitizeChildEnv(),
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024
+      })
+  },
+  {
+    id: 'preview.testSuite',
+    label: 'Test suite (vitest run)',
+    requirement: 'exitCode === 0',
+    run: ({ cwd, timeoutMs, nodePath }, helpers) => {
+      const vitestBin = path.join(cwd, 'node_modules', 'vitest', 'vitest.mjs');
+      const spawnOpts = {
+        cwd,
+        env: helpers.sanitizeChildEnv(),
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024
+      };
+      if (existsSync(vitestBin)) {
+        return helpers.spawnSync(nodePath, [vitestBin, 'run', '--maxWorkers=2'], spawnOpts);
+      }
+      return helpers.invokeNpm(['exec', '--no', '--', 'vitest', 'run', '--maxWorkers=2'], { ...spawnOpts, nodePath });
+    }
+  },
+  {
+    id: 'preview.packageSmoke',
+    label: 'Package and tarball smoke (npm run package:smoke)',
+    requirement: 'exitCode === 0',
+    run: ({ cwd, timeoutMs, nodePath }, helpers) =>
+      helpers.invokeNpm(['run', 'package:smoke'], {
+        cwd,
+        nodePath,
+        env: helpers.sanitizeChildEnv(),
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024
+      })
+  },
+  {
+    id: 'preview.upgradeSafety',
+    label: 'v1.5.0 upgrade safety (npm run test:upgrade -- 1.5.0)',
+    requirement: 'exitCode === 0',
+    run: ({ cwd, timeoutMs, nodePath }, helpers) =>
+      helpers.invokeNpm(['run', 'test:upgrade', '--', '1.5.0'], {
+        cwd,
+        nodePath,
+        env: helpers.sanitizeChildEnv(),
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 32 * 1024 * 1024
+      })
+  }
+];
+
+function defaultPreviewGateRunner(gate, context) {
+  if (typeof gate.run === 'function') {
+    return gate.run(context, { invokeNpm, sanitizeChildEnv, spawnSync });
+  }
+  return spawnSync(gate.command, gate.args ?? [], {
+    cwd: context.cwd,
+    env: sanitizeChildEnv(),
+    encoding: 'utf8',
+    timeout: context.timeoutMs,
+    maxBuffer: 32 * 1024 * 1024
+  });
+}
+
+export function runPreviewPreflight(options = {}) {
   const {
     cwd = repoRoot,
-    version,
-    acceptanceLedgerPath = path.join(cwd, 'docs', 'acceptance', `v${version}-acceptance.json`),
-    buildArtifactPath = defaultBuildArtifact,
-    checkBuildArtifact = cwd === repoRoot
+    version = null,
+    gates = PREVIEW_ENGINEERING_GATES,
+    gateRunner,
+    checkBuildArtifact = gateRunner === undefined,
+    requiredBuildArtifacts = PREVIEW_REQUIRED_BUILD_ARTIFACTS,
+    timeoutMs = 600_000,
+    nodePath = process.execPath
   } = options;
 
   const failureReasons = [];
+  const failingCriteria = [];
+  const passingCriteria = [];
+  const gateResults = [];
+  let firstSignal = null;
+  let stderrPreview = '';
 
-  if (checkBuildArtifact && !existsSync(buildArtifactPath)) {
-    failureReasons.push({
-      code: 'MISSING_BUILD_ARTIFACT',
-      detail: `Compiled evaluator artifact not found at ${buildArtifactPath}; run "npm run build" first without modifying repository gates`
-    });
-  }
+  const runner = gateRunner ?? defaultPreviewGateRunner;
 
-  if (!existsSync(acceptanceLedgerPath)) {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_LEDGER_MISSING',
-      detail: `Preview acceptance ledger not found at ${acceptanceLedgerPath}`
-    });
-    return {
-      eligible: false,
-      verdict: 'RELEASE BLOCKED — NO-GO',
-      exitCode: 1,
-      signal: null,
-      failureReasons,
-      failingCriteria: [],
-      passingCriteria: [],
-      criteriaTotal: PREVIEW_GATE_SPEC.length,
-      reportSummary: null,
-      stderrPreview: ''
+  for (const gate of gates) {
+    const execution = runner(gate, { cwd, version, timeoutMs, nodePath }) ?? {};
+    const {
+      status = null,
+      signal = null,
+      stdout = '',
+      stderr = '',
+      error = undefined
+    } = execution;
+
+    if (signal && !firstSignal) {
+      firstSignal = signal;
+    }
+
+    let gateFailureCode = null;
+    let gateFailureDetail = null;
+    let observed = status === null ? null : status;
+
+    if (error) {
+      gateFailureCode = error.code === 'ETIMEDOUT' ? 'PREVIEW_GATE_TIMEOUT' : 'PREVIEW_GATE_SPAWN_ERROR';
+      gateFailureDetail = `${gate.id}: ${error.message || String(error)}`;
+      observed = error.code || 'spawn_error';
+    } else if (signal) {
+      gateFailureCode = 'PREVIEW_GATE_SIGNAL';
+      gateFailureDetail = `${gate.id} terminated unexpectedly by signal ${signal}`;
+      observed = `signal:${signal}`;
+    } else if (status !== 0) {
+      gateFailureCode = 'PREVIEW_GATE_FAILED';
+      gateFailureDetail = `${gate.id} exited with status ${String(status)}`;
+      observed = status;
+    } else if (gate.id === 'preview.build' && checkBuildArtifact) {
+      const missingArtifacts = requiredBuildArtifacts.filter((rel) => !existsSync(path.join(cwd, rel)));
+      if (missingArtifacts.length > 0) {
+        gateFailureCode = 'MISSING_BUILD_ARTIFACT';
+        gateFailureDetail = `Required build artifact(s) missing after ${gate.id}: ${missingArtifacts.join(', ')}`;
+        observed = `missing:${missingArtifacts.join(',')}`;
+      }
+    }
+
+    const passed = gateFailureCode === null;
+    const entry = {
+      id: gate.id,
+      label: gate.label,
+      requirement: gate.requirement,
+      observed,
+      passed
     };
-  }
+    gateResults.push({ ...entry, status, signal, failureCode: gateFailureCode });
 
-  let ledger;
-  try {
-    ledger = JSON.parse(readFileSync(acceptanceLedgerPath, 'utf8'));
-  } catch (error) {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_LEDGER_MALFORMED',
-      detail: `Invalid JSON in preview acceptance ledger: ${error instanceof Error ? error.message : String(error)}`
-    });
-    return {
-      eligible: false,
-      verdict: 'RELEASE BLOCKED — NO-GO',
-      exitCode: 1,
-      signal: null,
-      failureReasons,
-      failingCriteria: [],
-      passingCriteria: [],
-      criteriaTotal: PREVIEW_GATE_SPEC.length,
-      reportSummary: null,
-      stderrPreview: ''
-    };
-  }
-
-  if (!isPlainObject(ledger) || ledger.profile !== 'Option B Profile 1 (Developer Preview)') {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_INVALID_PROFILE',
-      detail: 'Acceptance ledger must declare profile="Option B Profile 1 (Developer Preview)"'
-    });
-  }
-
-  if (ledger?.targetVersion !== version) {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_VERSION_MISMATCH',
-      detail: `Ledger targetVersion=${String(ledger?.targetVersion)} does not match package version=${String(version)}`
-    });
-  }
-
-  if (!/^[a-f0-9]{40}$/.test(String(ledger?.candidateCommit ?? '')) || ledger?.ciJobsPassed !== 9 || ledger?.ciJobsTotal !== 9) {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_CI_INCOMPLETE',
-      detail: 'Acceptance ledger must record a 40-char candidateCommit with 9/9 CI jobs passed'
-    });
-  }
-
-  const liveSrc = computeSrcFileHashes(cwd);
-  if (!liveSrc.sha256 || ledger?.srcTreeSha256 !== liveSrc.sha256 || ledger?.srcFileCount !== liveSrc.fileCount) {
-    failureReasons.push({
-      code: 'SRC_TREE_HASH_MISMATCH',
-      detail: `Live src/ hash (${liveSrc.sha256}, ${liveSrc.fileCount} files) does not match evaluated ledger (${String(ledger?.srcTreeSha256)}, ${String(ledger?.srcFileCount)} files)`
-    });
-  }
-
-  const mode = ledger?.acceptanceMode;
-  if (mode !== undefined && mode !== 'scoped_delta') {
-    failureReasons.push({
-      code: 'PREVIEW_ACCEPTANCE_INVALID_MODE',
-      detail: `Unsupported acceptanceMode=${String(mode)}`
-    });
-  } else if (mode === undefined && (ledger?.scopedDelta !== undefined || ledger?.baselineAcceptance !== undefined)) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_MALFORMED',
-      detail: 'scopedDelta / baselineAcceptance fields require acceptanceMode="scoped_delta"'
-    });
-  } else if (mode === 'scoped_delta') {
-    validateScopedDeltaLedger({ cwd, ledger, liveSrc, failureReasons });
-  }
-
-  const { failingCriteria, passingCriteria } = evaluateSpec(ledger, PREVIEW_GATE_SPEC);
-  if (failingCriteria.length > 0) {
-    failureReasons.push({
-      code: 'PREVIEW_PROFILE_1_GATES_FAILED',
-      detail: `${failingCriteria.length} Profile 1 preview acceptance criterion/criteria unmet`
-    });
+    if (passed) {
+      passingCriteria.push(entry);
+    } else {
+      failingCriteria.push(entry);
+      failureReasons.push({
+        code: gateFailureCode,
+        detail: gateFailureDetail
+      });
+      if (!stderrPreview) {
+        const candidateOutput =
+          typeof stderr === 'string' && stderr.trim()
+            ? stderr.trim()
+            : typeof stdout === 'string'
+              ? stdout.trim()
+              : '';
+        if (candidateOutput) {
+          stderrPreview = candidateOutput.slice(-400);
+        }
+      }
+    }
   }
 
   const eligible = failureReasons.length === 0 && failingCriteria.length === 0;
   return {
     eligible,
-    verdict: eligible ? 'RELEASE ELIGIBLE — PREFLIGHT PASSED (OPTION B PROFILE 1 PREVIEW)' : 'RELEASE BLOCKED — NO-GO',
+    verdict: eligible ? 'RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)' : 'RELEASE BLOCKED — NO-GO',
     exitCode: eligible ? 0 : 1,
-    signal: null,
+    signal: firstSignal,
     failureReasons,
     failingCriteria,
     passingCriteria,
-    criteriaTotal: PREVIEW_GATE_SPEC.length,
+    criteriaTotal: gates.length,
     reportSummary: {
-      profile: ledger?.profile ?? null,
-      targetVersion: ledger?.targetVersion ?? null,
-      candidateCommit: ledger?.candidateCommit ?? null,
-      srcTreeSha256: liveSrc.sha256,
-      retrieval: ledger?.retrieval ?? null,
-      safety: ledger?.safety ?? null,
-      performance: ledger?.performance ?? null,
-      continuation: ledger?.continuation ?? null
+      profile: 'Preview Engineering Gates',
+      releaseChannel: 'preview',
+      targetVersion: version ?? null,
+      gates: gateResults
     },
-    stderrPreview: ''
+    stderrPreview
   };
 }
 
-function validateScopedDeltaLedger({ cwd, ledger, liveSrc, failureReasons }) {
-  const baseline = ledger?.baselineAcceptance;
-  const delta = ledger?.scopedDelta;
-  if (!isPlainObject(baseline) || !isPlainObject(delta)) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_MALFORMED',
-      detail: 'scoped_delta mode requires baselineAcceptance and scopedDelta objects'
-    });
-    return;
-  }
-
-  if (baseline.historicalWaiverInherited !== false) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_WAIVER_EXTENDED',
-      detail: 'baselineAcceptance.historicalWaiverInherited must be explicitly false for preview.2+'
-    });
-  }
-
-  if (
-    typeof baseline.ledgerPath !== 'string' ||
-    !baseline.ledgerPath ||
-    path.isAbsolute(baseline.ledgerPath) ||
-    !SHA256_RE.test(String(baseline.ledgerSha256 ?? '')) ||
-    !COMMIT_SHA_RE.test(String(baseline.evaluatedCommit ?? '')) ||
-    !SHA256_RE.test(String(baseline.srcTreeSha256 ?? '')) ||
-    !Number.isInteger(baseline.srcFileCount)
-  ) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_BASELINE_INVALID',
-      detail: 'baselineAcceptance must declare relative ledgerPath, 64-char ledgerSha256, 40-char evaluatedCommit, srcTreeSha256, and srcFileCount'
-    });
-  } else {
-    const resolvedRoot = path.resolve(cwd);
-    const baselineAbs = path.resolve(resolvedRoot, baseline.ledgerPath);
-    if (!baselineAbs.startsWith(resolvedRoot + path.sep) || !existsSync(baselineAbs)) {
-      failureReasons.push({
-        code: 'SCOPED_DELTA_BASELINE_INVALID',
-        detail: `Referenced baseline ledger not found at ${baseline.ledgerPath}`
-      });
-    } else {
-      const rawBaseline = readFileSync(baselineAbs, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-      const actualDigest = createHash('sha256').update(Buffer.from(rawBaseline, 'utf8')).digest('hex');
-      if (actualDigest !== baseline.ledgerSha256) {
-        failureReasons.push({
-          code: 'SCOPED_DELTA_BASELINE_INVALID',
-          detail: `Baseline ledger SHA-256 mismatch (${actualDigest} !== ${baseline.ledgerSha256})`
-        });
-      }
-      try {
-        const parsedBaseline = JSON.parse(rawBaseline);
-        const baselineSpec = evaluateSpec(parsedBaseline, PREVIEW_GATE_SPEC);
-        const inheritedMatch =
-          parsedBaseline?.profile === 'Option B Profile 1 (Developer Preview)' &&
-          parsedBaseline?.candidateCommit === baseline.evaluatedCommit &&
-          parsedBaseline?.srcTreeSha256 === baseline.srcTreeSha256 &&
-          parsedBaseline?.srcFileCount === baseline.srcFileCount &&
-          baselineSpec.failingCriteria.length === 0 &&
-          stableEqual(ledger?.retrieval, parsedBaseline?.retrieval) &&
-          stableEqual(ledger?.safety, parsedBaseline?.safety) &&
-          stableEqual(ledger?.performance, parsedBaseline?.performance) &&
-          stableEqual(ledger?.continuation, parsedBaseline?.continuation);
-        if (!inheritedMatch) {
-          failureReasons.push({
-            code: 'SCOPED_DELTA_BASELINE_INVALID',
-            detail: 'Baseline ledger metadata or inherited Profile 1 metrics do not match referenced baseline file'
-          });
-        }
-      } catch {
-        failureReasons.push({
-          code: 'SCOPED_DELTA_BASELINE_INVALID',
-          detail: 'Referenced baseline ledger is not valid JSON'
-        });
-      }
-    }
-  }
-
-  const allowed = delta.allowedChangedSrcPaths;
-  if (
-    !Array.isArray(allowed) ||
-    allowed.length === 0 ||
-    allowed.some((item) => typeof item !== 'string' || !item.startsWith('src/') || item.includes('\\') || item.includes('..')) ||
-    new Set(allowed).size !== allowed.length
-  ) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_MALFORMED',
-      detail: 'scopedDelta.allowedChangedSrcPaths must be a non-empty unique array of relative src/ paths'
-    });
-    return;
-  }
-
-  const forbidden = allowed.filter((rel) => isProtectedRuntimePath(rel));
-  if (forbidden.length > 0) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_PROTECTED_PATH_FORBIDDEN',
-      detail: `Protected runtime paths cannot appear in allowedChangedSrcPaths: ${forbidden.join(', ')}`
-    });
-  }
-
-  const protectedSubtree = computeProtectedSubtreeHash(cwd, allowed);
-  if (
-    !SHA256_RE.test(String(delta.protectedSubtreeSha256 ?? '')) ||
-    delta.protectedSubtreeSha256 !== protectedSubtree.sha256 ||
-    delta.protectedSubtreeFileCount !== protectedSubtree.fileCount
-  ) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_PROTECTED_SUBTREE_MISMATCH',
-      detail: `Protected src/ subtree mismatch (live ${protectedSubtree.sha256}, ${protectedSubtree.fileCount} files vs ledger ${String(delta.protectedSubtreeSha256)}, ${String(delta.protectedSubtreeFileCount)} files)`
-    });
-  }
-
-  if (!isPlainObject(delta.changedSrcFiles)) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_MALFORMED',
-      detail: 'scopedDelta.changedSrcFiles must be an object mapping allowed paths to SHA-256 hashes'
-    });
-  } else {
-    const expectedKeys = [...allowed].sort();
-    const actualKeys = Object.keys(delta.changedSrcFiles).sort();
-    if (!stableEqual(expectedKeys, actualKeys)) {
-      failureReasons.push({
-        code: 'SCOPED_DELTA_CHANGED_FILE_HASH_MISMATCH',
-        detail: 'scopedDelta.changedSrcFiles keys must match allowedChangedSrcPaths exactly'
-      });
-    } else {
-      for (const rel of expectedKeys) {
-        const expectedHash = delta.changedSrcFiles[rel];
-        const liveHash = liveSrc.files[rel];
-        if (!liveHash || expectedHash !== liveHash) {
-          failureReasons.push({
-            code: 'SCOPED_DELTA_CHANGED_FILE_HASH_MISMATCH',
-            detail: `Changed src file hash mismatch for ${rel}`
-          });
-        }
-      }
-    }
-  }
-
-  if (COMMIT_SHA_RE.test(String(baseline?.evaluatedCommit ?? ''))) {
-    const revCheck = spawnSync('git', ['rev-parse', '--verify', `${baseline.evaluatedCommit}^{commit}`], {
-      cwd,
-      encoding: 'utf8'
-    });
-    if (revCheck.status === 0) {
-      const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', baseline.evaluatedCommit, 'HEAD'], {
-        cwd,
-        encoding: 'utf8'
-      });
-      if (ancestor.status !== 0) {
-        failureReasons.push({
-          code: 'SCOPED_DELTA_BASELINE_NOT_ANCESTOR',
-          detail: `Baseline commit ${baseline.evaluatedCommit} is not an ancestor of HEAD`
-        });
-      } else {
-        const baselineSrc = computeGitCommitSrcHashes(cwd, baseline.evaluatedCommit);
-        if (!baselineSrc) {
-          failureReasons.push({
-            code: 'SCOPED_DELTA_BASELINE_INVALID',
-            detail: `Unable to inspect baseline src/ tree at ${baseline.evaluatedCommit}`
-          });
-        } else {
-          const allRelPaths = new Set([...Object.keys(baselineSrc.files), ...Object.keys(liveSrc.files)]);
-          const allowedSet = new Set(allowed);
-          const unapproved = [];
-          for (const rel of allRelPaths) {
-            if (baselineSrc.files[rel] !== liveSrc.files[rel] && !allowedSet.has(rel)) {
-              unapproved.push(rel);
-            }
-          }
-          if (unapproved.length > 0) {
-            failureReasons.push({
-              code: 'SCOPED_DELTA_UNAPPROVED_SRC_CHANGE',
-              detail: `Unapproved src/ delta relative to ${baseline.evaluatedCommit}: ${unapproved.sort().join(', ')}`
-            });
-          }
-        }
-      }
-    }
-  }
-
-  const tv = delta.targetedVerification;
-  const upgradeVersions = Array.isArray(tv?.upgradeMatrixVersions) ? tv.upgradeMatrixVersions : [];
-  const hasAllUpgrades = ['1.4.0', '1.4.1', '1.5.0-preview.1'].every((v) => upgradeVersions.includes(v));
-  const evidenceValid =
-    delta.runtimeDependenciesChanged === false &&
-    isPlainObject(tv) &&
-    tv.typecheckPassed === true &&
-    tv.targetedSetupTestsPassed === true &&
-    typeof tv.fullRegressionTestsPassed === 'number' &&
-    typeof tv.fullRegressionTestsTotal === 'number' &&
-    tv.fullRegressionTestsPassed >= 375 &&
-    tv.fullRegressionTestsPassed === tv.fullRegressionTestsTotal &&
-    typeof tv.reliabilityStressIterations === 'number' &&
-    tv.reliabilityStressIterations >= 2 &&
-    tv.reliabilityStressAllPassed === true &&
-    hasAllUpgrades &&
-    tv.upgradeMatrixAllPassed === true &&
-    tv.lateWriteRollbackVerified === true &&
-    tv.packageSmokePassed === true;
-
-  if (!evidenceValid) {
-    failureReasons.push({
-      code: 'SCOPED_DELTA_EVIDENCE_INCOMPLETE',
-      detail: 'scopedDelta targetedVerification evidence is incomplete or unmet'
-    });
-  }
-}
+export const runPreviewAcceptancePreflight = runPreviewPreflight;
 
 export const STABLE_SEVEN_AREA_KEYS = [
   'freshInstallsAndUpgrades',
@@ -1483,7 +1375,9 @@ export function runReleasePreflight(options = {}) {
     timeoutMs = 120_000,
     nodePath = process.execPath,
     versionOverride,
-    acceptanceLedgerPath
+    acceptanceLedgerPath,
+    previewGates,
+    previewGateRunner
   } = options;
 
   let pkgVersion = typeof versionOverride === 'string' ? versionOverride : '';
@@ -1501,12 +1395,14 @@ export function runReleasePreflight(options = {}) {
   if (evaluatorScript === undefined) {
     const channel = classifyReleaseVersion(pkgVersion);
     if (channel === 'preview') {
-      return runPreviewAcceptancePreflight({
+      return runPreviewPreflight({
         cwd,
         version: pkgVersion,
-        acceptanceLedgerPath: acceptanceLedgerPath ?? path.join(cwd, 'docs', 'acceptance', `v${pkgVersion}-acceptance.json`),
-        buildArtifactPath,
-        checkBuildArtifact
+        gates: previewGates,
+        gateRunner: previewGateRunner,
+        checkBuildArtifact: options.checkBuildArtifact ?? previewGateRunner === undefined,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        nodePath
       });
     }
     if (channel === 'stable') {

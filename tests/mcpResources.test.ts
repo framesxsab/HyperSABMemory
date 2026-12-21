@@ -1,10 +1,12 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { AutoCommitEngine } from '../src/hooks/autoCommit.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
 import { SqliteStore } from '../src/memory/sqliteStore.js';
-import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { MEMORY_LOG_HISTORICAL_NOTICE, TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import * as fs from 'fs';
 import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
@@ -49,6 +51,40 @@ function toolText(result: Awaited<ReturnType<Client['callTool']>>): string {
   return ((result.content as Array<{ type: string; text?: string }>)?.[0]?.text ?? '');
 }
 
+it('skips Git and returns zero context tokens on idle misses, preserving claimed task context', async () => {
+  const dir = tmpDir();
+  const client = await connectServer(dir);
+  const snapshot = vi.spyOn(AutoCommitEngine.prototype, 'getSnapshot');
+  const context = async (query?: string) => {
+    const result = await client.callTool({ name: 'hypersabmemory_get_context', arguments: { query } });
+    expect(result.isError).toBeFalsy();
+    return toolText(result);
+  };
+  try {
+    expect(await context()).toBe('');
+    new TemporalMemoryEngine(dir).remember('decision', 'Use decimal rounding for invoices');
+    const times = [];
+    for (let i = 0; i < 9; i++) {
+      const start = performance.now();
+      expect(await context('paint turquoise button')).toBe('');
+      times.push(performance.now() - start);
+    }
+    expect(times.sort((a, b) => a - b)[4]).toBeLessThan(25);
+    expect(await context('invoices')).toBe('');
+    expect(await context('for invoices')).toBe('');
+    expect(await context('decimal rounding')).toBe('Use decimal rounding for invoices');
+    new TemporalMemoryEngine(dir).remember('decision', 'Check decimal rounding separately');
+    expect(await context('decimal rounding')).toBe('');
+    expect(snapshot).not.toHaveBeenCalled();
+    new TaskLedger(dir).createAndClaim({ agentId: 'test', goal: 'Review invoices', acceptanceCriteria: ['Check totals'] });
+    expect(await context('paint turquoise button')).toContain('decimal rounding');
+    expect(snapshot).toHaveBeenCalledOnce();
+  } finally {
+    snapshot.mockRestore();
+    await client.close();
+  }
+});
+
 function resourceText(result: Awaited<ReturnType<Client['readResource']>>): string {
   return String((result.contents[0] as { text?: string })?.text ?? '');
 }
@@ -79,7 +115,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
     expect(resource.contents[0].text).toBe(toolText(tool));
   });
 
-  it('reads memory-log equal to the fixture Memory.md file bytes', async () => {
+  it('reads memory-log with historical notice wrapping the fixture Memory.md file bytes', async () => {
     const dir = tmpDir();
     const logBytes = '# Decision Log\n\n- 2026-08-23 [decision] keep tarball minimal\n';
     fs.writeFileSync(path.join(dir, 'Memory.md'), logBytes, 'utf-8');
@@ -89,7 +125,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
 
     expect(resource.contents).toHaveLength(1);
     expect(resource.contents[0].uri).toBe('hypersabmemory://memory-log');
-    expect(resource.contents[0].text).toBe(logBytes);
+    expect(resource.contents[0].text).toBe(`${MEMORY_LOG_HISTORICAL_NOTICE}\n${logBytes}`);
   });
 
   it('reads memory-log as an empty string when Memory.md is absent', async () => {
@@ -171,12 +207,16 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       const taskId = (taskCreated.structuredContent as { taskId: string }).taskId;
       expect(taskId).toBeTruthy();
 
-      // Step 3: Active canaries appear in Memory.md, query, context_block, and hypersabmemory://memory-log.
+      // Step 3: Active canaries appear in query and context_block, while Memory.md stays byte-for-byte authored
+      // and hypersabmemory://memory-log wraps historical bytes with a pointer to context-block.
+      const diskMemoryBefore = fs.readFileSync(memoryMdPath, 'utf-8');
+      expect(diskMemoryBefore).toBe('# Project Memory\n');
       const activeLog = resourceText(await cliSession1.readResource({ uri: 'hypersabmemory://memory-log' }));
-      expect(activeLog).toContain(forgetCanary);
-      expect(activeLog).toContain(supersededOldTail);
-      expect(activeLog).toContain(keepCanary);
-      expect(fs.readFileSync(memoryMdPath, 'utf-8')).toBe(activeLog);
+      expect(activeLog).toContain('# Project Memory');
+      expect(activeLog).toContain(MEMORY_LOG_HISTORICAL_NOTICE);
+      expect(activeLog).toContain('hypersabmemory://context-block');
+      expect(activeLog).not.toContain('## Persistent Memory Index');
+      expect(activeLog).not.toContain(forgetCanary);
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_query', arguments: { query: forgetCanary } }))).toContain(forgetCanary);
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_context_block', arguments: {} }))).toContain(supersededOldTail);
 
@@ -199,11 +239,10 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       await cliSession1.close();
       clients.pop();
 
-      // Step 6: Memory.md is clean, while historical audit records stay in memory_store.json / SqliteStore.
+      // Step 6: Memory.md remains untouched byte-for-byte, while historical audit records stay in memory_store.json / SqliteStore.
       const memoryMdAfter = fs.readFileSync(memoryMdPath, 'utf-8');
-      expect(memoryMdAfter).toContain(keepCanary);
-      expect(memoryMdAfter).toContain(successorTail);
-      for (const leaked of [forgetCanary, forgetIntent, supersededOldTail, supersededNext, '[forgotten]', '[superseded]']) {
+      expect(memoryMdAfter).toBe('# Project Memory\n');
+      for (const leaked of [forgetCanary, forgetIntent, supersededOldTail, supersededNext, keepCanary, successorTail, '[forgotten]', '[superseded]']) {
         expect(memoryMdAfter).not.toContain(leaked);
       }
 
@@ -288,7 +327,11 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
           }
         }
 
-        expect(resMemoryLog).toBe(memoryMdAfter);
+        expect(resMemoryLog).toContain('# Project Memory');
+        expect(resMemoryLog).toContain(MEMORY_LOG_HISTORICAL_NOTICE);
+        expect(resMemoryLog).toContain('hypersabmemory://context-block');
+        expect(resMemoryLog).not.toContain('## Persistent Memory Index');
+        expect(resMemoryLog).not.toContain(keepCanary);
         expect(resContextBlock).toBe(contextBlockOut);
         expect(taskContextFullOut).toContain(keepCanary);
         expect(taskContextCompactOut).toContain(keepCanary);

@@ -7,13 +7,29 @@ export { ContextHarness, type HarnessState } from './harness/contextHarness.js';
 export { TokenCompressor, type CompressionOptions } from './harness/tokenCompressor.js';
 export { HashAnchorEngine, type HashAnchor } from './harness/hashAnchor.js';
 export { MinimalChangeEngine, type MinimalChangeOptions, type MinimalChangeIntensity } from './harness/minimalChange.js';
-export { TemporalMemoryEngine } from './memory/temporalMemory.js';
+export { TemporalMemoryEngine, type InvalidationHistoryEntry } from './memory/temporalMemory.js';
 export { HybridSearchEngine, type HybridSearchResult, type ScoredMemoryRecord } from './memory/hybridSearch.js';
 export { searchGrounded, lexicalSupport, type GroundedResult } from './memory/groundedSearch.js';
 export type { TaskSource, TaskSourceInspection } from './harness/taskSources.js';
+export {
+  evaluateMemoryEvidence,
+  aggregateMemoryFreshness,
+  normalizeMemoryEvidenceInput,
+  type HistoricalFreshnessState,
+  type MemoryEvidenceAssessment,
+  type MemoryEvidenceSourceStatus
+} from './harness/memoryEvidence.js';
+export type { CheckpointPromotionItem } from './harness/experiencePromotion.js';
 export { buildContextBlock } from './memory/contextBlock.js';
 export { StructuralGraphEngine, type StructuralGraphData, type GraphNode } from './memory/structuralGraph.js';
-export { SqliteStore, type MemoryRecord, type MemoryStatus } from './memory/sqliteStore.js';
+export {
+  SqliteStore,
+  type MemoryRecord,
+  type MemoryStatus,
+  type MemoryEvidenceRef,
+  type MemoryEvidenceOrigin,
+  type StructuredMemory
+} from './memory/sqliteStore.js';
 export { FileWatcherHook, type FileWatcherOptions } from './hooks/fileWatcher.js';
 export { AutoCommitEngine, type AutoCommitOptions } from './hooks/autoCommit.js';
 export { OneShotSetupEngine } from './cli/oneShotSetup.js';

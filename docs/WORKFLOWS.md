@@ -1,8 +1,6 @@
 # HyperSABMemory Daily Engineering Workflows
 
-HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/memory_store.json` + file-lock CAS, plus `.tombstones.ndjson` in `1.6.0-preview.1`, `<= 1500` token context headers) with **source-verifiable task continuation** (`.hypersabmemory/tasks.json` + `tasks-coordinator.sqlite` lease lock, `<= 600` token capsules, SHA-256 source pins). *(Experimental SQLite V2 memory storage remains a separate unintegrated track.)*
-
-> **Version note:** Published **`v1.5.0`** (`latest`) supports MCP task tools (`hypersabmemory_task_create`, `task_claim`, `task_checkpoint`, `task_context({ compact: true })`, `task_grounded_query`) and CLI `setup`, `doctor`, `remember`, `list`, `forget`, `handoff`, `remove`. The **`task` CLI subcommands**, **`brief` + `includePaths`/`excludePaths`**, **`--pin-evidence`**, **`supersede`**, **`memory-history`**, **`rememberItems`**, and **`recover-lock`** belong to the unpublished **`1.6.0-preview.1` qualification candidate (`13f59690`)** — invoke them via the installed candidate CLI path (`node $cli ...`) rather than unversioned `npx hypersabmemory`. See [docs/EXPERIMENTAL_INSTALL.md](EXPERIMENTAL_INSTALL.md).
+HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
 
 Periodic Git auto-commits are **off by default**. No cloud service, telemetry, mandatory global configuration, automatic conversation capture, or background processes are required.
 
@@ -20,48 +18,81 @@ Use HyperSABMemory task workflows when work genuinely benefits from persistent e
 ## 0. MCP-First Lifecycle (Recommended for MCP-Capable Agents)
 
 When your agent client has HyperSABMemory MCP wired (Antigravity, Codex CLI, Cursor, Claude Code, VS Code), prefer structured MCP tools over shell commands to avoid shell quoting issues and per-command approval friction:
-
-1. **Recover**:
-   - **Published `1.5.0` compact capsule**: `hypersabmemory_task_context({ compact: true })`.
-   - **`1.6.0-preview.1` candidate scoped brief**: `hypersabmemory_task_context({ brief: true, includePaths: ["src/target.ts"] })`. Use `excludePaths` to filter out unrelated memories for this call. The `sources` list may still show captured files outside the brief's selection. Check `coverage.historicalEvidenceStatus` and `staleSources` before relying on the handoff. See [Workflow C](#workflow-c--recovering-from-modified-files--stale-evidence) for scope and refresh steps.
-   - **`1.6.0-preview.1` candidate opt-in adaptive ranking**: `hypersabmemory_task_context({ adaptive: true, selection: "lightweight", focus, includeExperience: true })` (use `selection: "git"` when tracked git changes matter).
-2. **Start + claim**:
-   - Published `1.5.0`: `hypersabmemory_task_create` followed by `hypersabmemory_task_claim`.
-   - `1.6.0-preview.1` candidate: `hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })`.
-3. **Checkpoint + release / complete**:
-   - `hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", evidencePaths, checks, rememberItems, ... })` (`release: true` and `rememberItems` are `1.6.0-preview.1` candidate features; checkpoint persistence and durable memory promotion execute as **separate persistence steps** — if promotion fails after the task checkpoint commits, inspect the reported `persistedRevision`, `ownershipState`, and `completedPromotions` before retrying).
-4. **Explicitly replace outdated decisions (`1.6.0-preview.1` candidate)**:
-   - `hypersabmemory_remember({ category: "decision", content, artifacts, evidence, supersedesIds: [oldId], invalidationReason })` (or pass `supersedesIds` inside `rememberItems` on `hypersabmemory_task_checkpoint`).
+1. **Recover**: `hypersabmemory_task_context({ compact: true })` (or `{ adaptive: true, selection: "lightweight", focus, includeExperience }`; use `selection: "git"` when tracked changes matter).
+2. **Start + claim atomically**: `hypersabmemory_task_create({ goal, acceptanceCriteria, sourceRefs, agentId, rejectDuplicateGoal: true })`.
+3. **Checkpoint + release / complete atomically**: `hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", evidencePaths, checks, ... })`.
 
 Setup for supported clients (non-destructive, workspace-local):
-- **Published `v1.5.0` IDE / MCP clients**: `npx hypersabmemory@latest setup --mcp-only` (or `npx hypersabmemory@latest connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
-- **Published `v1.5.0` Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory@latest mcp` (in addition to `AGENTS.md`).
-- **Testing the unpublished `1.6.0-preview.1` qualification archive** (do **not** use unversioned `npx hypersabmemory`):
-  - **Codex CLI**: `codex mcp add hypersabmemory-preview -- node <install-prefix>/node_modules/hypersabmemory/dist/cli/index.js mcp`
-  - **IDE / MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: run `node <install-prefix>/node_modules/hypersabmemory/dist/cli/index.js setup --mcp-only` inside a disposable workspace.
-  - **Storage**: Different MCP names still use the same store in the same workspace. Run stable and preview writers in separate workspace copies with independent `.hypersabmemory/` directories. [Upgrade and mixed-version guidance](EXPERIMENTAL_INSTALL.md#upgrading-an-existing-v150-workspace)
-- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `setup` (or `--mcp-only` for MCP configs only).
+- **Published `v1.5.0` IDE / MCP clients**: `npx hypersabmemory setup --mcp-only` (or `npx hypersabmemory connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+- **Published `v1.5.0` Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
+- **Testing this local development candidate (do NOT use `npx hypersabmemory`, which pulls published `v1.5.0`)**:
+  - **Codex CLI**: `codex mcp add hypersabmemory-dev -- node C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js mcp`
+  - **IDE / MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: point `"command": "node"` and `"args": ["C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js", "mcp"]` (or run `node C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js setup --mcp-only` after `npm run build`).
+- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`), or point the MCP entry to the local `dist/cli/index.js mcp` path when testing this candidate.
 
 ---
 
-## 1. Daily Task & Memory CLI Commands (`1.6.0-preview.1` Candidate)
+## 1. Six Daily Task Commands (Terminal CLI Fallback)
 
-In the `1.6.0-preview.1` qualification candidate (`$cli = <install-prefix>/node_modules/hypersabmemory/dist/cli/index.js`), every `task` command operates directly on `.hypersabmemory/tasks.json` via `TaskLedger` and `restoreTaskContext` without bypassing lease ownership or revision checks:
+Every `task` command operates directly on `.hypersabmemory/tasks.json` via `TaskLedger` and `restoreTaskContext` — never creating a second ledger and never bypassing lease ownership or revision checks.
 
-| Command (`node $cli ...`) | Purpose | Repetitive bookkeeping avoided |
+| Command | Purpose | Repetitive bookkeeping avoided |
 |---|---|---|
-| `task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step (`--acceptance` alias accepted; duplicate unfinished goals fail closed unless `--allow-duplicate`) | Combines `create` + `claim`, supplies default acceptance criteria if omitted, prints PowerShell + bash `HYPERSABMEMORY_AGENT` reuse hint |
-| `task list [--all]` | List active tasks, owners, lease state, and stale file alerts | Replaces raw `.hypersabmemory/tasks.json` inspection |
-| `task show [id] [--brief] [--include <path>] [--exclude <path>] [--capsule] [--adaptive ...]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, brief/capsule, or opt-in adaptive ranking (read-only) | Auto-resolves sole active task or short prefix (`task_xxxxxxxx`); `--brief --include` filters linked memories to selected files |
-| `task checkpoint [id] --input <file\|->` (or individual flags) | Record progress, decisions, checks, source/evidence hashes, `rememberItems`, and optionally `release: true` or `complete: true` | Replaces multi-flag shell commands with one bounded (`<= 64 KiB`) JSON file or stdin document; rejects unknown fields and preserves revision/lease fencing |
-| `task resume [id] [--agent <name>] [--brief --include <p>] [--adaptive ...]` | Acquire an unclaimed/expired task or renew your own active lease | Fails closed on active lease conflicts (`CLAIM_CONFLICT`) with recovery guidance |
-| `task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release with `--revision <n>` fencing |
-| `remember "<text>" -c decision --artifact <p> --pin-evidence [--supersede <ids...>]` | Save a memory with optional creation-time SHA-256 origin hash and explicit supersession | Preserves distinct evidence/guidance while explicitly retiring replaced records |
-| `supersede <ids> "<new>" --reason "..." [--artifact <p> --pin-evidence]` | Explicitly replace outdated active memory ID(s) and record invalidation history | Keeps audit chain queryable via `node $cli memory-history [id]` |
+| `hypersabmemory task start "<goal>" [--source <file>] [--accept "..."]` | Create + claim task in one step (`--acceptance` also accepted; duplicate unfinished goals fail closed unless `--allow-duplicate`) | Combines `create` + `claim`, supplies safe default acceptance criteria if omitted, prints PowerShell + bash `HYPERSABMEMORY_AGENT` reuse hint |
+| `hypersabmemory task list [--all]` | List active tasks, owners, lease state, and stale file alerts | Replaces raw `.hypersabmemory/tasks.json` inspection |
+| `hypersabmemory task show [id] [--adaptive] [--selection lightweight\|git] [--focus "..."] [--include-experience]` | Inspect sources (`current` / `modified` / `missing`), lease TTL, capsule, or opt-in adaptive ranking (read-only) | Auto-resolves when 1 active task exists or by short prefix (`task_xxxxxxxx`); no custom bridge script needed |
+| `hypersabmemory task checkpoint [id] --input <file\|->` (or individual flags) | Record progress, decisions, checks, source/evidence hashes, and optionally `release: true` or `complete: true` | Replaces lengthy multi-flag shell commands with one bounded (`<= 64 KiB`) workspace-local JSON file or stdin document; rejects unknown fields and preserves revision/lease fencing |
+| `hypersabmemory task resume [id] [--agent <name>] [--adaptive] [--selection lightweight\|git]` | Acquire an unclaimed/expired task or renew your own active lease (optionally printing adaptive context) | Fails closed on active lease conflicts with the exact release command (never takes over active leases implicitly) |
+| `hypersabmemory task release [id] [--summary "..."] [--next "..."]` | Save handoff notes and release your lease for another agent/session | Single-step handoff + lease release with `--revision <n>` fencing and actionable `PARTIAL_RELEASE_FAILURE` recovery |
+
+### Agent relay
+
+Record a failed attempt while its target files still contain the failing revision. For example, pass this document to `hypersabmemory task checkpoint <id> --agent A --input handoff.json` inside the workspace.
+
+```json
+{
+  "sources": ["src/round.ts", "policy.json"],
+  "rejectedApproaches": [{
+    "hypothesis": "Apply Math.round directly to signed amounts",
+    "targetFiles": ["src/round.ts"],
+    "failureSignature": "negative midpoint returned zero"
+  }],
+  "next": "Check negative ties against the current policy",
+  "release": true
+}
+```
+
+Use `sourcePaths` in MCP. The ledger computes `pinnedHashes` itself. Each checkpoint appends attempts, up to eight per task within the 600-token capsule budget. A changed target lifts the warning on restore. Missing or unreadable files cannot prove a change. Restoring the failing bytes reactivates the warning.
+
+Run `hypersabmemory task resume <id> --agent B --capsule`. The capsule shows exact `path:line` locations from checkpoint notes when the referenced line exists. Otherwise it can point to the first declaration. When space permits, verified locations include up to three surrounding lines on either side, within 360 source characters per excerpt. Record the exact verification command in checks. Both current and prior bytes must pass the snapshot policy. A VERIFIED label confirms matching file bytes only. DRIFTED includes changes and pins that cannot be verified. For modified text the first zero-context Git hunk is clipped to 400 characters plus an anchor. Decision labels apply to linked source pins, falling back to the task pins when there is no explicit decision line. To retire pins or decisions, pass the complete `supersededPaths` or `supersededDecisions` list using exact recorded values. An empty list clears that override.
+
+**Local storage.** Eligible text up to 256 KiB is stored as compressed, unencrypted `.hypersabmemory/pin-<sha256>.gz` files. Keep this directory private. Avoid pinning secrets. Snapshots can outlive a replaced pin. Secret-shaped paths such as `.env*`, keys, tokens and credentials, common secret values, workspace exclusions, links and Git-ignored files receive hash-only pins. Git rules also apply to tracked files. Snapshot eligibility is rechecked before showing a diff. These filters cannot detect every secret. Existing compressed files are not automatically purged. Protected memory projections and binary data have no diff. Older pins without a snapshot, unavailable Git, or damaged snapshots still receive a freshness status. Use the same runtime version for all writers because older strict readers can reject new ledger fields.
+
+`hypersabmemory dashboard` shows the last 32 recorded events per task, displaying the latest eight in the relay panel. The visible page polls every ten seconds. CLI and MCP receipts (`_meta.receipt`) measure local context restoration. Token estimates use four characters per token. Estimated savings subtract the capsule from the size of distinct verified source and evidence files, floored at zero. This is a cold-read comparison, not measured billing savings.
+
+### Reproduce the relay benchmark
+
+Use a signed-in Codex CLI with the stdio app server, ephemeral threads, automatic approval review and `thread/inject_items`. The benchmark uses real account quota. Each pair runs eight fresh sessions in temporary workspaces. The 29-file ParcelDesk project needs Git and Node 22. No package installation is needed in those workspaces.
+
+```sh
+hypersabmemory bench                         # one pair, terminal scorecard
+hypersabmemory bench --pairs 2 --json > relay.json
+```
+
+`--pairs` accepts 1 through 3. The first pair runs Baseline first. The next reverses that order. Within each scenario both cold agents get the same model, user prompt, files, Git history and working changes. Baseline starts with no hint. HSM gets one restored capsule in prior assistant history. Neither arm gets a scripted fix.
+
+- **Blind dead-end.** A reviews a pending order-ID deduplication change. It passes the local test but suppresses real parcel notifications across packages and accounts. A sees the incident replay. Both cold agents receive the original application without that candidate or replay. The external check tests source revisions observed at completed tool boundaries. A retry means a revision passed the local tests and reproduced the incident. Transient edits inside one tool call may be invisible.
+- **Code drift.** A traces an incorrect return credit. Then the provider switches from a scalar to a component breakdown. Both cold checkouts expose the same uncommitted Git diff. The external check changes a provider adjustment to catch duplicated billing logic. `alertDelivered` records automatic context delivery. `driftCaught` credits a passing patch that preserves the changed provider and passes the independent adjustment test. It measures compatibility with the changed contract, regardless of wording.
+- **One-shot.** The median of eleven in-process MCP calls must be below 25 ms and every response must be empty. This latency excludes server startup and inference. The wall time includes the model turn.
+
+### Read the JSON trace
+
+`rows` counts each shared A session in both totals. The `recovery*` fields isolate B. The terminal scorecard shows B and A+B calls, seconds and tokens side by side. Wall time includes Codex startup and any HSM checkpoint and restore work, excluding fixture preparation and independent grading. `attempts` contains the external verdicts for each distinct observed source revision. A nonzero exit or an incomplete report needs investigation. Retain failed runs.
+
+`traces` records the prompt, context, checkout fingerprint, model, operations in start order, direct read paths, responses and final answer. Read paths come from protocol actions and explicit shell commands. They do not enumerate every filesystem access by a search or subprocess. One command can batch reads, a patch and tests. A tool's token figure is the provider input plus output for the model response that issued it, including cached input exactly once. Parallel calls share a response and have null individual costs. The response covering the final answer is also charged. `injectedTokens` is a separate four-characters-per-token estimate. Session totals are measured. Compare within the same fixture and runner version. Older aggregate-only reports cannot recover individual calls.
 
 ### Structured Checkpoint Input (`--input <file|->`)
-
-Instead of chaining many shell flags, pass a single workspace-local JSON file or `-` (stdin):
+Instead of chaining 10+ shell flags (which is error-prone across shells and triggers approval friction in coding agents), pass a single workspace-local JSON file or `-` (stdin):
 
 ```json
 {
@@ -71,15 +102,8 @@ Instead of chaining many shell flags, pass a single workspace-local JSON file or
   "checks": ["PASS vitest 12/12"],
   "sources": ["src/routes.ts"],
   "evidence": ["src/routes.ts"],
-  "rememberItems": [
-    {
-      "category": "decision",
-      "statement": "Cursor offset uses exclusive keyset pagination in src/routes.ts",
-      "rationale": "Prevents duplicate row at page boundary",
-      "evidencePaths": ["src/routes.ts"]
-    }
-  ],
   "clearIssues": true,
+  "rememberDecisions": true,
   "next": "Review diff, edge cases, and test coverage",
   "release": true
 }
@@ -87,94 +111,101 @@ Instead of chaining many shell flags, pass a single workspace-local JSON file or
 
 ```bash
 # Single concise invocation (checkpoint + release, or use "complete": true to finish):
-node $cli task checkpoint --input .hypersabmemory/handoff.json --agent codex-impl
+hypersabmemory task checkpoint --input .hypersabmemory/handoff.json --agent codex-impl
 # Or via stdin:
-node $cli task checkpoint --input - --agent codex-impl < .hypersabmemory/handoff.json
+hypersabmemory task checkpoint --input - --agent codex-impl < .hypersabmemory/handoff.json
 ```
 
-Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisions`, `done`, `issues`, `blockers`, `checks`, `sources`, `evidence`, `clearIssues`, `clearBlockers`, `complete`, `replace`, `rememberDecisions`, `rememberItems`, `release`. Unknown fields, symlinks/escaping paths, oversized inputs (`> 64 KiB`), and conflicting CLI/JSON scalars fail closed (`INVALID_INPUT` / `INPUT_PATH_ESCAPES`). Nothing inside checkpoint JSON is ever executed.
+Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisions`, `done`, `issues`, `blockers`, `checks`, `sources`, `evidence`, `clearIssues`, `clearBlockers`, `complete`, `replace`, `rememberDecisions`, `release`. Unknown fields, symlinks/escaping paths, oversized inputs (`> 64 KiB`), and conflicting CLI/JSON scalars fail closed (`INVALID_INPUT` / `INPUT_PATH_ESCAPES`). Nothing inside checkpoint JSON is ever executed.
 
-> **Safety, Provenance & Persistence Boundaries**:
-> - When two or more active tasks exist, omitting `[id]` fails closed (`AMBIGUOUS_ACTIVE_TASK`).
-> - Repeated `task start` with the same unfinished goal fails closed (`DUPLICATE_TASK`) unless `--allow-duplicate` is passed.
-> - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`); `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
-> - Appending `--source` or `--evidence` preserves existing pins while re-hashing explicitly re-passed paths; stale existing pins are never silently re-hashed (`STALE_REF_REFRESH_BLOCKED`).
-> - **Task ledger vs. memory promotion persistence boundary:** `task start` (claimed), `task release`, and `task checkpoint` with `"release": true` perform a single `TaskLedger` mutation (`createAndClaim` / `checkpointAndRelease`) under the SQLite writer lock (`BEGIN IMMEDIATE`). Structured checkpoint `"state"` accepts `"claimed"`, `"blocked"`, or `"reported_complete"`, and passing `"release": true` releases the lease and returns an active task to `"ready"` (unless `"state": "blocked"`, `"state": "reported_complete"`, or `"complete": true` is supplied). Durable memory promotion (`--remember-decisions` / `rememberItems`) runs in a **separate persistence step** after the task checkpoint commits (after a pre-check rejects known unreadable stores); if promotion fails after checkpointing, inspect the returned `persistedRevision`, `ownershipState`, and `completedPromotions` before retrying. Similarly, a post-replacement coordinator failure returns `TASK_COMMIT_UNCERTAIN` — re-read with `task show` before retrying.
-> - **Scoped `rememberItems` provenance:** Any path listed in `evidencePaths` must match a captured current task `sources` or `evidence` reference (`INVALID_INPUT` otherwise). Items without `evidencePaths` or citations remain unlinked in general memory rather than inheriting unrelated shared helper paths.
-> - Recorded checks, `--remember-decisions`, and `rememberItems` are always labeled as **agent-reported** (`reported_unverified` / `historical_unverified`), never as independently verified engineering facts merely because source hashes are current.
+> **Safety, Provenance & Concurrency Guards**:
+> - When two or more active tasks exist, omitting `[id]` always fails closed (`AMBIGUOUS_ACTIVE_TASK`).
+> - Repeated `task start` with the same unfinished goal fails closed (`DUPLICATE_TASK`) with the exact recovery command rather than creating silent duplicates (pass `--allow-duplicate` only when intended).
+> - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`) so concurrent terminals never collide; `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
+> - Appending `--source` or `--evidence` preserves existing pins while re-hashing any explicitly re-passed path; stale existing pins are never silently re-hashed (`STALE_REF_REFRESH_BLOCKED`).
+> - **Single-mutation lifecycle & durability boundary**: `task start` (claimed), `task release`, and `task checkpoint --input <file>` with `"release": true` now execute inside a single `TaskLedger` mutation (`createAndClaim` / `checkpointAndRelease`) under the SQLite writer lock (`BEGIN IMMEDIATE`), including concurrent duplicate-goal rejection. Because JSON file replacement and SQLite commit do not form a distributed transaction, a post-replacement coordinator failure returns `TASK_COMMIT_UNCERTAIN` with the task ID and revision — re-read with `task show` before retrying.
+> - **Opt-in adaptive context & experience lifecycle**: Default v1.5.0 context restoration is unchanged. Adaptive ranking (`adaptive: true` on `hypersabmemory_task_context`, or `adaptiveContext: true` on `restoreTaskContext`) and engineering experience (`includeExperience: true`, requiring `adaptive: true`) are independently opt-in and never automatically scan, capture, promote, or execute commands. Experience files (`.hypersabmemory/experience/<taskId>.json`, `<= 4 KiB`, schema v2 closed vocabulary + `sourceFingerprints`) are strictly workspace-contained and re-verified on every read; **older writers replacing `evidenceRefs` without the experience path unlink the report while leaving the file on disk**, and **forgetting a promoted memory removes its active projection without physically erasing the original evidence file on disk**.
+> - Recorded checks and `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) are always labeled as **agent-reported** (`reported_unverified` / `historical_unverified`), never as independently verified engineering facts merely because source hashes are current.
 
 ---
 
-## 2. Practical End-to-End Engineering Workflows (`1.6.0-preview.1` Candidate)
+## 2. Five End-to-End Engineering Workflows
 
-### Workflow A — Implementation Followed by Cross-Agent Review
-1. **Implementer** starts and claims the task:
+### Workflow A — Codex Implementation Followed by Gemini Review
+1. **Codex session** starts and claims the implementation task cleanly:
    ```bash
-   node $cli task start "Fix cursor pagination boundary in routes.ts" \
+   hypersabmemory task start "Fix cursor pagination boundary in routes.ts" \
      --source src/routes.ts --next "Implement fix and run tests" --agent codex-impl
    ```
-2. After coding and running tests, **Implementer** checkpoints evidence and releases the lease:
+2. After coding and running tests, **Codex** checkpoints evidence and releases the lease with a clear handoff:
    ```bash
-   node $cli task checkpoint --done "Fixed off-by-one cursor slice" \
+   hypersabmemory task checkpoint --done "Fixed off-by-one cursor slice" \
      --decision "Keep cursor opaque base64 with limit <= 100" \
      --check "vitest 12/12 passed" --source src/routes.ts --evidence src/routes.ts --remember-decisions --agent codex-impl
-   node $cli task release --summary "Cursor fix tested and ready for review" \
+   hypersabmemory task release --summary "Cursor fix tested and ready for review" \
      --next "Review diff, edge cases, and test coverage" --agent codex-impl
    ```
-3. **Reviewer** discovers the task, claims it with a scoped `--brief` view, inspects SHA-256 freshness, and marks completion only after verification:
+3. **Gemini/Antigravity session** discovers the task, claims it as reviewer, inspects the SHA-256 freshness of every pinned file, and marks completion only after verification:
    ```bash
-   node $cli task list
-   node $cli task resume <shortId> --agent gemini-review --brief --include src/routes.ts
-   node $cli task checkpoint <shortId> --clear-issues --check "review + tests verified" \
+   hypersabmemory task list
+   hypersabmemory task resume <shortId> --agent gemini-review --capsule
+   hypersabmemory task checkpoint <shortId> --clear-issues --check "review + tests verified" \
      --evidence tests/routes.test.ts --complete --agent gemini-review
    ```
 
-### Workflow B — Resuming Work in a Fresh Terminal / Session
+### Workflow B — Gemini Investigation Followed by Codex Implementation
+1. **Gemini** investigates root cause, pins relevant source modules and engineering decisions (`--remember-decisions`), leaves the concrete next step, and releases:
+   ```bash
+   hypersabmemory task start "Add idempotency key support to POST /orders" \
+     --source src/api/orders.ts --source src/store/db.ts --agent gemini-investigate
+   hypersabmemory task checkpoint --decision "Store idempotency key + response hash in SQLite" \
+     --done "Verified request schema and retry headers" \
+     --next "Implement idempotency middleware and conflict 409 test" \
+     --remember-decisions --agent gemini-investigate
+   hypersabmemory task release --agent gemini-investigate
+   ```
+2. **Codex** runs `hypersabmemory task resume <shortId> --agent codex-impl`, receives the compact `< 600`-token capsule without re-discovering `db.ts` and `orders.ts` conventions, implements, and completes with `--evidence` + `--check`.
+
+### Workflow C — Resuming Work in a Fresh Terminal / Session
 Run one command at the start of any fresh session:
 ```bash
-# 1.6.0-preview.1 candidate handoff or scoped brief resume:
-node $cli handoff
-node $cli task resume --agent cli-dev --brief --include src/routes.ts
-# (For published 1.5.0 workspaces, use: npx hypersabmemory@latest handoff)
+hypersabmemory handoff
+# or to acquire/inspect a specific task:
+hypersabmemory task resume --agent cli-dev --capsule
 ```
+Both commands print active branch/git dirty count, sole/selected task goal, next action, recent decisions, and warnings if any pinned file changed on disk since the last checkpoint.
 
-### Workflow C — Recovering From Modified Files / Stale Evidence
-Brief scope applies only to `hypersabmemory_task_context`. A follow-up `hypersabmemory_task_grounded_query` uses the task's captured source and evidence refs. It can verify an excluded file and rejects `includePaths` or `excludePaths` as unsupported arguments. `conflictingPaths` declares conflicts. Treat retrieval scope and edit permission separately.
-
-When a source changes, reread it and check the historical decision against current code or documentation. Rereading alone leaves the task's captured hash unchanged, so grounding may continue to report `STALE_EVIDENCE` until a checkpoint refreshes the reference.
-
-**CLI.** Resume the task and save the returned revision. Re-pass the reviewed stale file with `--source` or `--evidence`. By default the CLI refreshes that pin and keeps the other pins. If it reports `STALE_REF_REFRESH_BLOCKED`, review and explicitly re-pass each remaining stale pin.
-
-```powershell
-$PreviewAgent = 'migration-recovery'
-$PreviewTaskId = '<task ID>'
-$PreviewResumed = node "$cli" task resume "$PreviewTaskId" --agent "$PreviewAgent" --json | ConvertFrom-Json
-if (-not $PreviewResumed.ok) { throw 'Task claim failed' }
-node "$cli" task checkpoint "$PreviewTaskId" --agent "$PreviewAgent" --revision $PreviewResumed.task.revision --source src/routes.ts --json
-```
-
-**MCP.** Claim the task and pass the returned `taskId`, `revision` as `expectedRevision`, and `leaseGeneration` to `hypersabmemory_task_checkpoint` with your `agentId`. `sourcePaths` replaces the full source list. Include every source you reviewed and intend to keep. Omit `evidencePaths` to leave evidence refs alone. If refreshing evidence too, supply the full intended evidence list. Set `release: true` if handing off the task.
-
-Retry grounding after the checkpoint. A refreshed pin lets the verifier inspect the current source. Check its status and citations before relying on an assertion. A checkpoint does not change a memory's historical provenance.
-
-### Workflow D — Recording Rejected Approaches Explicitly
-Record failed attempts explicitly via `--issue`, `--blocker`, or `--state blocked`:
+### Workflow D — Recovering From an Interrupted Schema or Config Migration
+If a migration stops mid-flight and its 10-minute lease expires (and another script or developer edited the migration file in between):
 ```bash
-node $cli task checkpoint --state blocked \
+hypersabmemory task show <shortId>
+hypersabmemory task resume <shortId> --agent migration-recovery
+```
+`task show` and `task resume` surface **`<file>: modified; re-read before relying on its recorded conclusions`** and mark `decisionsStatus: "historical_unverified"` until the incoming agent re-reads the modified file and checkpoints updated `--source` / `--evidence` hashes.
+
+### Workflow E — Continuing After an Unsuccessful Test or Approach
+Record failed attempts explicitly via `--issue`, `--blocker`, or `--state blocked` rather than leaving undocumented dead ends:
+```bash
+hypersabmemory task checkpoint --state blocked \
   --issue "Attempted in-memory Set cache; fails across multi-worker processes" \
   --next "Switch to SQLite UNIQUE index on idempotency_key"
 ```
-When the root cause is fixed, clear the resolved issue while recording verification evidence (and optionally supersede any prior outdated decision via `node $cli supersede <oldId> ...`).
+When the next session resumes and fixes the root cause, clear the resolved issue while recording verification evidence:
+```bash
+hypersabmemory task checkpoint --state claimed --clear-issues --clear-blockers \
+  --decision "Use SQLite UNIQUE constraint instead of in-memory cache" \
+  --check "pytest 14/14 passed" --evidence app/main.py --complete
+```
 
 ---
 
 ## 3. Coding Client Compatibility Matrix (Verified vs Optional)
 
-| Client | Verified Support | How to Connect Without Mandatory Hooks |
+| Client | Verified Support Today | How to Connect Without Mandatory Hooks |
 |---|---|---|
-| **OpenAI Codex CLI (`codex`)** | Verified (`AGENTS.md`, CLI, optional `codex mcp add`) | `npx hypersabmemory@latest setup --mcp-only` + `AGENTS.md` (or `codex mcp add hypersabmemory -- npx -y hypersabmemory@latest mcp`) |
-| **Antigravity / Gemini** | Verified (`.agents/skills/hypersabmemory/SKILL.md`, CLI, MCP tools) | `npx hypersabmemory@latest setup` wires `.agents/skills/` and untracked workspace rules safely |
-| **Claude Code** | Verified MCP config (`.mcp.json`) + `CLAUDE.md` | `npx hypersabmemory@latest connect` (comment-preserving JSONC). Optional read-only `SessionStart` snippet (`npx hypersabmemory handoff`) can be added manually — never installed automatically. |
-| **Cursor** | Verified MCP config (`.cursor/mcp.json`) + `.cursor/rules/hypersabmemory.mdc` | `npx hypersabmemory@latest setup` preserves user `.mdc` edits across setup/uninstall |
-| **VS Code** | Verified MCP config (`.vscode/mcp.json` using `"servers"` + `"type": "stdio"`) | `npx hypersabmemory@latest connect` preserves existing `"inputs"` and sibling servers |
-| **Local Dashboard** | Read-only dashboard at `http://127.0.0.1:4321` | `npx hypersabmemory dashboard` (or `watch -d`) |
+| **OpenAI Codex CLI (`codex`)** | Verified (`AGENTS.md`, shell CLI `hypersabmemory task ...`, optional `codex mcp add`) | `hypersabmemory setup --mcp-only` + `AGENTS.md` (or `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp`) |
+| **Antigravity / Gemini** | Verified (`.agents/skills/hypersabmemory/SKILL.md`, CLI `hypersabmemory task ...`, MCP tools) | `hypersabmemory setup` wires `.agents/skills/` and workspace rules safely without overwriting tracked files |
+| **Claude Code** | Verified MCP config (`.mcp.json`) + `CLAUDE.md` | `hypersabmemory connect` (comment-preserving JSONC). Optional read-only `SessionStart` snippet (`hypersabmemory task list --all` or `hypersabmemory handoff`) can be added manually to `.claude/settings.json` — never installed automatically. |
+| **Cursor** | Verified MCP config (`.cursor/mcp.json`) + `.cursor/rules/hypersabmemory.mdc` | `hypersabmemory setup` preserves user `.mdc` edits across setup/uninstall |
+| **VS Code** | Verified MCP config (`.vscode/mcp.json` using `"servers"` + `"type": "stdio"`) | `hypersabmemory connect` preserves existing `"inputs"` and sibling servers |
+| **Local Dashboard** | Read-only `Engineering Workflows` card (`/api/tasks`) at `http://127.0.0.1:4321` | `hypersabmemory dashboard` (or `watch -d`) |

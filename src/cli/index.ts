@@ -5,7 +5,7 @@
  * Command Line Interface for initialization, real-time watcher, auto-commits, and MCP server.
  */
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import picocolors from 'picocolors';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -16,13 +16,15 @@ import { FileWatcherHook } from '../hooks/fileWatcher.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HyperSABMemoryMcpServer } from '../mcp/server.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
 import { OneShotSetupEngine, printSetupOutcome } from './oneShotSetup.js';
 import { DashboardServer } from '../server/dashboardServer.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
 import { inspectMcpConfigFile, McpAccessEngine, MCP_HOST_TARGETS, MCP_TOOL_FLOW } from '../harness/mcpAccess.js';
-import { getPackageVersion } from '../version.js';
+import { formatCliInvocation, getPackageVersion } from '../version.js';
 import { parseIntervalMinutes, readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { registerMemoryCommands } from './memoryCommands.js';
+import { registerTaskCommands } from './taskCommands.js';
 import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
 import { buildHandoffBrief } from './handoffCommand.js';
@@ -76,18 +78,22 @@ program
   .option('--checkpoint', 'Create an initial local Git checkpoint during setup')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .option('--mcp-only', 'Wire MCP configs and local store without creating IDE instruction/rule files', false)
+  .option('--targets <csv>', 'Comma-separated targets to configure (mcp,agents,cursor,vscode,claude,windsurf,copilot,codex,antigravity,cline)')
+  .option('--all', 'Configure all supported IDE adapters and MCP hosts', false)
   .action(async (options) => {
     console.log(picocolors.cyan('\n[HyperSABMemory :: One-Shot Setup] Deploying complete ecosystem...'));
     const setupEngine = new OneShotSetupEngine(process.cwd());
     const result = await setupEngine.executeSetup({
       checkpoint: options.checkpoint === true,
       injectTracked: options.injectTracked === true,
-      mcpOnly: options.mcpOnly === true
+      mcpOnly: options.mcpOnly === true,
+      ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
+      all: options.all === true
     });
     printSetupOutcome(result);
     if (!result.success) process.exitCode = 1;
     if (result.success) {
-      console.log(picocolors.cyan(`\n${setupNextStepsFlow(process.cwd())}`));
+      console.log(picocolors.cyan(`\n${setupNextStepsFlow(process.cwd(), result.wiredHosts)}`));
     }
   });
 
@@ -96,10 +102,16 @@ program
   .command('init')
   .description('Initialize HyperSABMemory environment and core blueprint docs in current directory')
   .action(() => {
-    console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
-    const engine = new TemporalMemoryEngine(process.cwd());
-    engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
-    console.log(picocolors.green('✔ Initialized .hypersabmemory/ store and Memory.md state log.'));
+    try {
+      console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
+      const engine = new TemporalMemoryEngine(process.cwd());
+      engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
+      console.log(picocolors.green('✔ Initialized .hypersabmemory/ authoritative store (query hypersabmemory://context-block; automatic Memory.md projection is retired).'));
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Init failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+    }
   });
 
 // Command: watch
@@ -177,8 +189,14 @@ program
   .description('Print a paste-ready forward handoff brief (--story for a ledger-only retrospective)')
   .option('--story', 'Deterministic captain\'s-log retrospective built purely from local ledgers', false)
   .action(async (options) => {
-    const brief = await buildHandoffBrief(process.cwd(), { story: options.story === true });
-    console.log(brief);
+    try {
+      const brief = await buildHandoffBrief(process.cwd(), { story: options.story === true });
+      console.log(brief);
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Handoff failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+    }
   });
 
 // Command: diff
@@ -251,21 +269,31 @@ program
 // Command: inject
 program
   .command('inject')
-  .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and safely sync HyperSABMemory')
+  .description('Ingest native IDE rules (MDC, AGENTS.md, CLAUDE.md) and inject a non-authoritative point-in-time HyperSABMemory snapshot')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
+  .option('--targets <csv>', 'Comma-separated targets to inject (agents,cursor,claude,windsurf,copilot,codex,antigravity,cline)')
+  .option('--all', 'Inject into all supported IDE adapter targets', false)
   .action((options) => {
-    const engine = new TemporalMemoryEngine(process.cwd());
-    const adapters = new UniversalAdaptersEngine(process.cwd());
-    const result = adapters.syncAllAdapters({
-      contextBlock: engine.getContextBlock(),
-      preserveTrackedFiles: options.injectTracked !== true
-    });
-    console.log(picocolors.green(`✔ Injected ${result.createdFiles.length} adapter files (ingested ${result.ingested.length} native rules).`));
-    for (const file of result.createdFiles) {
-      console.log(picocolors.gray(`  ${file}`));
-    }
-    if (result.skippedTrackedFiles.length > 0) {
-      console.log(picocolors.yellow(`ℹ Preserved tracked files: ${result.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`));
+    try {
+      const engine = new TemporalMemoryEngine(process.cwd());
+      const adapters = new UniversalAdaptersEngine(process.cwd());
+      const result = adapters.syncAllAdapters({
+        contextBlock: engine.getContextBlock(),
+        preserveTrackedFiles: options.injectTracked !== true,
+        ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
+        all: options.all === true
+      });
+      console.log(picocolors.green(`✔ Injected ${result.createdFiles.length} adapter files (ingested ${result.ingested.length} native rules).`));
+      for (const file of result.createdFiles) {
+        console.log(picocolors.gray(`  ${file}`));
+      }
+      if (result.skippedTrackedFiles.length > 0) {
+        console.log(picocolors.yellow(`ℹ Preserved tracked files: ${result.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`));
+      }
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Inject failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
     }
   });
 
@@ -289,6 +317,15 @@ program
   .description('Show whether MCP access files exist and which tools agents can call')
   .action(() => {
     const root = process.cwd();
+    let activeRecords: number;
+    try {
+      activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
+    } catch (err) {
+      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      console.error(picocolors.red(`✖ Status failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+      return;
+    }
     let anyUnwired = false;
     console.log(picocolors.cyan('\nHyperSABMemory access status\n'));
     for (const target of MCP_HOST_TARGETS) {
@@ -307,7 +344,6 @@ program
         console.log(`  ${picocolors.yellow('○')} ${target.file} (exists, hypersabmemory not configured)`);
       }
     }
-    const activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
     const activeTasks = readActiveTasks(root).length;
     console.log(picocolors.cyan(`\nLocal store: ${activeRecords} active memory record(s), ${activeTasks} active task(s)`));
     console.log(picocolors.cyan('\nAgent tools:'));
@@ -315,9 +351,10 @@ program
       console.log(picocolors.gray(`  ${tool}`));
     }
     if (anyUnwired) {
-      console.log(picocolors.cyan('\nIf a host is unwired, run `npx hypersabmemory connect` (or `setup --mcp-only`) then run `hypersabmemory doctor` and reload the IDE.\n'));
+      const cli = formatCliInvocation();
+      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --mcp-only\`) then run \`${cli} doctor\` and reload the IDE.\n`));
     } else {
-      console.log(picocolors.cyan('\nRun `hypersabmemory doctor` to test the live MCP handshake.\n'));
+      console.log(picocolors.cyan(`\nRun \`${formatCliInvocation()} doctor\` to test the live MCP handshake.\n`));
     }
   });
 
@@ -476,5 +513,27 @@ program
   });
 
 registerMemoryCommands(program);
+registerTaskCommands(program);
+
+program.command('bench')
+  .description('Run paired synthetic Codex sessions (uses your Codex account and quota)')
+  .addOption(new Option('--pairs <n>', 'Run paired trials per scenario').choices(['1', '2', '3']).default('1'))
+  .option('--json', 'Emit the full scorecard and per-response tool traces as JSON')
+  .action(async options => {
+    const { runRelayBench } = await import('../eval/relayBench.js');
+    const report = await runRelayBench(undefined, Number(options.pairs));
+    if (options.json) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.table(report.rows.map(r => ({
+        pair: r.pair, scenario: r.scenario, arm: r.arm,
+        'B calls': r.recoveryCalls, 'B sec': (r.recoveryMs / 1000).toFixed(2), 'B tokens': r.recoveryTokens,
+        'A+B calls': r.calls, 'A+B sec': (r.wallMs / 1000).toFixed(2), 'A+B tokens': r.tokens, result: r.passed ? 'PASS' : 'FAIL',
+        'retry avoided': r.retryAvoided ?? '-', drift: r.driftCaught ?? '-', 'idle ms': r.idleMs ?? '-'
+      })));
+      for (const warning of report.warnings) console.warn(warning);
+      if ('error' in report) console.error(report.error);
+    }
+    if (!report.passed) process.exitCode = 1;
+  });
 
 program.parse(process.argv);

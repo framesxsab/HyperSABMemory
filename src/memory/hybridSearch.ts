@@ -4,9 +4,9 @@
  * and BM25 token matching into a unified Reciprocal Rank Fusion (RRF) search pipeline.
  */
 
-import { TemporalMemoryEngine } from './temporalMemory.js';
+import { TemporalMemoryEngine, type ActiveMemorySnapshotToken } from './temporalMemory.js';
 import { StructuralGraphEngine } from './structuralGraph.js';
-import { MemoryRecord } from './sqliteStore.js';
+import { MemoryRecord, cloneMemoryRecord } from './sqliteStore.js';
 import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
 import { stemmer } from 'stemmer';
@@ -89,8 +89,22 @@ export function tokenizeSearchQuery(text: string): string[] {
   return tokenizeSearchText(text).filter(token => token.length > 2 && !COMMON_QUERY_TERMS.has(token));
 }
 
+function collectRecordPaths(record: MemoryRecord): string[] {
+  if (!record.artifacts?.length && !record.evidence?.length) return [];
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  for (const item of [...(record.artifacts ?? []), ...((record.evidence ?? []).map(ref => ref.path))]) {
+    if (typeof item === 'string' && item && !seen.has(item)) {
+      seen.add(item);
+      combined.push(item);
+    }
+  }
+  return combined;
+}
+
 export function recordSearchText(record: MemoryRecord): string {
-  return [record.content, (record.tags ?? []).join(' '), record.category, record.intent ?? '', (record.artifacts ?? []).join(' '), record.errorsAndFixes ?? '', record.nextSteps ?? ''].filter(Boolean).join(' ');
+  const paths = collectRecordPaths(record);
+  return [record.content, (record.tags ?? []).join(' '), record.category, record.intent ?? '', paths.join(' '), record.errorsAndFixes ?? '', record.nextSteps ?? ''].filter(Boolean).join(' ');
 }
 
 export function queryIdentifiers(text: string): string[] {
@@ -172,11 +186,27 @@ export class HybridSearchEngine {
   private memory: Pick<TemporalMemoryEngine, 'getActive'>;
   private graph: StructuralGraphEngine;
   private cachePrefix: string;
+  private lastActiveRecords?: MemoryRecord[];
+  private lastSnapshotToken?: ActiveMemorySnapshotToken;
 
   constructor(workspaceDir: string = process.cwd(), memory?: Pick<TemporalMemoryEngine, 'getActive'>, graph?: StructuralGraphEngine) {
     this.memory = memory ?? new TemporalMemoryEngine(workspaceDir);
     this.graph = graph ?? new StructuralGraphEngine(workspaceDir);
     this.cachePrefix = `${path.resolve(workspaceDir)}\0`;
+  }
+
+  private getActiveRecords(): MemoryRecord[] {
+    const snapshotFn = (this.memory as Partial<TemporalMemoryEngine>).getActiveSnapshot;
+    if (typeof snapshotFn !== 'function') {
+      return this.memory.getActive();
+    }
+    const snapshot = snapshotFn.call(this.memory, this.lastActiveRecords ? this.lastSnapshotToken : undefined);
+    if (snapshot.reused && this.lastActiveRecords !== undefined) {
+      return this.lastActiveRecords;
+    }
+    this.lastActiveRecords = snapshot.token ? snapshot.records : undefined;
+    this.lastSnapshotToken = snapshot.token;
+    return snapshot.records;
   }
 
   /**
@@ -193,6 +223,15 @@ export class HybridSearchEngine {
   }
 
   /**
+   * Searches structural AST graph nodes only without acquiring the memory store lock.
+   */
+  public searchGraph(query: string, limit: number = 10): HybridSearchResult[] {
+    const qLower = query.toLowerCase().trim();
+    if (!qLower) return [];
+    return this.fuseRRF([this.scoreGraphLeg(qLower)], clampLimit(limit));
+  }
+
+  /**
    * Ranked active memory records (BM25 over the full corpus) for MCP query compatibility.
    */
   public searchRecords(query: string, limit: number = 10): MemoryRecord[] {
@@ -206,7 +245,7 @@ export class HybridSearchEngine {
     if (!qLower) return [];
 
     let started = timing ? performance.now() : 0;
-    const records = this.memory.getActive();
+    const records = this.getActiveRecords();
     const queryTokens = tokenizeSearchQuery(trimmed);
     const queryTerms = new Set(queryTokens);
     const identifiers = queryIdentifiers(trimmed);
@@ -219,7 +258,7 @@ export class HybridSearchEngine {
     const indexStarted = timing ? performance.now() : 0;
     const documents = records.map(record => {
       const tagsKey = record.tags?.length ? record.tags.join('\0') : '';
-      const artifacts = record.artifacts ?? [];
+      const artifacts = collectRecordPaths(record);
       const artifactsKey = artifacts.length ? artifacts.join('\0') : '';
       const intent = record.intent ?? '';
       const errorsAndFixes = record.errorsAndFixes ?? '';
@@ -382,7 +421,7 @@ export class HybridSearchEngine {
           const frequency = stats.docFreq.get(term) ?? 0;
           return { term, idf: Math.log(1 + (stats.n - frequency + 0.5) / (frequency + 0.5)), matched: cached.termFrequency.has(term) };
         });
-        return { ...entry, queryTermEvidence };
+        return { ...entry, record: cloneMemoryRecord(entry.record), queryTermEvidence };
       });
     if (timing) timing.rankingMs += performance.now() - started;
     return results;
