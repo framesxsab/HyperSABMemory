@@ -2,13 +2,35 @@
 
 A **local-first, git-native context harness and memory engine for AI coding agents**.
 
-Agents lose project context across chat resets and spend tokens re-reading files every session. HyperSABMemory stores dated decisions, active task checkpoints, and source-checked references inside your workspace (plus optional local git checkpoints you control). Local-first, no telemetry, no cloud APIs, and no network calls after install.
+Agents lose project context across chat resets and spend tokens re-reading files every session. HyperSABMemory stores dated decisions, active task checkpoints, and source-checked references inside your workspace (plus optional local git checkpoints you control). Core memory operations run locally. The optional Codex benchmark uses your account and network.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/hypersabmemory.svg)](https://www.npmjs.com/package/hypersabmemory)
 
 ![HyperSABMemory live dashboard: token meter, structural knowledge graph, memory store, and git checkpoint timeline with rollback](docs/dashboard.png)
+
+## Developer preview 1.6.0-preview.3
+
+Resume work across coding agents with a compact handoff that identifies the edit target, failed approaches, and changes since the previous checkpoint.
+
+- **Time-Travel Drift Engine** checks SHA-256 pins and labels them VERIFIED, DRIFTED, or SUPERSEDED. Eligible changed files include a bounded Git diff.
+- **Active Dead-End Quarantine** flags rejected approaches with their failure signatures. A changed target hash lifts the warning.
+- **2 ms Zero-Tax Gate** returned zero injected tokens on unrelated requests. The two measured MCP medians were 2.18 and 1.86 ms, below the 25 ms gate.
+- **Session ROI Receipt + Relay Dashboard** shows handoffs, pin status, quarantine counts, recovery time and estimated cold-read savings. Open it with `hypersabmemory dashboard`.
+
+### Matched Codex benchmark
+
+Two counterbalanced pairs per scenario on the 29-file ParcelDesk fixture at [602e630](https://github.com/framesxsab/HyperSABMemory/commit/602e63016aaf552b5c43f0bebb5798389ce336cd). All 12 arms passed. Each cell gives mean calls / wall seconds / total input and output tokens, with tokens rounded to whole numbers.
+
+| Scenario | Arm | Agent B recovery | Full A+B |
+|---|---|---|---|
+| Dead-End | Baseline | 5.5 / 46.93 / 141,825 | 7.5 / 70.93 / 217,074 |
+| Dead-End | HSM | 4.5 / 38.87 / 135,267 | 6.5 / 63.09 / 210,516 |
+| Drift | Baseline | 5 / 51.05 / 151,699 | 8 / 79.74 / 250,403 |
+| Drift | HSM | 4.5 / 38.70 / 135,781 | 7.5 / 67.55 / 234,486 |
+
+Recovery averaged 17.2% faster on Dead-End and 24.2% faster on Drift. These are small synthetic comparisons using real Codex sessions. Results may vary. Run `hypersabmemory bench --pairs 2 --json` with a signed-in Codex CLI to reproduce the comparison using your quota.
 
 ## Why it is different
 
@@ -29,7 +51,7 @@ Requires **Node 20+**.
 
 ### Release channels (`latest` vs `preview`)
 
-- **Latest Developer Preview** (recommended for current MCP task continuation & JSONC setup fixes — published on npm `--tag preview`, currently `1.5.0-preview.3`):
+- **Developer preview** (check the published version with `npm view hypersabmemory dist-tags.preview`)
   ```bash
   npm install --save-dev hypersabmemory@preview
   npx hypersabmemory setup
@@ -38,7 +60,7 @@ Requires **Node 20+**.
   ```bash
   npx hypersabmemory@preview setup
   ```
-- **Stable channel** (`latest`, currently `1.4.1`):
+- **Stable channel** (`latest`):
   ```bash
   npx hypersabmemory@latest setup
   ```
