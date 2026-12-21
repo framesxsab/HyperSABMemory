@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.6.0",
+  "evaluatedAt": "2026-12-21T06:48:45.000Z",
+  "candidateCommit": "49a0d38d44380e3a60ae64a52ba5dbdaa7f1583d",
+  "tarballSha256": "c5a5b7e4f7e6a493e7cec735216ae99b3057c4856509e3fb41924fe74df271d7",
+  "tarballIntegrity": "sha512-1387oh7N4Ly/7+GPLekpC77v2tsje1HFwtXMbryhxUqyZBeDKkDdZC+6d5kud1+qTlCp+ecDlf2f5s54RASlQg==",
+  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "srcFileCount": 61,
+  "srcTreeSha256": "acdf916b98754fc6d9303aeddaf97f2a53f06f391a1a1704faf4e2579e760b54",
+  "previewBaseline": {
+    "version": "1.6.0-preview.3",
+    "commit": "313636366bf8711525603178b65468344bc46b0a",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": false
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 71,
+      "filesTotal": 71,
+      "testsPassed": 574,
+      "testsTotal": 574
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 2.01,
+      "latencyP95Ms": 3.3,
+      "estimatedTokens": 276,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.5.0",
+      "candidateIntegrity": "sha512-1387oh7N4Ly/7+GPLekpC77v2tsje1HFwtXMbryhxUqyZBeDKkDdZC+6d5kud1+qTlCp+ecDlf2f5s54RASlQg=="
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Isolated Research Radar checkout using published hypersabmemory@1.6.0-preview.3: Codex to Gemini relay handoff, drift warning captured, 3 deadline checks added, 7/7 pytest passed on first run, clean remove verified, 45s replay (docs/agent-teleportation.gif) and dashboard screenshot (docs/agent-relay.png) merged on main (4a0b642)."
+    },
+    "matchedBenchmark": {
+      "commit": "602e63016aaf552b5c43f0bebb5798389ce336cd",
+      "pairs": 2,
+      "armsPassed": 12,
+      "armsTotal": 12,
+      "allPassed": true,
+      "deadEndSpeedupPct": 17.2,
+      "driftSpeedupPct": 24.2
+    }
+  }
+}

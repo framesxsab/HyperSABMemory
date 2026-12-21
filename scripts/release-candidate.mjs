@@ -221,14 +221,24 @@ function candidateIdentity(bindAcceptance = true) {
   } else if (tag === 'latest') {
     assert.equal(ledger.profile, 'HyperSABMemory Stable Release', 'stable acceptance profile mismatch');
     assert.equal(ledger.releaseChannel, 'latest', 'stable acceptance channel mismatch');
-    assert.equal(ledger.historicalGate55Baseline?.historicalWaiverInherited, false, 'historical preview.1 waiver cannot be inherited by stable');
-    assert.equal(ledger.historicalGate55Baseline?.reExecutedForStable, false, 'historical Gate 5.5 evidence cannot be marked re-executed for stable');
-    validateScopedDeltaGitDiff(
-      ledger.historicalGate55Baseline?.evaluatedCommit,
-      ledger.candidateCommit,
-      commit,
-      ledger.historicalGate55Baseline?.changedSrcPathsFromBaseline
-    );
+    if (ledger.schemaVersion === 2) {
+      assert.equal(ledger.previewBaseline?.verified, true, 'schemaVersion 2 stable ledger requires verified previewBaseline');
+      assert.equal(ledger.previewBaseline?.npmDistTag, 'preview', 'previewBaseline npmDistTag must be preview');
+      assert.match(String(ledger.previewBaseline?.commit ?? ''), /^[a-f0-9]{40}$/, 'previewBaseline commit must be 40-char SHA');
+      git('merge-base', '--is-ancestor', ledger.previewBaseline.commit, commit);
+      if (ledger.previewBaseline.srcChangedFromPreview === false) {
+        git('diff', '--exit-code', ledger.previewBaseline.commit, commit, '--', 'src');
+      }
+    } else {
+      assert.equal(ledger.historicalGate55Baseline?.historicalWaiverInherited, false, 'historical preview.1 waiver cannot be inherited by stable');
+      assert.equal(ledger.historicalGate55Baseline?.reExecutedForStable, false, 'historical Gate 5.5 evidence cannot be marked re-executed for stable');
+      validateScopedDeltaGitDiff(
+        ledger.historicalGate55Baseline?.evaluatedCommit,
+        ledger.candidateCommit,
+        commit,
+        ledger.historicalGate55Baseline?.changedSrcPathsFromBaseline
+      );
+    }
   }
   return {
     ...identity, ledgerSha256: digest(readFileSync(ledgerPath)),

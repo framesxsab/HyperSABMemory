@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-21
+
+Promotes the verified `1.6.0-preview.3` relay engine (`3136363`, byte-identical `src/`) to stable `latest`.
+
+### Added
+
+- **Time-Travel Drift Engine** checking SHA-256 source pins (`VERIFIED`, `DRIFTED`, `SUPERSEDED`) with bounded Git diffs on eligible drifted files.
+- **Active Dead-End Quarantine** flagging rejected approaches with failure signatures and automatically lifting warnings when the target file hash changes.
+- **2 ms Zero-Tax Gate** returning zero injected tokens on unrelated requests (measured MCP medians 2.18 ms and 1.86 ms).
+- **Session ROI Receipt + Relay Dashboard** (`hypersabmemory dashboard`) displaying handoffs, pin status, quarantine counts, recovery time, and estimated cold-read savings.
+- **Live Research Radar demonstration** (`docs/agent-teleportation.gif`, `docs/agent-relay.png`) and matched Codex benchmark (`hypersabmemory bench --pairs 2 --json`): 12/12 arms passed, recovery averaged 17.2% faster on Dead-End and 24.2% faster on Drift.
+- **Explicit task-brief scope, creation-time evidence provenance, explicit decision supersession, and scoped experience reuse** carried forward from `1.6.0-preview.1` and `1.6.0-preview.2`.
+
+### Fixed
+
+- Non-destructive setup/remove tracking (`managed_files.json`), workspace tool auto-detection (`--targets` / `--all`), cross-platform `.codex/hooks.json` snippets, and clean ASCII templates.
+- Exact-duplicate auto-supersession preserved for unhashed baseline records while keeping materially distinct evidence digests intact.
+
 ## [1.6.0-preview.3] - 2026-12-21
 
 Resume work across coding agents with a compact handoff that identifies the edit target, failed approaches, and changes since the previous checkpoint.
