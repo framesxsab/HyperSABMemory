@@ -11,6 +11,7 @@ import {
   runResumableProofManifest,
   serializeSafeRecord
 } from '../src/eval/relayProof.js';
+import { createIsolatedCodexHome } from '../src/eval/relayCodex.js';
 import { trap } from '../src/eval/relayFixture.js';
 
 const tempDirs: string[] = [];
@@ -56,27 +57,71 @@ describe('Phase 4: Versioned Proof Harness (relayProof)', () => {
     expect(() => pairedBootstrapCI([{ baseline: 10, candidate: 5 }], { clusterBy: 'block' })).toThrow(/blockId/);
   });
 
-  it('P9 regression: typed allowlist redaction handles quoted password, bearer token, numeric token, and inline key while producing valid JSON', () => {
+  it('P9 regression: typed allowlist redaction handles quoted password, bearer token, numeric token, inline key, and camelCase keys while producing valid JSON', () => {
     const serialized = serializeSafeRecord({
       password: 'my "quoted" secret pass',
       authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
       token: 987654321,
+      userPassword: 'camelCasePasswordLeak!',
+      mySecret: 'camelCaseSecretLeak!',
+      accessToken: 'camelCaseAccessToken!',
+      apiKey: 'camelCaseApiKey!',
+      privateKey: 'camelCasePrivateKey!',
       note: 'api_key=sk-supersecret123456 inline',
       inputTokens: 12345,
+      estimatedSchemaTokens: 3200,
       safeMetric: 42
     });
     const parsed = JSON.parse(serialized) as Record<string, unknown>;
     expect(parsed.password).toBe('[REDACTED]');
     expect(parsed.authorization).toBe('[REDACTED]');
     expect(parsed.token).toBe('[REDACTED]');
+    expect(parsed.userPassword).toBe('[REDACTED]');
+    expect(parsed.mySecret).toBe('[REDACTED]');
+    expect(parsed.accessToken).toBe('[REDACTED]');
+    expect(parsed.apiKey).toBe('[REDACTED]');
+    expect(parsed.privateKey).toBe('[REDACTED]');
     expect(String(parsed.note)).not.toContain('sk-supersecret123456');
     expect(String(parsed.note)).toContain('[REDACTED]');
     // Legitimate numeric token-count metrics are preserved intact!
     expect(parsed.inputTokens).toBe(12345);
+    expect(parsed.estimatedSchemaTokens).toBe(3200);
     expect(parsed.safeMetric).toBe(42);
     expect(redactArtifactText('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.a.b')).not.toContain('eyJhbGci');
     expect(redactArtifactText('password="super-secret-value"')).not.toContain('super-secret-value');
     expect(() => serializeSafeRecord({ bad: Number.NaN })).toThrow(/non-finite/);
+  });
+
+  it('isolates live Codex runs with a disposable CODEX_HOME containing only auth.json', () => {
+    const fakeSourceHome = makeTmp('hm-codex-src-');
+    fs.mkdirSync(path.join(fakeSourceHome, 'skills', 'ponytail'), { recursive: true });
+    fs.mkdirSync(path.join(fakeSourceHome, 'memories'), { recursive: true });
+    fs.writeFileSync(path.join(fakeSourceHome, 'auth.json'), '{"token":"dummy"}\n', 'utf8');
+    fs.writeFileSync(path.join(fakeSourceHome, 'skills', 'ponytail', 'SKILL.md'), 'secret skill\n', 'utf8');
+    fs.writeFileSync(path.join(fakeSourceHome, 'memories', 'MEMORY.md'), 'secret memory\n', 'utf8');
+    fs.writeFileSync(path.join(fakeSourceHome, 'AGENTS.md'), 'user agents\n', 'utf8');
+    fs.writeFileSync(path.join(fakeSourceHome, 'config.toml'), 'ext = true\n', 'utf8');
+
+    const isolated = createIsolatedCodexHome({
+      ...process.env,
+      CODEX_HOME: fakeSourceHome,
+      HYPERSABMEMORY_STATE_DIR: '/should/be/stripped'
+    });
+    try {
+      expect(isolated.authCopied).toBe(true);
+      expect(isolated.env.CODEX_HOME).toBe(isolated.dir);
+      expect(isolated.env.HOME).toBe(isolated.dir);
+      expect(isolated.env.USERPROFILE).toBe(isolated.dir);
+      expect(isolated.env.HYPERSABMEMORY_STATE_DIR).toBeUndefined();
+      expect(fs.readdirSync(isolated.dir)).toEqual(['auth.json']);
+      expect(fs.existsSync(path.join(isolated.dir, 'skills'))).toBe(false);
+      expect(fs.existsSync(path.join(isolated.dir, 'memories'))).toBe(false);
+      expect(fs.existsSync(path.join(isolated.dir, 'AGENTS.md'))).toBe(false);
+      expect(fs.existsSync(path.join(isolated.dir, 'config.toml'))).toBe(false);
+    } finally {
+      isolated.cleanup();
+    }
+    expect(fs.existsSync(isolated.dir)).toBe(false);
   });
 
   it('P9 regression: binds resume identity to frozen manifest hash, keeps failed attempts separate, and updates in-memory index', () => {
@@ -176,7 +221,15 @@ describe('Phase 4: Versioned Proof Harness (relayProof)', () => {
     expect(report.idle.connectedMcp.toolCount).toBeGreaterThan(0);
     expect(report.idle.connectedMcp.nonEmptyResponses).toBe(0);
     expect(report.idle.connectedMcp.addedIdleModelVisibleTokens).toBe(0);
-    expect(report.codec).toMatchObject({ eligibleCases: 100, eligibleDenied: 100, negativeCases: 100, falseDenials: 0, passed: true });
+    expect(report.idle.connectedMcp.warmDispatchPassed).toBe(report.idle.connectedMcp.warm.maxMs <= 20);
+    // Honest zero-tax reporting: cold startup > 20 ms or advertised schema tokens > 0 MUST fail unconditional zero-tax.
+    expect(report.idle.connectedMcp.unconditionalZeroTaxPassed).toBe(false);
+    expect(report.idle.unconditionalZeroTaxPassed).toBe(false);
+    expect(report.idle.connectedMcp.zeroTaxNote).toMatch(/deferred/i);
+    expect(report.codec).toMatchObject({ eligibleCases: 300, eligibleDenied: 300, negativeCases: 300, falseDenials: 0, passed: true });
+    expect(report.codec.perCodec.codex).toMatchObject({ eligibleCases: 100, eligibleDenied: 100, negativeCases: 100, falseDenials: 0, passed: true });
+    expect(report.codec.perCodec.claude).toMatchObject({ eligibleCases: 100, eligibleDenied: 100, negativeCases: 100, falseDenials: 0, passed: true });
+    expect(report.codec.perCodec['gemini-cli']).toMatchObject({ eligibleCases: 100, eligibleDenied: 100, negativeCases: 100, falseDenials: 0, passed: true });
     expect(report.compaction.passed).toBe(true);
     expect(report.walClaims.passed).toBe(true);
     expect(report.setupRoundtrip.idempotentRepeatZeroConflicts).toBe(true);

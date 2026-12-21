@@ -16,7 +16,8 @@ import { seedWorkspace, writeGenesisRecord } from '../memory/seeding.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { applyTransactionalInstall, type ConfigEdit } from '../hooks/relayLifecycle.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
-import { McpAccessEngine, type McpHost } from '../harness/mcpAccess.js';
+import { McpAccessEngine, MCP_TOOL_FLOW, type McpHost } from '../harness/mcpAccess.js';
+import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { canonicalPath, isPathContained, resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
 import { computeBytesSha256, recordManagedFiles } from '../harness/managedFiles.js';
 import { mcpHostsForTargets, resolveSetupTargets, type SetupTarget } from '../harness/setupTargets.js';
@@ -78,11 +79,23 @@ async function containStoreInGit(targetDir: string): Promise<boolean> {
   return true;
 }
 
+export interface SetupOverheadReport {
+  staticRuleTokens: number;
+  staticRuleFiles: string[];
+  mcpToolCount: number;
+  estimatedMcpSchemaTokens: number;
+  coldHooksInstalled: number;
+  zeroTaxMode: boolean;
+  notes: string;
+}
+
 export interface SetupOutcome {
   success: boolean;
   createdFiles: string[];
   skippedTrackedFiles?: string[];
   mcpOnly?: boolean;
+  zeroTax?: boolean;
+  overhead?: SetupOverheadReport;
   wiredHosts?: McpHost[];
   selectedTargets?: SetupTarget[];
   unsupportedTargets?: SetupTarget[];
@@ -95,6 +108,8 @@ export interface ExecuteSetupOptions {
   checkpoint?: boolean;
   injectTracked?: boolean;
   mcpOnly?: boolean;
+  /** True zero-tax mode: skips generating static rule files (e.g. 540-token AGENTS.md) and reports schema overhead transparently. */
+  zeroTax?: boolean;
   /** Opt in to injecting a non-authoritative context block snapshot into rule files (off in zero-tax default). */
   injectContextSnapshot?: boolean;
   targets?: string | SetupTarget[];
@@ -102,6 +117,9 @@ export interface ExecuteSetupOptions {
   /** Override private local inverse state root (for isolated tests). */
   privateStateRoot?: string;
 }
+
+// Conservative baseline estimate matching live tools/list measurement (17 tools / ~12,800 B / ~3,200 est. tokens).
+export const ESTIMATED_MCP_SCHEMA_TOKENS = 3200;
 
 export class OneShotSetupEngine {
   private targetDir: string;
@@ -133,6 +151,8 @@ export class OneShotSetupEngine {
       });
       const mcpHosts = mcpHostsForTargets(resolved.targets);
       const mcpOnly = options.mcpOnly === true;
+      const zeroTax = options.zeroTax === true;
+      const skipRuleAdapters = mcpOnly || zeroTax;
 
       // 1. Plan MCP config edits (span-preserving JSON/JSONC, rejecting duplicate keys/invalid UTF-8).
       const access = new McpAccessEngine(this.targetDir);
@@ -146,8 +166,9 @@ export class OneShotSetupEngine {
       }));
 
       // 2. Plan zero-tax adapter edits (NO cold Node -> npx hooks, NO unsolicited context header snapshot).
+      // In --zero-tax mode, also skip generating static rule files (e.g. 540-token AGENTS.md).
       const adapters = new UniversalAdaptersEngine(this.targetDir);
-      let adapterPlan = mcpOnly
+      let adapterPlan = skipRuleAdapters
         ? {
             edits: [] as ConfigEdit[],
             configuredTargets: [] as SetupTarget[],
@@ -225,11 +246,32 @@ export class OneShotSetupEngine {
         configuredSet.add(t);
       }
 
+      const staticRuleFiles = adapterPlan.edits
+        .filter((e) => e.locator.startsWith('hypersabmemory.rule.'))
+        .map((e) => e.relativePath);
+      const staticRuleTokens = adapterPlan.edits
+        .filter((e) => e.locator.startsWith('hypersabmemory.rule.'))
+        .reduce((sum, e) => sum + TokenCompressor.estimateTokens(e.intendedBytes.toString('utf-8')), 0);
+      const hasMcp = plannedMcp.hosts.length > 0;
+      const overhead: SetupOverheadReport = {
+        staticRuleTokens,
+        staticRuleFiles,
+        mcpToolCount: hasMcp ? MCP_TOOL_FLOW.length : 0,
+        estimatedMcpSchemaTokens: hasMcp ? ESTIMATED_MCP_SCHEMA_TOKENS : 0,
+        coldHooksInstalled: 0,
+        zeroTaxMode: zeroTax,
+        notes: hasMcp
+          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${MCP_TOOL_FLOW.length} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).`
+          : `0 cold hooks; ${staticRuleTokens} est. static rule tokens; 0 MCP tools wired.`
+      };
+
       return {
         success: true,
         createdFiles,
         skippedTrackedFiles: adapterPlan.skippedTrackedFiles,
         ...(mcpOnly ? { mcpOnly: true } : {}),
+        ...(zeroTax ? { zeroTax: true } : {}),
+        overhead,
         wiredHosts: plannedMcp.hosts,
         selectedTargets: Array.from(configuredSet),
         ...(adapterPlan.unsupportedTargets.length > 0 ? { unsupportedTargets: adapterPlan.unsupportedTargets } : {}),
@@ -275,12 +317,21 @@ export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = 
   if (outcome.success) {
     console.log(picocolors.green('[OK] Structural graph support ready (uses local graph inputs when present).'));
     console.log(picocolors.green('[OK] Temporal memory store initialized.'));
-    if (outcome.mcpOnly) {
+    if (outcome.zeroTax) {
+      console.log(picocolors.cyan('[i] Zero-tax mode (--zero-tax): skipped static rule files (e.g. AGENTS.md) and cold hooks.'));
+    } else if (outcome.mcpOnly) {
       console.log(picocolors.yellow('[i] Skipped IDE instruction/rule adapters (--mcp-only).'));
     } else if (outcome.selectedTargets && outcome.selectedTargets.length > 0) {
       console.log(picocolors.green(`[OK] Configured targets: ${outcome.selectedTargets.join(', ')}.`));
     } else {
       console.log(picocolors.green('[OK] Minimal-change rules installed.'));
+    }
+    if (outcome.overhead) {
+      console.log(
+        picocolors.cyan(
+          `[i] Context overhead: ${outcome.overhead.staticRuleTokens} est. static rule tokens, ${outcome.overhead.mcpToolCount} MCP tools (~${outcome.overhead.estimatedMcpSchemaTokens} est. schema tokens if not host-deferred), ${outcome.overhead.coldHooksInstalled} cold hooks.`
+        )
+      );
     }
     if (outcome.unsupportedTargets && outcome.unsupportedTargets.length > 0) {
       console.log(

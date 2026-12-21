@@ -363,6 +363,25 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(agentsText).not.toContain('node -e');
   });
 
+  it('P1 regression: --zero-tax setup skips static AGENTS.md and transparently reports static/schema token overhead', () => {
+    const dir = tmpDir();
+    const stateDir = tmpDir();
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    const out = execFileSync(process.execPath, [cli, 'setup', '--zero-tax'], {
+      cwd: dir,
+      env: { ...process.env, HYPERSABMEMORY_STATE_DIR: stateDir },
+      encoding: 'utf8'
+    });
+
+    expect(fs.existsSync(path.join(dir, 'AGENTS.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.codex', 'hooks.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(true);
+    expect(out).toContain('--zero-tax');
+    expect(out).toContain('0 est. static rule tokens');
+    expect(out).toMatch(/est\. schema tokens/);
+    expect(out).toContain('0 cold hooks');
+  });
+
   it('P2 regression: preserves user-edited .mcp.json entry, skips --purge-data on conflict, exits nonzero, and cleans managed_files.json on pristine roundtrip', () => {
     const dir = tmpDir();
     const stateDir = tmpDir();

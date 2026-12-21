@@ -79,6 +79,7 @@ program
   .option('--checkpoint', 'Create an initial local Git checkpoint during setup')
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .option('--mcp-only', 'Wire MCP configs and local store without creating IDE instruction/rule files', false)
+  .option('--zero-tax', 'Zero-tax setup: skip static rule files (AGENTS.md) and report static/schema token overhead transparently', false)
   .option('--targets <csv>', 'Comma-separated targets to configure (mcp,agents,cursor,vscode,claude,windsurf,copilot,codex,antigravity,cline)')
   .option('--all', 'Configure all supported IDE adapters and MCP hosts', false)
   .action(async (options) => {
@@ -88,6 +89,7 @@ program
       checkpoint: options.checkpoint === true,
       injectTracked: options.injectTracked === true,
       mcpOnly: options.mcpOnly === true,
+      zeroTax: options.zeroTax === true,
       ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
       all: options.all === true
     });

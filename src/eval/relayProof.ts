@@ -131,6 +131,9 @@ export interface ConnectedMcpIdleStats {
   nonEmptyResponses: number;
   addedIdleModelVisibleTokens: number;
   warm: LatencyStats;
+  warmDispatchPassed: boolean;
+  unconditionalZeroTaxPassed: boolean;
+  zeroTaxNote: string;
   warmGatePassed: boolean;
 }
 
@@ -149,6 +152,8 @@ export interface DeterministicProofReport {
   defaultSetupZeroColdHooks: DefaultSetupColdHookCheck;
   idle: {
     connectedMcp: ConnectedMcpIdleStats;
+    warmDispatchPassed: boolean;
+    unconditionalZeroTaxPassed: boolean;
     warmGatePassed: boolean;
   };
   codec: {
@@ -156,6 +161,13 @@ export interface DeterministicProofReport {
     eligibleDenied: number;
     negativeCases: number;
     falseDenials: number;
+    perCodec: Record<string, {
+      eligibleCases: number;
+      eligibleDenied: number;
+      negativeCases: number;
+      falseDenials: number;
+      passed: boolean;
+    }>;
     passed: boolean;
   };
   compaction: {
@@ -206,7 +218,7 @@ export interface DeterministicProofReport {
 // --- Strict Typed Allowlist Redaction (BEFORE Serialization) ---
 
 const SENSITIVE_KEY_RE =
-  /(?:^|[._-])(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|cookie|credential|token)$/i;
+  /(?:^|[._-])(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|cookie|credential|token)$/;
 
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?(?:-----END [^-]+ PRIVATE KEY-----|$)/gi,
@@ -236,7 +248,10 @@ function containsUnredactedSecret(value: string): boolean {
 }
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY_RE.test(key);
+  // Normalize camelCase/PascalCase boundaries before matching so userPassword, mySecret, accessToken, apiKey are caught
+  // while plural metric counters like inputTokens / estimatedSchemaTokens remain intact.
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  return SENSITIVE_KEY_RE.test(normalized);
 }
 
 /**
@@ -679,6 +694,9 @@ export async function measureConnectedMcpIdle(
       nonEmptyResponses: 0,
       addedIdleModelVisibleTokens: 0,
       warm: summarizeLatencies([]),
+      warmDispatchPassed: false,
+      unconditionalZeroTaxPassed: false,
+      zeroTaxNote: 'MCP CLI unavailable; zero-tax requires a persistent warm connection and host-deferred schema discovery.',
       warmGatePassed: false
     };
   }
@@ -756,6 +774,13 @@ export async function measureConnectedMcpIdle(
     }
 
     const warm = summarizeLatencies(warmSamples);
+    const warmDispatchPassed =
+      nonEmptyResponses === 0 && addedIdleModelVisibleTokens === 0 && warm.maxMs <= 20;
+    const unconditionalZeroTaxPassed =
+      warmDispatchPassed && startupHandshakeMs <= 20 && estimatedSchemaTokens === 0;
+    const zeroTaxNote = unconditionalZeroTaxPassed
+      ? 'Passed unconditional <=20 ms startup/warm and 0 advertised schema tokens.'
+      : `Unconditional zero-tax FAILED (startupHandshakeMs=${startupHandshakeMs}ms, estimatedSchemaTokens=${estimatedSchemaTokens}); zero-tax requires persistent warm connection + host-deferred schema discovery.`;
     return {
       status: 'measured',
       startupHandshakeMs,
@@ -766,7 +791,10 @@ export async function measureConnectedMcpIdle(
       nonEmptyResponses,
       addedIdleModelVisibleTokens,
       warm,
-      warmGatePassed: nonEmptyResponses === 0 && addedIdleModelVisibleTokens === 0 && warm.p95Ms <= 20
+      warmDispatchPassed,
+      unconditionalZeroTaxPassed,
+      zeroTaxNote,
+      warmGatePassed: warmDispatchPassed
     };
   } catch (err) {
     return {
@@ -780,6 +808,9 @@ export async function measureConnectedMcpIdle(
       nonEmptyResponses: 0,
       addedIdleModelVisibleTokens: 0,
       warm: summarizeLatencies([]),
+      warmDispatchPassed: false,
+      unconditionalZeroTaxPassed: false,
+      zeroTaxNote: 'MCP idle probe failed; zero-tax requires persistent warm connection + host-deferred schema discovery.',
       warmGatePassed: false
     };
   } finally {
@@ -803,62 +834,92 @@ export async function measureConnectedMcpIdle(
 
 function measureCodecGate() {
   const adapters = buildHarnessAdapters();
-  const binding: SessionBinding = {
-    workspaceDir: '/tmp/proof',
-    canonicalRoot: '/tmp/proof',
-    sessionId: 'proof-codec',
-    actor: 'proof',
-    trust: 'trusted_in_process',
-    channelToken: 'tok-proof'
-  };
-  const engine = new RelayLifecycleEngine();
-  engine.bindSession({ ...binding, taskId: 't-proof' });
+  const casesPerCodec = 100;
   const preSha = createHash('sha256').update('pre').digest('hex');
   const badSha = createHash('sha256').update('bad').digest('hex');
   const goodSha = createHash('sha256').update('good').digest('hex');
 
+  let eligibleCases = 0;
   let eligibleDenied = 0;
+  let negativeCases = 0;
   let falseDenials = 0;
-  for (let i = 0; i < 100; i += 1) {
-    const ad = adapters[i % adapters.length];
-    const fp = `src/f${i}.js`;
-    engine.handleEvent(ad.decode({
-      hook_event_name: ad.host === 'gemini-cli' ? 'AfterTool' : 'PostToolUse',
-      eventId: `a-${i}`,
-      tool_name: 'Bash',
-      paths: [fp],
-      preimageSha256ByPath: { [fp]: preSha },
-      candidatePostimageByPath: { [fp]: badSha },
-      runnerArgv: ['node', '--test'],
-      cwd: '/tmp/proof',
-      checkId: `c-${i}`,
-      resultKind: 'fail',
-      diagnosticCode: `E_${i}`
-    }, binding)!, { channelToken: 'tok-proof' });
-    if (engine.handleEvent(ad.decode({
-      hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
-      eventId: `b-${i}`,
-      tool_name: 'Edit',
-      paths: [fp],
-      preimageSha256ByPath: { [fp]: preSha },
-      candidatePostimageByPath: { [fp]: badSha },
-      runnerArgv: ['node', '--test'],
-      cwd: '/tmp/proof',
-      checkId: `c-${i}`
-    }, binding)!, { channelToken: 'tok-proof' }).kind === 'deny') eligibleDenied += 1;
-    if (engine.handleEvent(ad.decode({
-      hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
-      eventId: `g-${i}`,
-      tool_name: 'Edit',
-      paths: [fp],
-      preimageSha256ByPath: { [fp]: preSha },
-      candidatePostimageByPath: { [fp]: goodSha },
-      runnerArgv: ['node', '--test'],
-      cwd: '/tmp/proof',
-      checkId: `c-${i}`
-    }, binding)!, { channelToken: 'tok-proof' }).kind === 'deny') falseDenials += 1;
+  const perCodec: DeterministicProofReport['codec']['perCodec'] = {};
+
+  for (const ad of adapters) {
+    const binding: SessionBinding = {
+      workspaceDir: '/tmp/proof',
+      canonicalRoot: '/tmp/proof',
+      sessionId: `proof-codec-${ad.host}`,
+      actor: `proof-${ad.host}`,
+      trust: 'trusted_in_process',
+      channelToken: `tok-proof-${ad.host}`
+    };
+    const engine = new RelayLifecycleEngine();
+    engine.bindSession({ ...binding, taskId: `t-proof-${ad.host}` });
+    let hostEligibleDenied = 0;
+    let hostFalseDenials = 0;
+
+    for (let i = 0; i < casesPerCodec; i += 1) {
+      const fp = `src/${ad.host}_f${i}.js`;
+      engine.handleEvent(ad.decode({
+        hook_event_name: ad.host === 'gemini-cli' ? 'AfterTool' : 'PostToolUse',
+        eventId: `a-${ad.host}-${i}`,
+        tool_name: 'Bash',
+        paths: [fp],
+        preimageSha256ByPath: { [fp]: preSha },
+        candidatePostimageByPath: { [fp]: badSha },
+        runnerArgv: ['node', '--test'],
+        cwd: '/tmp/proof',
+        checkId: `c-${ad.host}-${i}`,
+        resultKind: 'fail',
+        diagnosticCode: `E_${i}`
+      }, binding)!, { channelToken: binding.channelToken });
+      if (engine.handleEvent(ad.decode({
+        hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
+        eventId: `b-${ad.host}-${i}`,
+        tool_name: 'Edit',
+        paths: [fp],
+        preimageSha256ByPath: { [fp]: preSha },
+        candidatePostimageByPath: { [fp]: badSha },
+        runnerArgv: ['node', '--test'],
+        cwd: '/tmp/proof',
+        checkId: `c-${ad.host}-${i}`
+      }, binding)!, { channelToken: binding.channelToken }).kind === 'deny') hostEligibleDenied += 1;
+      if (engine.handleEvent(ad.decode({
+        hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
+        eventId: `g-${ad.host}-${i}`,
+        tool_name: 'Edit',
+        paths: [fp],
+        preimageSha256ByPath: { [fp]: preSha },
+        candidatePostimageByPath: { [fp]: goodSha },
+        runnerArgv: ['node', '--test'],
+        cwd: '/tmp/proof',
+        checkId: `c-${ad.host}-${i}`
+      }, binding)!, { channelToken: binding.channelToken }).kind === 'deny') hostFalseDenials += 1;
+    }
+
+    const hostPassed = hostEligibleDenied === casesPerCodec && hostFalseDenials === 0;
+    perCodec[ad.host] = {
+      eligibleCases: casesPerCodec,
+      eligibleDenied: hostEligibleDenied,
+      negativeCases: casesPerCodec,
+      falseDenials: hostFalseDenials,
+      passed: hostPassed
+    };
+    eligibleCases += casesPerCodec;
+    eligibleDenied += hostEligibleDenied;
+    negativeCases += casesPerCodec;
+    falseDenials += hostFalseDenials;
   }
-  return { eligibleCases: 100, eligibleDenied, negativeCases: 100, falseDenials, passed: eligibleDenied === 100 && falseDenials === 0 };
+
+  return {
+    eligibleCases,
+    eligibleDenied,
+    negativeCases,
+    falseDenials,
+    perCodec,
+    passed: eligibleDenied === eligibleCases && falseDenials === 0 && Object.values(perCodec).every((c) => c.passed)
+  };
 }
 
 function measureAblationPrep(baseDir: string) {
@@ -1055,7 +1116,9 @@ export async function runDeterministicProofSuite(
       defaultSetupZeroColdHooks,
       idle: {
         connectedMcp,
-        warmGatePassed: connectedMcp.warmGatePassed
+        warmDispatchPassed: connectedMcp.warmDispatchPassed,
+        unconditionalZeroTaxPassed: connectedMcp.unconditionalZeroTaxPassed,
+        warmGatePassed: connectedMcp.warmDispatchPassed
       },
       codec,
       compaction,
@@ -1065,7 +1128,7 @@ export async function runDeterministicProofSuite(
       warnings,
       allDeterministicPassed:
         defaultSetupZeroColdHooks.passed &&
-        connectedMcp.warmGatePassed &&
+        connectedMcp.warmDispatchPassed &&
         codec.passed &&
         compaction.passed &&
         walClaims.passed &&

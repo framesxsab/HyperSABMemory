@@ -1,6 +1,64 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { relative, isAbsolute } from 'node:path';
+
+export interface IsolatedCodexHome {
+  dir: string;
+  authCopied: boolean;
+  env: NodeJS.ProcessEnv;
+  cleanup: () => void;
+}
+
+/**
+ * Creates a disposable CODEX_HOME containing ONLY the minimum required auth file
+ * (zero skills/, zero memories/, zero user AGENTS.md, zero config.toml extensions).
+ */
+export function createIsolatedCodexHome(baseEnv: NodeJS.ProcessEnv = process.env): IsolatedCodexHome {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hsm-codex-home-'));
+  const sourceHome = baseEnv.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+  const sourceAuth = path.join(sourceHome, 'auth.json');
+  let authCopied = false;
+  try {
+    const stat = fs.lstatSync(sourceAuth, { throwIfNoEntry: false });
+    if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+      fs.copyFileSync(sourceAuth, path.join(dir, 'auth.json'));
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(path.join(dir, 'auth.json'), 0o600); } catch {}
+      }
+      authCopied = true;
+    }
+  } catch {
+    authCopied = false;
+  }
+
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    CODEX_HOME: dir,
+    HOME: dir,
+    USERPROFILE: dir
+  };
+  // Strip any inherited HSM overrides that could skew isolated benchmark runs.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('HYPERSABMEMORY_')) {
+      delete env[key];
+    }
+  }
+  return {
+    dir,
+    authCopied,
+    env,
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // Best-effort temp cleanup
+      }
+    }
+  };
+}
 
 interface Usage {
   inputTokens: number;
@@ -114,8 +172,9 @@ export class RelayTrace {
 
 /** Use ephemeral stdio threads so token accounting includes each model response, including the final answer. */
 export async function runCodex(request: BenchRequest): Promise<BenchTurn> {
+  const isolated = createIsolatedCodexHome();
   const child = spawn('codex', ['app-server', '--stdio', '-c', 'mcp_servers={}'], {
-    cwd: request.cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
+    cwd: request.cwd, env: isolated.env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
   });
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   const trace = new RelayTrace(request);
@@ -160,6 +219,9 @@ export async function runCodex(request: BenchRequest): Promise<BenchTurn> {
     // Windows retains the checkout as the child's working directory until process exit.
     child.stdin.end();
     const forceExit = setTimeout(() => child.kill(), 1500);
-    try { await closed; } finally { clearTimeout(forceExit); }
+    try { await closed; } finally {
+      clearTimeout(forceExit);
+      isolated.cleanup();
+    }
   }
 }
