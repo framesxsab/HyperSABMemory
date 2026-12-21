@@ -16,7 +16,7 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
-## Developer preview 1.6.0-preview.3
+## What's new in 1.6.0
 
 Resume work across coding agents with a compact handoff that identifies the edit target, failed approaches, and changes since the previous checkpoint.
 
@@ -57,23 +57,23 @@ Requires **Node 20+**.
 
 ### Release channels (`latest` vs `preview`)
 
-- **Developer preview** (check the published version with `npm view hypersabmemory dist-tags.preview`)
+- **Stable channel** (`latest`, recommended):
   ```bash
-  npm install --save-dev hypersabmemory@preview
+  npm install --save-dev hypersabmemory
   npx hypersabmemory setup
   ```
   Or run directly without modifying `package.json`:
   ```bash
-  npx hypersabmemory@preview setup
+  npx -y hypersabmemory setup
   ```
-- **Stable channel** (`latest`):
+- **Developer preview** (check the published version with `npm view hypersabmemory dist-tags.preview`):
   ```bash
-  npx hypersabmemory@latest setup
+  npx -y hypersabmemory@preview setup
   ```
 
 > **Want only MCP wiring without extra IDE rule files?** Pass `--mcp-only`:
 > ```bash
-> npx hypersabmemory@preview setup --mcp-only
+> npx -y hypersabmemory setup --mcp-only
 > ```
 
 ### What `setup` does
@@ -87,10 +87,10 @@ Requires **Node 20+**.
 
 1. **Setup & verify** (confirms Git worktree, store containment, JSON/JSONC MCP configs, and live stdio MCP handshake):
    ```bash
-   npx hypersabmemory@preview setup --mcp-only
+   npx -y hypersabmemory setup --mcp-only
    npx hypersabmemory doctor
    ```
-   Then reload your IDE or add in Claude Code (`claude mcp add hypersabmemory -- npx -y hypersabmemory@preview mcp`).
+   Then reload your IDE or add in Claude Code (`claude mcp add hypersabmemory -- npx -y hypersabmemory mcp`).
 
 2. **Capture & recall a project decision**:
    ```bash
@@ -144,8 +144,8 @@ See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for current determini
 ## Everyday commands
 
 ```bash
-npx hypersabmemory@preview setup           # initialize store, MCP configs, and untracked rule adapters
-npx hypersabmemory@preview setup --mcp-only # wire MCP configs + local store without creating rule files
+npx -y hypersabmemory setup            # initialize store, MCP configs, and untracked rule adapters
+npx -y hypersabmemory setup --mcp-only # wire MCP configs + local store without creating rule files
 npx hypersabmemory connect                 # wire .cursor/mcp.json, .mcp.json, .vscode/mcp.json only
 npx hypersabmemory status                  # inspect per-host MCP wiring, local counters, and tools
 npx hypersabmemory doctor                  # read-only health check incl. live stdio MCP handshake

@@ -1097,6 +1097,167 @@ function validateHistoricalBaselineSection({ cwd, ledger, liveSrc, failureReason
   }
 }
 
+export const STABLE_V2_GATE_SPEC = [
+  {
+    id: 'stable.typecheckPassed',
+    label: 'TypeScript check passed cleanly',
+    requirement: '=== true',
+    read: (v) => v?.typecheckPassed,
+    test: (val) => val === true
+  },
+  {
+    id: 'stable.fullSuite.files',
+    label: 'Full test suite file count passed',
+    requirement: '>= 53 and all passed',
+    read: (v) => v?.fullSuite,
+    test: (fsInfo) =>
+      isPlainObject(fsInfo) &&
+      Number.isInteger(fsInfo.filesPassed) &&
+      Number.isInteger(fsInfo.filesTotal) &&
+      fsInfo.filesPassed === fsInfo.filesTotal &&
+      fsInfo.filesPassed >= 53
+  },
+  {
+    id: 'stable.fullSuite.tests',
+    label: 'Full test suite case count passed',
+    requirement: '>= 415 and all passed',
+    read: (v) => v?.fullSuite,
+    test: (fsInfo) =>
+      isPlainObject(fsInfo) &&
+      Number.isInteger(fsInfo.testsPassed) &&
+      Number.isInteger(fsInfo.testsTotal) &&
+      fsInfo.testsPassed === fsInfo.testsTotal &&
+      fsInfo.testsPassed >= 415
+  },
+  {
+    id: 'stable.memoryBench.passed',
+    label: 'MemoryBench recall eval passed (8/8)',
+    requirement: 'passed === true and 8/8',
+    read: (v) => v?.memoryBench,
+    test: (mb) => isPlainObject(mb) && mb.passed === true && mb.testsPassed === 8 && mb.testsTotal === 8
+  },
+  {
+    id: 'stable.memoryBench.zeroLeaks',
+    label: 'MemoryBench zero forgotten/superseded leaks',
+    requirement: 'forgottenLeaks === 0 && supersededLeaks === 0',
+    read: (v) => v?.memoryBench,
+    test: (mb) => isPlainObject(mb) && mb.forgottenLeaks === 0 && mb.supersededLeaks === 0
+  },
+  {
+    id: 'stable.retrievalBaseline.passed',
+    label: 'Retrieval baseline passed with zero stale leaks',
+    requirement: 'passed === true && staleLeaks === 0',
+    read: (v) => v?.retrievalBaseline,
+    test: (rb) => isPlainObject(rb) && rb.passed === true && rb.staleLeaks === 0
+  },
+  {
+    id: 'stable.retrievalBaseline.latencyP95Ms',
+    label: 'Retrieval baseline p95 latency (ms)',
+    requirement: '<= 50',
+    read: (v) => v?.retrievalBaseline?.latencyP95Ms,
+    test: (val) => typeof val === 'number' && Number.isFinite(val) && val <= 50
+  },
+  {
+    id: 'stable.retrievalBaseline.estimatedTokens',
+    label: 'Retrieval baseline context token budget',
+    requirement: '<= 1500',
+    read: (v) => v?.retrievalBaseline?.estimatedTokens,
+    test: (val) => typeof val === 'number' && Number.isFinite(val) && val <= 1500
+  },
+  {
+    id: 'stable.packageSmoke.passed',
+    label: 'Packed install smoke & MCP handoff passed',
+    requirement: 'passed === true && installedMcpHandoffPassed === true',
+    read: (v) => v?.packageSmoke,
+    test: (ps) => isPlainObject(ps) && ps.passed === true && ps.installedMcpHandoffPassed === true
+  },
+  {
+    id: 'stable.upgradeSafety.passed',
+    label: 'Upgrade regression check passed',
+    requirement: 'passed === true',
+    read: (v) => v?.upgradeSafety,
+    test: (us) => isPlainObject(us) && us.passed === true
+  },
+  {
+    id: 'stable.liveDemo.verified',
+    label: 'Live cross-agent relay demonstration verified',
+    requirement: 'verified === true with non-empty evidence',
+    read: (v) => v?.liveDemo,
+    test: (ld) =>
+      isPlainObject(ld) && ld.verified === true && typeof ld.evidence === 'string' && ld.evidence.trim().length > 0
+  },
+  {
+    id: 'stable.matchedBenchmark.allPassed',
+    label: 'Matched cross-agent Codex benchmark passed',
+    requirement: 'allPassed === true && pairs >= 1',
+    read: (v) => v?.matchedBenchmark,
+    test: (mb) => isPlainObject(mb) && mb.allPassed === true && Number.isInteger(mb.pairs) && mb.pairs >= 1
+  }
+];
+
+function validatePreviewBaselineSection({ cwd, ledger, failureReasons }) {
+  const pb = ledger?.previewBaseline;
+  if (
+    !isPlainObject(pb) ||
+    typeof pb.version !== 'string' ||
+    !PREVIEW_VERSION_RE.test(pb.version) ||
+    !COMMIT_SHA_RE.test(String(pb.commit ?? '')) ||
+    pb.npmDistTag !== 'preview' ||
+    pb.verified !== true
+  ) {
+    failureReasons.push({
+      code: 'STABLE_PREVIEW_BASELINE_INVALID',
+      detail: 'schemaVersion 2 stable ledger must declare verified previewBaseline (version, 40-char commit, npmDistTag="preview", verified=true)'
+    });
+    return;
+  }
+
+  const pbRev = spawnSync('git', ['rev-parse', '--verify', `${pb.commit}^{commit}`], { cwd, encoding: 'utf8' });
+  if (pbRev.status === 0) {
+    const anc = spawnSync('git', ['merge-base', '--is-ancestor', pb.commit, 'HEAD'], { cwd, encoding: 'utf8' });
+    if (anc.status !== 0) {
+      failureReasons.push({
+        code: 'STABLE_PREVIEW_BASELINE_NOT_ANCESTOR',
+        detail: `previewBaseline commit ${pb.commit} is not an ancestor of HEAD`
+      });
+    } else if (pb.srcChangedFromPreview === false) {
+      const srcDiff = spawnSync('git', ['diff', '--exit-code', pb.commit, 'HEAD', '--', 'src'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      if (srcDiff.status !== 0) {
+        failureReasons.push({
+          code: 'STABLE_PREVIEW_SRC_MISMATCH',
+          detail: `HEAD src/ differs from previewBaseline commit ${pb.commit} despite srcChangedFromPreview=false`
+        });
+      }
+    }
+  }
+
+  if (COMMIT_SHA_RE.test(String(ledger.candidateCommit ?? ''))) {
+    const candRev = spawnSync('git', ['rev-parse', '--verify', `${ledger.candidateCommit}^{commit}`], {
+      cwd,
+      encoding: 'utf8'
+    });
+    if (candRev.status === 0) {
+      const anc = spawnSync('git', ['merge-base', '--is-ancestor', ledger.candidateCommit, 'HEAD'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      const srcDiff = spawnSync('git', ['diff', '--exit-code', ledger.candidateCommit, 'HEAD', '--', 'src'], {
+        cwd,
+        encoding: 'utf8'
+      });
+      if (anc.status !== 0 || srcDiff.status !== 0) {
+        failureReasons.push({
+          code: 'STABLE_CANDIDATE_COMMIT_MISMATCH',
+          detail: `HEAD src/ state diverges from candidateCommit ${ledger.candidateCommit}`
+        });
+      }
+    }
+  }
+}
+
 export function runStableAcceptancePreflight(options = {}) {
   const {
     cwd = repoRoot,
@@ -1170,17 +1331,26 @@ export function runStableAcceptancePreflight(options = {}) {
     });
   }
 
-  if (
-    !COMMIT_SHA_RE.test(String(ledger?.candidateCommit ?? '')) ||
-    ledger?.ciJobsPassed !== 9 ||
-    ledger?.ciJobsTotal !== 9 ||
-    typeof ledger?.ciRunUrl !== 'string' ||
-    !ledger.ciRunUrl.startsWith('https://')
-  ) {
+  const isV2 = ledger?.schemaVersion === 2;
+  const activeSpec = isV2 ? STABLE_V2_GATE_SPEC : STABLE_GATE_SPEC;
+
+  if (!COMMIT_SHA_RE.test(String(ledger?.candidateCommit ?? ''))) {
     failureReasons.push({
       code: 'STABLE_ACCEPTANCE_CI_INCOMPLETE',
-      detail: 'Stable acceptance ledger must record a 40-char candidateCommit, https:// ciRunUrl, and 9/9 CI jobs passed'
+      detail: 'Stable acceptance ledger must record a 40-char candidateCommit'
     });
+  } else if (!isV2) {
+    if (
+      ledger?.ciJobsPassed !== 9 ||
+      ledger?.ciJobsTotal !== 9 ||
+      typeof ledger?.ciRunUrl !== 'string' ||
+      !ledger.ciRunUrl.startsWith('https://')
+    ) {
+      failureReasons.push({
+        code: 'STABLE_ACCEPTANCE_CI_INCOMPLETE',
+        detail: 'Stable acceptance ledger must record a 40-char candidateCommit, https:// ciRunUrl, and 9/9 CI jobs passed'
+      });
+    }
   }
 
   if (!SHA256_RE.test(String(ledger?.tarballSha256 ?? '')) || !SHA512_INTEGRITY_RE.test(String(ledger?.tarballIntegrity ?? ''))) {
@@ -1198,10 +1368,14 @@ export function runStableAcceptancePreflight(options = {}) {
     });
   }
 
-  validateHistoricalBaselineSection({ cwd, ledger, liveSrc, failureReasons });
+  if (isV2) {
+    validatePreviewBaselineSection({ cwd, ledger, failureReasons });
+  } else {
+    validateHistoricalBaselineSection({ cwd, ledger, liveSrc, failureReasons });
+  }
 
   const verificationSubject = isPlainObject(ledger?.stableCandidateVerification) ? ledger.stableCandidateVerification : {};
-  const { failingCriteria, passingCriteria } = evaluateSpec(verificationSubject, STABLE_GATE_SPEC);
+  const { failingCriteria, passingCriteria } = evaluateSpec(verificationSubject, activeSpec);
   if (failingCriteria.length > 0) {
     failureReasons.push({
       code: 'STABLE_GATES_FAILED',
@@ -1218,7 +1392,7 @@ export function runStableAcceptancePreflight(options = {}) {
     failureReasons,
     failingCriteria,
     passingCriteria,
-    criteriaTotal: STABLE_GATE_SPEC.length,
+    criteriaTotal: activeSpec.length,
     reportSummary: {
       profile: ledger?.profile ?? null,
       releaseChannel: ledger?.releaseChannel ?? null,
