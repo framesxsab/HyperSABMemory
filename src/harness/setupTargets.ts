@@ -12,7 +12,9 @@ export const ALL_SETUP_TARGETS = [
   'copilot',
   'codex',
   'antigravity',
-  'cline'
+  'cline',
+  'gemini-cli',
+  'opencode'
 ] as const;
 
 export type SetupTarget = (typeof ALL_SETUP_TARGETS)[number];
@@ -84,6 +86,16 @@ export function detectWorkspaceTargets(workspaceDir: string): Set<SetupTarget> {
   }
   if (markerExists(workspaceDir, '.clinerules')) {
     targets.add('cline');
+  }
+  if (markerExists(workspaceDir, path.join('.gemini', 'settings.json'))) {
+    targets.add('gemini-cli');
+  }
+  if (
+    markerExists(workspaceDir, 'opencode.json') ||
+    markerExists(workspaceDir, 'opencode.jsonc') ||
+    markerExists(workspaceDir, '.opencode')
+  ) {
+    targets.add('opencode');
   }
 
   return targets;

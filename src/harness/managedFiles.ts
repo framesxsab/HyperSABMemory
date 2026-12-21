@@ -1,10 +1,120 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { checkContainedWorkspacePath } from './gitWorktree.js';
+import { canonicalPath, checkContainedWorkspacePath } from './gitWorktree.js';
 
 export interface ManagedFilesRecord {
   createdFiles: Set<string>;
   modifiedFiles: Set<string>;
+}
+
+export interface OwnedEntry {
+  installId: string;
+  relativePath: string;
+  locator: string;
+  preimageSha256: string | null;
+  postimageSha256: string;
+  createdByInstall: boolean;
+  inverseId?: string;
+  mode?: number;
+  status: 'pending' | 'committed';
+  updatedAt: string;
+}
+
+export function computeBytesSha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Resolves the private local state root OUTSIDE any tracked repository tree.
+ * Never stores whole credential-bearing config files inside the workspace.
+ */
+export function resolvePrivateStateRoot(overrideRoot?: string): string {
+  if (overrideRoot) return path.resolve(overrideRoot);
+  if (process.env.HYPERSABMEMORY_STATE_DIR) return path.resolve(process.env.HYPERSABMEMORY_STATE_DIR);
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, 'HyperSABMemory', 'state');
+  }
+  if (process.env.XDG_STATE_HOME) {
+    return path.join(process.env.XDG_STATE_HOME, 'hypersabmemory');
+  }
+  return path.join(os.homedir(), '.local', 'state', 'hypersabmemory');
+}
+
+function workspaceStateBucket(workspaceDir: string, overrideRoot?: string): string {
+  const wsHash = createHash('sha256').update(canonicalPath(workspaceDir)).digest('hex').slice(0, 24);
+  return path.join(resolvePrivateStateRoot(overrideRoot), 'installs', wsHash);
+}
+
+export function savePrivatePreimage(
+  workspaceDir: string,
+  inverseId: string,
+  bytes: Buffer,
+  overrideRoot?: string
+): string {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(inverseId)) {
+    throw new Error(`Invalid inverseId: ${inverseId}`);
+  }
+  const dir = path.join(workspaceStateBucket(workspaceDir, overrideRoot), 'inverses');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const target = path.join(dir, `${inverseId}.bak`);
+  if (!fs.existsSync(target)) {
+    const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  }
+  return target;
+}
+
+export function readPrivatePreimage(
+  workspaceDir: string,
+  inverseId: string,
+  overrideRoot?: string
+): Buffer | null {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(inverseId)) return null;
+  const target = path.join(workspaceStateBucket(workspaceDir, overrideRoot), 'inverses', `${inverseId}.bak`);
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
+  return fs.readFileSync(target);
+}
+
+export function removePrivatePreimage(
+  workspaceDir: string,
+  inverseId: string,
+  overrideRoot?: string
+): void {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(inverseId)) return;
+  const target = path.join(workspaceStateBucket(workspaceDir, overrideRoot), 'inverses', `${inverseId}.bak`);
+  fs.rmSync(target, { force: true });
+}
+
+export function readOwnedEntries(workspaceDir: string, overrideRoot?: string): OwnedEntry[] {
+  const file = path.join(workspaceStateBucket(workspaceDir, overrideRoot), 'owned-entries.json');
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as { entries?: unknown };
+    return Array.isArray(parsed?.entries) ? (parsed.entries as OwnedEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeOwnedEntries(
+  workspaceDir: string,
+  entries: OwnedEntry[],
+  overrideRoot?: string
+): void {
+  const dir = workspaceStateBucket(workspaceDir, overrideRoot);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, 'owned-entries.json');
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, entries }, null, 2)}\n`, {
+    encoding: 'utf-8',
+    mode: 0o600
+  });
+  fs.renameSync(tmp, file);
 }
 
 export interface RecordManagedFilesInput {

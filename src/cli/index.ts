@@ -492,9 +492,10 @@ program
 // Command: remove
 program
   .command('remove')
-  .description('Clean uninstall: strips injected HyperSABMemory sections, MCP entries, and the local store')
-  .action(() => {
-    const result = removeInjection(process.cwd());
+  .description('Clean uninstall: strips injected HyperSABMemory sections and MCP entries (preserves .hypersabmemory/ data unless --purge-data is passed)')
+  .option('--purge-data', 'Explicitly delete .hypersabmemory/ task and memory data (destructive)', false)
+  .action((options) => {
+    const result = removeInjection(process.cwd(), { purgeData: options.purgeData === true });
     if (result.cleanedFiles.length > 0) {
       console.log(picocolors.green(`✔ Cleaned injected sections from ${result.cleanedFiles.length} file(s):`));
       for (const file of result.cleanedFiles) {
@@ -505,7 +506,14 @@ program
       console.log(picocolors.green(`✔ Removed generated file: ${path.relative(process.cwd(), file) || file}`));
     }
     if (result.storeRemoved) {
-      console.log(picocolors.green('✔ Removed .hypersabmemory/ store directory.'));
+      console.log(picocolors.green('✔ Removed .hypersabmemory/ store directory (--purge-data).'));
+    } else if (result.dataPreserved) {
+      console.log(picocolors.cyan('ℹ Preserved .hypersabmemory/ task and memory data (pass --purge-data to delete it).'));
+    }
+    if (result.conflicts && result.conflicts.length > 0) {
+      for (const c of result.conflicts) {
+        console.log(picocolors.yellow(`⚠ Preserved user edits in ${c.file}: ${c.reason}`));
+      }
     }
     if (result.errors.length > 0) {
       for (const err of result.errors) {

@@ -11,6 +11,7 @@ import * as path from 'path';
 import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import { hasJsoncSyntax, removeJsoncServerEntry } from '../harness/jsonc.js';
 import { normalizeManagedKey, readManagedFiles } from '../harness/managedFiles.js';
+import { applyTransactionalRemove } from '../hooks/relayLifecycle.js';
 
 // Marker literals mirror src/harness/universalAdapters.ts; redefined here because
 // that module is owned by another workstream and exports no marker constants.
@@ -44,10 +45,19 @@ export interface RemoveError {
   reason: string;
 }
 
+export interface RemoveOptions {
+  /** Explicitly purge `.hypersabmemory/` task and memory data. Default is false (preserve user data). */
+  purgeData?: boolean;
+  /** Override private local inverse state root (for isolated tests). */
+  privateStateRoot?: string;
+}
+
 export interface RemoveResult {
   cleanedFiles: string[];
   removedFiles: string[];
   storeRemoved: boolean;
+  dataPreserved?: boolean;
+  conflicts?: Array<{ file: string; reason: string }>;
   errors: RemoveError[];
 }
 
@@ -374,13 +384,24 @@ function cleanCodexHooks(
 
 /**
  * Removes everything HyperSABMemory injected into the workspace. Idempotent,
- * contained inside the workspace root, and reports cleanup failures honestly.
+ * contained inside the workspace root, preserves pre-existing/authored task &
+ * memory data by default (pass `{ purgeData: true }` to delete `.hypersabmemory/`),
+ * and reports conflicts/failures honestly without clobbering user edits.
  */
-export function removeInjection(workspaceDir: string): RemoveResult {
+export function removeInjection(workspaceDir: string, options: RemoveOptions = {}): RemoveResult {
   const cleanedFiles: string[] = [];
   const removedFiles: string[] = [];
   const errors: RemoveError[] = [];
+  const conflicts: Array<{ file: string; reason: string }> = [];
   const { createdFiles: managedCreated } = readManagedFiles(workspaceDir);
+
+  // Reconcile transactional owned entries (inverse preimages) first.
+  const tx = applyTransactionalRemove(workspaceDir, { privateStateRoot: options.privateStateRoot });
+  cleanedFiles.push(...tx.restored);
+  removedFiles.push(...tx.removed);
+  for (const c of tx.conflicts) {
+    conflicts.push({ file: c.relativePath, reason: c.reason });
+  }
 
   for (const relativePath of MARKER_RULE_FILES) {
     stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles, errors);
@@ -393,17 +414,29 @@ export function removeInjection(workspaceDir: string): RemoveResult {
   }
 
   let storeRemoved = false;
+  let dataPreserved = false;
   const storeCheck = checkContainedWorkspacePath(workspaceDir, '.hypersabmemory', 'dir');
   if (!storeCheck.ok) {
     errors.push({ file: '.hypersabmemory', reason: storeCheck.reason });
   } else if (storeCheck.exists) {
-    try {
-      fs.rmSync(storeCheck.absPath, { recursive: true, force: true });
-      storeRemoved = true;
-    } catch (err) {
-      errors.push({ file: '.hypersabmemory', reason: err instanceof Error ? err.message : String(err) });
+    if (options.purgeData === true) {
+      try {
+        fs.rmSync(storeCheck.absPath, { recursive: true, force: true });
+        storeRemoved = true;
+      } catch (err) {
+        errors.push({ file: '.hypersabmemory', reason: err instanceof Error ? err.message : String(err) });
+      }
+    } else {
+      dataPreserved = true;
     }
   }
 
-  return { cleanedFiles, removedFiles, storeRemoved, errors };
+  return {
+    cleanedFiles,
+    removedFiles,
+    storeRemoved,
+    ...(dataPreserved ? { dataPreserved: true } : {}),
+    ...(conflicts.length > 0 ? { conflicts } : {}),
+    errors
+  };
 }

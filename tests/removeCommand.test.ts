@@ -89,14 +89,19 @@ describe('HyperSABMemory — remove command (H1)', () => {
     }
   });
 
-  it('removes generated adapter files and the whole store directory', () => {
+  it('removes generated adapter files while preserving .hypersabmemory data by default, and deletes it on explicit purgeData', () => {
     const fixture = seedFixtureWorkspace();
 
-    removeInjection(fixture.dir);
-
-    expect(fs.existsSync(path.join(fixture.dir, '.hypersabmemory'))).toBe(false);
+    const preserved = removeInjection(fixture.dir);
+    expect(preserved.storeRemoved).toBe(false);
+    expect(preserved.dataPreserved).toBe(true);
+    expect(fs.existsSync(path.join(fixture.dir, '.hypersabmemory'))).toBe(true);
     expect(fs.existsSync(path.join(fixture.dir, '.cursor', 'rules', 'hypersabmemory.mdc'))).toBe(false);
     expect(fs.existsSync(path.join(fixture.dir, 'AGENTS.md'))).toBe(true);
+
+    const purged = removeInjection(fixture.dir, { purgeData: true });
+    expect(purged.storeRemoved).toBe(true);
+    expect(fs.existsSync(path.join(fixture.dir, '.hypersabmemory'))).toBe(false);
   });
 
   it('is a safe no-op on an empty workspace without injected files', () => {
