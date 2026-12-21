@@ -8,8 +8,19 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { formatCliInvocation, formatNpxPackageSpec } from '../version.js';
+import type { ConfigEdit } from '../hooks/relayLifecycle.js';
 import { checkContainedWorkspacePath } from './gitWorktree.js';
-import { recordManagedFiles } from './managedFiles.js';
+import {
+  decodeStrictUtf8,
+  formatIndentedValue,
+  lineIndentAt,
+  parseJsonc,
+  removeJsoncProperty,
+  scanObject,
+  skipWsAndComments,
+  upsertJsoncProperty
+} from './jsonc.js';
+import { computeBytesSha256, recordManagedFiles } from './managedFiles.js';
 import { resolveSetupTargets, type SetupTarget } from './setupTargets.js';
 
 export type NativeRuleKind =
@@ -51,6 +62,9 @@ export interface AdapterSyncResult {
   antigravity: boolean;
   agents: boolean;
   codex?: boolean;
+  configuredTargets?: SetupTarget[];
+  unsupportedTargets?: SetupTarget[];
+  retiredColdCodexHooks?: boolean;
   ingested: NativeRuleFile[];
   createdFiles: string[];
   newlyCreatedFiles: string[];
@@ -81,6 +95,113 @@ const END = '<!-- HYPERSABMEMORY:END -->';
 export function buildCodexHookCommand(cliVersion?: string): string {
   const pkgSpec = formatNpxPackageSpec(cliVersion);
   return `node -e "const fs=require('node:fs'),cp=require('node:child_process');if(fs.existsSync('.hypersabmemory')){cp.spawnSync(process.platform==='win32'?'npx.cmd':'npx',['-y','${pkgSpec}','handoff'],{stdio:'inherit',shell:process.platform==='win32'});}"`;
+}
+
+/**
+ * Matches ONLY legacy HyperSABMemory-owned cold Node -> npx handoff SessionStart commands.
+ * Never matches arbitrary user hooks that merely mention the word "hypersabmemory".
+ */
+export function isOwnedColdCodexHookCommand(cmd: unknown): boolean {
+  if (typeof cmd !== 'string') return false;
+  return (
+    cmd.startsWith('node -e "') &&
+    cmd.includes("existsSync('.hypersabmemory')") &&
+    cmd.includes('spawnSync(') &&
+    cmd.includes('hypersabmemory') &&
+    cmd.includes("'handoff'")
+  );
+}
+
+/**
+ * Strips ONLY owned cold HyperSABMemory SessionStart hooks from `.codex/hooks.json` text
+ * using span-based JSONC editing (preserving comments, BOM, EOL, formatting, and user hooks).
+ */
+export function retireOwnedColdCodexHooksFromText(originalText: string): { changed: boolean; text: string; emptied: boolean } {
+  const parsed = parseJsonc<unknown>(originalText);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('expected a JSON object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const hooksRaw = obj.hooks;
+  if (!hooksRaw || typeof hooksRaw !== 'object' || Array.isArray(hooksRaw)) {
+    return { changed: false, text: originalText, emptied: false };
+  }
+  const hooksObj = hooksRaw as Record<string, unknown>;
+  if (!Array.isArray(hooksObj.SessionStart)) {
+    return { changed: false, text: originalText, emptied: false };
+  }
+
+  let changed = false;
+  const remainingGroups: unknown[] = [];
+  for (const group of hooksObj.SessionStart) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      remainingGroups.push(group);
+      continue;
+    }
+    const typedGroup = group as { hooks?: unknown; [key: string]: unknown };
+    if (!Array.isArray(typedGroup.hooks)) {
+      remainingGroups.push(group);
+      continue;
+    }
+    const keptHooks = typedGroup.hooks.filter((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
+      const isOwned = isOwnedColdCodexHookCommand((entry as { command?: unknown }).command);
+      if (isOwned) changed = true;
+      return !isOwned;
+    });
+    if (keptHooks.length > 0) {
+      remainingGroups.push(keptHooks.length === typedGroup.hooks.length ? group : { ...typedGroup, hooks: keptHooks });
+    }
+  }
+
+  if (!changed) return { changed: false, text: originalText, emptied: false };
+
+  const hasBom = originalText.startsWith('\uFEFF');
+  const body = hasBom ? originalText.slice(1) : originalText;
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const rootOpen = skipWsAndComments(body, 0);
+  const rootObj = scanObject(body, rootOpen);
+  const hooksSpan = rootObj.entries.find((e) => e.key === 'hooks')!;
+  const hooksOpen = skipWsAndComments(body, hooksSpan.valueStart);
+  const hooksScanned = scanObject(body, hooksOpen);
+  const ssSpan = hooksScanned.entries.find((e) => e.key === 'SessionStart')!;
+
+  let nextText: string;
+  if (remainingGroups.length > 0) {
+    const indent = lineIndentAt(body, ssSpan.keyStart);
+    const nextBody = body.slice(0, ssSpan.valueStart) + formatIndentedValue(remainingGroups, indent, eol) + body.slice(ssSpan.valueEnd);
+    nextText = (hasBom ? '\uFEFF' : '') + nextBody;
+  } else if (Object.keys(hooksObj).length > 1) {
+    const nextHooksVal = { ...hooksObj };
+    delete nextHooksVal.SessionStart;
+    const indent = lineIndentAt(body, hooksSpan.keyStart);
+    const nextBody = body.slice(0, hooksSpan.valueStart) + formatIndentedValue(nextHooksVal, indent, eol) + body.slice(hooksSpan.valueEnd);
+    nextText = (hasBom ? '\uFEFF' : '') + nextBody;
+  } else {
+    nextText = removeJsoncProperty(originalText, 'hooks').text;
+  }
+
+  const verified = parseJsonc<Record<string, unknown>>(nextText);
+  const emptied = Object.keys(verified).length === 0;
+  return { changed: true, text: nextText, emptied };
+}
+
+export interface PlannedAdapterEdits {
+  ingested: NativeRuleFile[];
+  edits: ConfigEdit[];
+  configuredTargets: SetupTarget[];
+  unsupportedTargets: SetupTarget[];
+  skippedTrackedFiles: string[];
+  retiredColdCodexHooks: boolean;
+  targetFlags: {
+    cursor: boolean;
+    claude: boolean;
+    windsurf: boolean;
+    copilot: boolean;
+    antigravity: boolean;
+    agents: boolean;
+    codex: boolean;
+  };
 }
 
 function buildProtocol(cliVersion?: string): string {
@@ -212,15 +333,16 @@ export class UniversalAdaptersEngine {
   }
 
   /**
-   * Merges HyperSABMemory into native rule files. Preserves user text outside markers and,
-   * unless `preserveTrackedFiles` is explicitly set to `false`, leaves Git-tracked instruction files untouched.
+   * Plans non-destructive, zero-tax adapter edits without writing directly to disk.
+   * Cold Node -> npx SessionStart hooks are NEVER emitted; existing owned cold hooks
+   * are retired cleanly when the codex target is active.
    */
-  public syncAllAdapters(options: AdapterSyncOptions = {}): AdapterSyncResult {
+  public planAdapterEdits(options: AdapterSyncOptions = {}): PlannedAdapterEdits {
     const ingested = this.ingestNativeRules();
-    const createdFiles: string[] = [];
-    const newlyCreatedFiles: string[] = [];
-    const modifiedFiles: string[] = [];
+    const edits: ConfigEdit[] = [];
     const skippedTrackedFiles: string[] = [];
+    const configuredSet = new Set<SetupTarget>();
+    const unsupportedTargets: SetupTarget[] = [];
     const inner = this.buildInjectBody(options.contextBlock, options.cliVersion);
 
     const resolved = resolveSetupTargets(this.workspaceDir, {
@@ -228,6 +350,10 @@ export class UniversalAdaptersEngine {
       all: options.all
     });
     const activeTargets = resolved.targets;
+
+    for (const target of ['gemini-cli', 'opencode'] as SetupTarget[]) {
+      if (activeTargets.has(target)) unsupportedTargets.push(target);
+    }
 
     const preserveTracked = options.preserveTrackedFiles ?? true;
     const tracked = preserveTracked
@@ -240,78 +366,181 @@ export class UniversalAdaptersEngine {
     const skillRel = path.posix.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md');
     const codexRel = path.posix.join('.codex', 'hooks.json');
 
-    const applyOrSkip = (relPath: string, writer: () => string): boolean => {
+    const readExisting = (relPath: string): { absPath: string; exists: boolean; bytes: Buffer | null; sha256: string | null } => {
+      const { absPath, exists } = this.requireContainedFile(relPath);
+      if (!exists) return { absPath, exists: false, bytes: null, sha256: null };
+      const stat = fs.lstatSync(absPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+        throw new Error(`Unsafe workspace file ${relPath}: must be a regular single-link file`);
+      }
+      const bytes = fs.readFileSync(absPath);
+      return { absPath, exists: true, bytes, sha256: computeBytesSha256(bytes) };
+    };
+
+    const planFile = (
+      target: SetupTarget,
+      relPath: string,
+      locator: string,
+      computeNext: (existingBytes: Buffer | null) => Buffer | null
+    ): boolean => {
       if (isTracked(relPath)) {
         skippedTrackedFiles.push(relPath.replace(/\\/g, '/'));
         return false;
       }
-      const { exists } = this.requireContainedFile(relPath);
-      createdFiles.push(writer());
-      const normalizedRel = relPath.replace(/\\/g, '/');
-      if (!exists) {
-        newlyCreatedFiles.push(normalizedRel);
-      } else {
-        modifiedFiles.push(normalizedRel);
-      }
+      const existing = readExisting(relPath);
+      const nextBytes = computeNext(existing.bytes);
+      if (nextBytes === null) return false;
+      edits.push({
+        relativePath: relPath.replace(/\\/g, '/'),
+        locator,
+        expectedPreimageSha256: existing.sha256,
+        intendedBytes: nextBytes
+      });
+      configuredSet.add(target);
       return true;
     };
 
     const cursor = activeTargets.has('cursor')
-      ? applyOrSkip(cursorRel, () => this.writeCursorHypersabmemoryMdc(inner))
+      ? planFile('cursor', cursorRel, 'hypersabmemory.rule.cursor', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : DEFAULT_CURSOR_MDC_HEADER;
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        })
       : false;
     const agents = activeTargets.has('agents')
-      ? applyOrSkip('AGENTS.md', () => this.mergeMarkdown('AGENTS.md', inner))
+      ? planFile('agents', 'AGENTS.md', 'hypersabmemory.rule.agents', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : '';
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        })
       : false;
 
     let claudeMd = false;
     let claudeJson = false;
     if (activeTargets.has('claude')) {
-      const hasClaudeMdOrDir =
-        this.checkExists('CLAUDE.md') || this.checkExists('.claude');
+      const hasClaudeMdOrDir = this.checkExists('CLAUDE.md') || this.checkExists('.claude');
       const hasClaudeJson = this.checkExists('.claude.json');
       if (resolved.explicit || hasClaudeMdOrDir) {
-        claudeMd = applyOrSkip('CLAUDE.md', () => this.mergeMarkdown('CLAUDE.md', inner));
+        claudeMd = planFile('claude', 'CLAUDE.md', 'hypersabmemory.rule.claude-md', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : '';
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        });
       }
       if (resolved.explicit || hasClaudeJson) {
-        claudeJson = applyOrSkip('.claude.json', () => this.mergeClaudeJson(inner));
+        claudeJson = planFile('claude', '.claude.json', 'hypersabmemory.rule.claude-json', (bytes) => {
+          const originalText = bytes ? decodeStrictUtf8(bytes) : '{}\n';
+          const parsed = parseJsonc<unknown>(originalText);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Expected JSON object in .claude.json');
+          }
+          const current = typeof (parsed as Record<string, unknown>).instructions === 'string'
+            ? ((parsed as Record<string, unknown>).instructions as string)
+            : '';
+          const nextInstructions = injectHypersabmemorySection(current, inner);
+          return Buffer.from(upsertJsoncProperty(originalText, 'instructions', nextInstructions), 'utf-8');
+        });
       }
     }
 
     const windsurf = activeTargets.has('windsurf')
-      ? applyOrSkip('.windsurfrules', () => this.mergeMarkdown('.windsurfrules', inner))
+      ? planFile('windsurf', '.windsurfrules', 'hypersabmemory.rule.windsurf', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : '';
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        })
       : false;
     const copilot = activeTargets.has('copilot')
-      ? applyOrSkip(copilotRel, () => this.mergeMarkdown(path.join('.github', 'copilot-instructions.md'), inner, true))
+      ? planFile('copilot', copilotRel, 'hypersabmemory.rule.copilot', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : '';
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        })
       : false;
     const antigravity = activeTargets.has('antigravity')
-      ? applyOrSkip(skillRel, () => this.mergeSkill(inner))
+      ? planFile('antigravity', skillRel, 'hypersabmemory.rule.antigravity', (bytes) => {
+          const existing = bytes
+            ? decodeStrictUtf8(bytes)
+            : `---\nname: hypersabmemory\ndescription: Universal IDE Context Harness & Memory Engine\n---\n`;
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        })
       : false;
-    const codex = activeTargets.has('codex')
-      ? applyOrSkip(codexRel, () => this.mergeCodexHooks(options.cliVersion))
-      : false;
+
+    // Zero-tax default: NEVER write a cold Node -> npx SessionStart hook.
+    // If an owned legacy cold hook exists in .codex/hooks.json, retire ONLY that owned entry.
+    let retiredColdCodexHooks = false;
+    if (activeTargets.has('codex')) {
+      const codexCheck = checkContainedWorkspacePath(this.workspaceDir, codexRel, 'file');
+      if (codexCheck.ok && codexCheck.exists && !isTracked(codexRel)) {
+        retiredColdCodexHooks = planFile('codex', codexRel, 'hypersabmemory.codex-cold-retire', (bytes) => {
+          if (!bytes) return null;
+          const res = retireOwnedColdCodexHooksFromText(decodeStrictUtf8(bytes));
+          if (!res.changed) return null;
+          return Buffer.from(res.text, 'utf-8');
+        });
+      }
+    }
 
     if (activeTargets.has('cline')) {
       const clineCheck = checkContainedWorkspacePath(this.workspaceDir, '.clinerules', 'file');
       if (clineCheck.ok && (clineCheck.exists || resolved.explicit)) {
-        applyOrSkip('.clinerules', () => this.mergeMarkdown('.clinerules', inner));
+        planFile('cline', '.clinerules', 'hypersabmemory.rule.cline', (bytes) => {
+          const existing = bytes ? decodeStrictUtf8(bytes) : '';
+          return Buffer.from(injectHypersabmemorySection(existing, inner), 'utf-8');
+        });
+      }
+    }
+
+    return {
+      ingested,
+      edits,
+      configuredTargets: Array.from(configuredSet),
+      unsupportedTargets,
+      skippedTrackedFiles,
+      retiredColdCodexHooks,
+      targetFlags: {
+        cursor,
+        claude: claudeMd || claudeJson,
+        windsurf,
+        copilot,
+        antigravity,
+        agents,
+        codex: retiredColdCodexHooks
+      }
+    };
+  }
+
+  /**
+   * Merges HyperSABMemory into native rule files. Preserves user text outside markers and,
+   * unless `preserveTrackedFiles` is explicitly set to `false`, leaves Git-tracked instruction files untouched.
+   * Never installs cold Node -> npx SessionStart hooks.
+   */
+  public syncAllAdapters(options: AdapterSyncOptions = {}): AdapterSyncResult {
+    const plan = this.planAdapterEdits(options);
+    const createdFiles: string[] = [];
+    const newlyCreatedFiles: string[] = [];
+    const modifiedFiles: string[] = [];
+
+    for (const edit of plan.edits) {
+      const { absPath, exists } = this.requireContainedFile(edit.relativePath);
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, edit.intendedBytes);
+      createdFiles.push(absPath);
+      const normalizedRel = edit.relativePath.replace(/\\/g, '/');
+      if (!exists) {
+        newlyCreatedFiles.push(normalizedRel);
+      } else {
+        modifiedFiles.push(normalizedRel);
       }
     }
 
     recordManagedFiles(this.workspaceDir, { created: newlyCreatedFiles, modified: modifiedFiles });
 
     return {
-      cursor,
-      claude: claudeMd || claudeJson,
-      windsurf,
-      copilot,
-      antigravity,
-      agents,
-      codex,
-      ingested,
+      ...plan.targetFlags,
+      configuredTargets: plan.configuredTargets,
+      unsupportedTargets: plan.unsupportedTargets,
+      retiredColdCodexHooks: plan.retiredColdCodexHooks,
+      ingested: plan.ingested,
       createdFiles,
       newlyCreatedFiles,
       modifiedFiles,
-      skippedTrackedFiles
+      skippedTrackedFiles: plan.skippedTrackedFiles
     };
   }
 
@@ -340,109 +569,6 @@ export class UniversalAdaptersEngine {
         `${contextBlock.trim()}\n`
       : '';
     return `${protocol}${extra}`;
-  }
-
-  private writeCursorHypersabmemoryMdc(inner: string): string {
-    const relativePath = path.join('.cursor', 'rules', 'hypersabmemory.mdc');
-    const { absPath, exists } = this.requireContainedFile(relativePath);
-    const existing = exists ? fs.readFileSync(absPath, 'utf-8') : DEFAULT_CURSOR_MDC_HEADER;
-    this.writeWorkspaceFile(relativePath, injectHypersabmemorySection(existing, inner));
-    return absPath;
-  }
-
-  private mergeMarkdown(relativePath: string, inner: string, ensureParent = false): string {
-    const { absPath, exists } = this.requireContainedFile(relativePath);
-    if (ensureParent) fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    const existing = exists ? fs.readFileSync(absPath, 'utf-8') : '';
-    this.writeWorkspaceFile(relativePath, injectHypersabmemorySection(existing, inner));
-    return absPath;
-  }
-
-  private mergeSkill(inner: string): string {
-    const relativePath = path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md');
-    const { absPath, exists } = this.requireContainedFile(relativePath);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    const existing = exists
-      ? fs.readFileSync(absPath, 'utf-8')
-      : `---\nname: hypersabmemory\ndescription: Universal IDE Context Harness & Memory Engine\n---\n`;
-    this.writeWorkspaceFile(relativePath, injectHypersabmemorySection(existing, inner));
-    return absPath;
-  }
-
-  private mergeClaudeJson(inner: string): string {
-    const relativePath = '.claude.json';
-    const { absPath, exists } = this.requireContainedFile(relativePath);
-    let payload: { instructions?: string; [key: string]: unknown } = {};
-    if (exists) {
-      try {
-        payload = JSON.parse(fs.readFileSync(absPath, 'utf-8')) as typeof payload;
-      } catch {
-        payload = {};
-      }
-    }
-    const current = typeof payload.instructions === 'string' ? payload.instructions : '';
-    payload.instructions = injectHypersabmemorySection(current, inner);
-    this.writeWorkspaceFile(relativePath, `${JSON.stringify(payload, null, 2)}\n`);
-    return absPath;
-  }
-
-  private mergeCodexHooks(cliVersion?: string): string {
-    const relativePath = path.join('.codex', 'hooks.json');
-    const { absPath, exists } = this.requireContainedFile(relativePath);
-    let payload: { hooks?: Record<string, unknown>; [key: string]: unknown } = {};
-    if (exists) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(absPath, 'utf-8')) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          payload = parsed as typeof payload;
-        }
-      } catch {
-        payload = {};
-      }
-    }
-
-    const hooksObj: Record<string, unknown> =
-      payload.hooks && typeof payload.hooks === 'object' && !Array.isArray(payload.hooks)
-        ? { ...payload.hooks }
-        : {};
-    const existingSessionStart = Array.isArray(hooksObj.SessionStart) ? hooksObj.SessionStart : [];
-
-    const filteredSessionStart: unknown[] = [];
-    for (const group of existingSessionStart) {
-      if (!group || typeof group !== 'object' || Array.isArray(group)) {
-        filteredSessionStart.push(group);
-        continue;
-      }
-      const typedGroup = group as { matcher?: unknown; hooks?: unknown };
-      if (!Array.isArray(typedGroup.hooks)) {
-        filteredSessionStart.push(group);
-        continue;
-      }
-      const remainingHooks = typedGroup.hooks.filter((entry) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
-        const cmd = (entry as { command?: unknown }).command;
-        return typeof cmd !== 'string' || !/hypersabmemory/i.test(cmd);
-      });
-      if (remainingHooks.length > 0) {
-        filteredSessionStart.push({ ...typedGroup, hooks: remainingHooks });
-      }
-    }
-
-    filteredSessionStart.push({
-      matcher: '*',
-      hooks: [{ type: 'command', command: buildCodexHookCommand(cliVersion) }]
-    });
-
-    hooksObj.SessionStart = filteredSessionStart;
-    payload.hooks = hooksObj;
-    this.writeWorkspaceFile(relativePath, `${JSON.stringify(payload, null, 2)}\n`);
-    return absPath;
-  }
-
-  private writeWorkspaceFile(relativePath: string, content: string): void {
-    const { absPath } = this.requireContainedFile(relativePath);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, content, 'utf-8');
   }
 }
 

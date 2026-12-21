@@ -508,7 +508,11 @@ program
     if (result.storeRemoved) {
       console.log(picocolors.green('✔ Removed .hypersabmemory/ store directory (--purge-data).'));
     } else if (result.dataPreserved) {
-      console.log(picocolors.cyan('ℹ Preserved .hypersabmemory/ task and memory data (pass --purge-data to delete it).'));
+      if (options.purgeData && result.incomplete) {
+        console.log(picocolors.yellow('⚠ Skipped --purge-data because earlier conflicts/errors remain unresolved.'));
+      } else {
+        console.log(picocolors.cyan('ℹ Preserved .hypersabmemory/ task and memory data (pass --purge-data to delete it).'));
+      }
     }
     if (result.conflicts && result.conflicts.length > 0) {
       for (const c of result.conflicts) {
@@ -519,7 +523,14 @@ program
       for (const err of result.errors) {
         console.log(picocolors.red(`✖ Failed to clean ${err.file}: ${err.reason}`));
       }
-      console.log(picocolors.red(`✖ Uninstall completed with ${result.errors.length} error(s); some workspace files could not be cleaned.`));
+    }
+    if (result.incomplete || result.errors.length > 0 || (result.conflicts && result.conflicts.length > 0)) {
+      const conflictCount = result.conflicts?.length ?? 0;
+      console.log(
+        picocolors.red(
+          `✖ Uninstall incomplete: ${conflictCount} conflict(s), ${result.errors.length} error(s). User edits and store data were preserved.`
+        )
+      );
       process.exitCode = 1;
       return;
     }

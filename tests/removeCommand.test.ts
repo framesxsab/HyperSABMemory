@@ -1,10 +1,12 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
 import * as path from 'path';
 import { removeInjection } from '../src/cli/removeCommand.js';
+import { canonicalPath } from '../src/harness/gitWorktree.js';
 import { UniversalAdaptersEngine } from '../src/harness/universalAdapters.js';
 import { McpAccessEngine } from '../src/harness/mcpAccess.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
@@ -231,7 +233,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
   });
 
-  it('preserves user edits made to .cursor/rules/hypersabmemory.mdc across repeated setup and uninstall', async () => {
+  it('preserves user edits made to .cursor/rules/hypersabmemory.mdc and reports conflict without stripping on remove', async () => {
     const dir = tmpDir();
     const { OneShotSetupEngine } = await import('../src/cli/oneShotSetup.js');
 
@@ -244,18 +246,21 @@ describe('HyperSABMemory — remove command (H1)', () => {
 
     // Append user-authored rules after generation
     fs.appendFileSync(cursorRule, '\n# User Custom Cursor Rule\nAlways run strict typechecks.\n', 'utf8');
-    expect((await new OneShotSetupEngine(dir).executeSetup({ targets: ['cursor'] })).success).toBe(true);
+    const repeat = await new OneShotSetupEngine(dir).executeSetup({ targets: ['cursor'] });
+    expect(repeat.success).toBe(false);
+    expect(repeat.conflicts?.some((c) => c.relativePath === '.cursor/rules/hypersabmemory.mdc')).toBe(true);
     const afterReSetup = fs.readFileSync(cursorRule, 'utf8');
     expect(afterReSetup).toContain('# User Custom Cursor Rule');
     expect(afterReSetup).toContain('Always run strict typechecks.');
 
     const res = removeInjection(dir);
-    expect(res.errors).toEqual([]);
+    expect(res.incomplete).toBe(true);
+    expect(res.conflicts?.some((c) => c.file === '.cursor/rules/hypersabmemory.mdc')).toBe(true);
     expect(fs.existsSync(cursorRule)).toBe(true);
     const afterRemove = fs.readFileSync(cursorRule, 'utf8');
     expect(afterRemove).toContain('# User Custom Cursor Rule');
     expect(afterRemove).toContain('Always run strict typechecks.');
-    expect(afterRemove).not.toContain('HYPERSABMEMORY:START');
+    expect(afterRemove).toContain('HYPERSABMEMORY:START');
   });
 
   it('preserves pre-existing markerless user .cursor/rules/hypersabmemory.mdc across setup and remove', async () => {
@@ -331,5 +336,100 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(exitStatus).toBe(1);
     expect(output).toContain('.vscode/mcp.json');
     expect(output).toContain('.claude.json');
+  });
+
+  it('P1 regression: zero-tax CLI setup emits no cold startup commands, no unsolicited context header, and does not report inert targets as configured', () => {
+    const dir = tmpDir();
+    fs.mkdirSync(path.join(dir, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.gemini', 'settings.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'opencode.json'), '{}\n', 'utf8');
+
+    const stateDir = tmpDir();
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    const out = execFileSync(process.execPath, [cli, 'setup'], {
+      cwd: dir,
+      env: { ...process.env, HYPERSABMEMORY_STATE_DIR: stateDir },
+      encoding: 'utf8'
+    });
+
+    expect(fs.existsSync(path.join(dir, '.codex', 'hooks.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, '.gemini', 'settings.json'), 'utf8')).toBe('{}\n');
+    expect(fs.readFileSync(path.join(dir, 'opencode.json'), 'utf8')).toBe('{}\n');
+    expect(out).not.toMatch(/Configured targets:.*(gemini-cli|opencode)/);
+    expect(out).toMatch(/Detected but not configured.*gemini-cli.*opencode/);
+    const agentsText = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+    expect(agentsText).not.toContain('Auto-injected Context Block');
+    expect(agentsText).not.toContain('node -e');
+  });
+
+  it('P2 regression: preserves user-edited .mcp.json entry, skips --purge-data on conflict, exits nonzero, and cleans managed_files.json on pristine roundtrip', () => {
+    const dir = tmpDir();
+    const stateDir = tmpDir();
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    const env = { ...process.env, HYPERSABMEMORY_STATE_DIR: stateDir };
+
+    // 1. Setup -> pristine remove cleans setup-only managed_files.json debris while preserving memory store.
+    execFileSync(process.execPath, [cli, 'setup'], { cwd: dir, env, encoding: 'utf8' });
+    expect(fs.existsSync(path.join(dir, '.hypersabmemory', 'managed_files.json'))).toBe(true);
+    const sentinelPath = path.join(dir, '.hypersabmemory', 'user-sentinel.txt');
+    fs.writeFileSync(sentinelPath, 'keep-user-data\n', 'utf8');
+
+    execFileSync(process.execPath, [cli, 'remove'], { cwd: dir, env, encoding: 'utf8' });
+    expect(fs.existsSync(path.join(dir, '.hypersabmemory', 'managed_files.json'))).toBe(false);
+    expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('keep-user-data\n');
+    expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(false);
+
+    // 2. Setup -> user edits .mcp.json hypersabmemory command -> remove MUST preserve edit, skip purge, and exit 1!
+    execFileSync(process.execPath, [cli, 'setup'], { cwd: dir, env, encoding: 'utf8' });
+    const mcpPath = path.join(dir, '.mcp.json');
+    const mcpObj = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as {
+      mcpServers: { hypersabmemory: { command: string; args: string[] } };
+    };
+    mcpObj.mcpServers.hypersabmemory.command = 'user-custom-wrapper';
+    fs.writeFileSync(mcpPath, `${JSON.stringify(mcpObj, null, 2)}\n`, 'utf8');
+
+    let exitStatus = 0;
+    let output = '';
+    try {
+      execFileSync(process.execPath, [cli, 'remove', '--purge-data'], {
+        cwd: dir,
+        env,
+        encoding: 'utf8',
+        stdio: 'pipe'
+      });
+    } catch (err) {
+      const failed = err as { status?: number; stdout?: string; stderr?: string };
+      exitStatus = failed.status ?? 1;
+      output = `${failed.stdout ?? ''}\n${failed.stderr ?? ''}`;
+    }
+
+    expect(exitStatus).toBe(1);
+    expect(output).toContain('.mcp.json');
+    expect(output).toContain('Skipped --purge-data');
+    expect(fs.existsSync(mcpPath)).toBe(true);
+    expect(fs.readFileSync(mcpPath, 'utf8')).toContain('user-custom-wrapper');
+    expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('keep-user-data\n');
+  });
+
+  it('P2 regression: malformed owned-entries.json fails closed without running legacy stripping or --purge-data', () => {
+    const dir = tmpDir();
+    const stateDir = tmpDir();
+    fs.writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { hypersabmemory: { command: 'node', args: ['mcp'] } } }), 'utf8');
+    fs.mkdirSync(path.join(dir, '.hypersabmemory'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.hypersabmemory', 'keep.txt'), 'precious', 'utf8');
+
+    // Write corrupt owned-entries.json matching workspace bucket
+    const wsHash = createHash('sha256').update(canonicalPath(dir)).digest('hex').slice(0, 24);
+    const bucket = path.join(stateDir, 'installs', wsHash);
+    fs.mkdirSync(bucket, { recursive: true });
+    fs.writeFileSync(path.join(bucket, 'owned-entries.json'), '{not-valid-json', 'utf8');
+
+    const res = removeInjection(dir, { privateStateRoot: stateDir, purgeData: true });
+    expect(res.incomplete).toBe(true);
+    expect(res.storeRemoved).toBe(false);
+    expect(res.errors.some((e) => e.file === 'owned-entries.json')).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.mcp.json'))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, '.hypersabmemory', 'keep.txt'), 'utf8')).toBe('precious');
   });
 });

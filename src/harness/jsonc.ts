@@ -5,6 +5,16 @@
  * with zero external dependencies and fail-closed validation.
  */
 
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function decodeStrictUtf8(bytes: Buffer): string {
+  try {
+    return STRICT_UTF8_DECODER.decode(bytes);
+  } catch (err) {
+    throw new SyntaxError(`Invalid UTF-8 encoding: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 interface JsoncEntrySpan {
   key: string;
   keyStart: number;
@@ -177,7 +187,7 @@ export function hasJsoncSyntax(input: string): boolean {
   }
 }
 
-function skipWsAndComments(text: string, start: number): number {
+export function skipWsAndComments(text: string, start: number): number {
   let i = start;
   while (i < text.length) {
     const ch = text[i];
@@ -280,7 +290,7 @@ function scanValue(text: string, start: number, recurse: boolean): { valueStart:
   return { valueStart, valueEnd: i };
 }
 
-function scanObject(text: string, openBrace: number, recurse = false): ScannedObject {
+export function scanObject(text: string, openBrace: number, recurse = false): ScannedObject {
   const entries: JsoncEntrySpan[] = [];
   const seen = new Set<string>();
   let i = skipWsAndComments(text, openBrace + 1);
@@ -322,13 +332,13 @@ function scanObject(text: string, openBrace: number, recurse = false): ScannedOb
   throw new SyntaxError('Unterminated JSONC object');
 }
 
-function lineIndentAt(text: string, pos: number): string {
+export function lineIndentAt(text: string, pos: number): string {
   const lineStart = Math.max(text.lastIndexOf('\n', pos - 1), text.lastIndexOf('\r', pos - 1)) + 1;
   const match = text.slice(lineStart, pos).match(/^[ \t]*/);
   return match?.[0] ?? '';
 }
 
-function formatIndentedValue(value: unknown, indent: string, eol: string): string {
+export function formatIndentedValue(value: unknown, indent: string, eol: string): string {
   return JSON.stringify(value, null, 2)
     .split('\n')
     .map((line, index) => (index === 0 ? line : indent + line))
@@ -372,6 +382,85 @@ function insertPropertyIntoObject(
   return updated.slice(0, closePos) + eol + propIndent + formatted + eol + baseIndent + updated.slice(closePos);
 }
 
+function removeEntrySpan(body: string, entries: JsoncEntrySpan[], idx: number): string {
+  const target = entries[idx];
+  let removeStart = target.keyStart;
+  while (removeStart > 0 && (body[removeStart - 1] === ' ' || body[removeStart - 1] === '\t')) {
+    removeStart -= 1;
+  }
+  let removeEnd = target.commaAfter !== undefined ? target.commaAfter + 1 : target.valueEnd;
+  const atLineStart = removeStart === 0 || body[removeStart - 1] === '\n' || body[removeStart - 1] === '\r';
+  if (atLineStart) {
+    let after = removeEnd;
+    while (after < body.length && (body[after] === ' ' || body[after] === '\t')) after += 1;
+    if (body[after] === '\r' && body[after + 1] === '\n') removeEnd = after + 2;
+    else if (body[after] === '\n' || body[after] === '\r') removeEnd = after + 1;
+  }
+
+  let nextBody = body.slice(0, removeStart) + body.slice(removeEnd);
+  if (target.commaAfter === undefined && idx > 0) {
+    const prev = entries[idx - 1];
+    if (prev.commaAfter !== undefined) {
+      nextBody = nextBody.slice(0, prev.commaAfter) + nextBody.slice(prev.commaAfter + 1);
+    }
+  }
+  return nextBody;
+}
+
+export function upsertJsoncProperty(
+  originalText: string,
+  propKey: string,
+  propValue: unknown
+): string {
+  const parsed: unknown = parseJsonc(originalText);
+  if (!isPlainObject(parsed)) {
+    throw new Error('expected a JSON object');
+  }
+  const { hasBom, body } = stripBom(originalText);
+  const eol = detectEol(body);
+  const rootOpen = skipWsAndComments(body, 0);
+  if (body[rootOpen] !== '{') {
+    throw new Error('expected a JSON object');
+  }
+  const rootObj = scanObject(body, rootOpen);
+  const existing = rootObj.entries.find((entry) => entry.key === propKey);
+  let nextBody: string;
+  if (existing) {
+    const indent = lineIndentAt(body, existing.keyStart);
+    nextBody = body.slice(0, existing.valueStart) + formatIndentedValue(propValue, indent, eol) + body.slice(existing.valueEnd);
+  } else {
+    nextBody = insertPropertyIntoObject(body, rootObj, propKey, propValue, eol);
+  }
+  const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
+  const verified = parseJsonc<Record<string, unknown>>(finalText);
+  if (JSON.stringify(verified[propKey]) !== JSON.stringify(propValue)) {
+    throw new Error(`JSON property update failed verification for "${propKey}"`);
+  }
+  return finalText;
+}
+
+export function removeJsoncProperty(
+  originalText: string,
+  propKey: string
+): { changed: boolean; text: string } {
+  const parsed: unknown = parseJsonc(originalText);
+  if (!isPlainObject(parsed) || !(propKey in parsed)) {
+    return { changed: false, text: originalText };
+  }
+  const { hasBom, body } = stripBom(originalText);
+  const rootOpen = skipWsAndComments(body, 0);
+  const rootObj = scanObject(body, rootOpen);
+  const idx = rootObj.entries.findIndex((entry) => entry.key === propKey);
+  if (idx === -1) return { changed: false, text: originalText };
+  const nextBody = removeEntrySpan(body, rootObj.entries, idx);
+  const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
+  const verified = parseJsonc<Record<string, unknown>>(finalText);
+  if (propKey in verified) {
+    throw new Error(`JSON property removal failed verification for "${propKey}"`);
+  }
+  return { changed: true, text: finalText };
+}
+
 export function upsertJsoncServerEntry(
   originalText: string,
   bucketKey: 'mcpServers' | 'servers',
@@ -390,38 +479,28 @@ export function upsertJsoncServerEntry(
   const { hasBom, body } = stripBom(originalText);
   const eol = detectEol(body);
 
+  // Always use span-based edits so formatting, whitespace, comments, BOM, and EOL are preserved.
+  const rootOpen = skipWsAndComments(body, 0);
+  if (body[rootOpen] !== '{') {
+    throw new Error('expected a JSON object');
+  }
+  const rootObj = scanObject(body, rootOpen);
+  const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
   let nextBody: string;
-  if (!hasJsoncSyntax(originalText)) {
-    const updated: Record<string, unknown> = {
-      ...parsed,
-      [bucketKey]: {
-        ...bucket,
-        [serverName]: entryValue
-      }
-    };
-    nextBody = JSON.stringify(updated, null, 2).replace(/\n/g, eol) + eol;
+  if (!bucketSpan) {
+    nextBody = insertPropertyIntoObject(body, rootObj, bucketKey, { [serverName]: entryValue }, eol);
   } else {
-    const rootOpen = skipWsAndComments(body, 0);
-    if (body[rootOpen] !== '{') {
-      throw new Error('expected a JSON object');
+    const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
+    if (body[bucketOpen] !== '{') {
+      throw new Error(bucketKey + ' must be a JSON object');
     }
-    const rootObj = scanObject(body, rootOpen);
-    const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
-    if (!bucketSpan) {
-      nextBody = insertPropertyIntoObject(body, rootObj, bucketKey, { [serverName]: entryValue }, eol);
+    const bucketObj = scanObject(body, bucketOpen);
+    const existingServer = bucketObj.entries.find((entry) => entry.key === serverName);
+    if (existingServer) {
+      const indent = lineIndentAt(body, existingServer.keyStart);
+      nextBody = body.slice(0, existingServer.valueStart) + formatIndentedValue(entryValue, indent, eol) + body.slice(existingServer.valueEnd);
     } else {
-      const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
-      if (body[bucketOpen] !== '{') {
-        throw new Error(bucketKey + ' must be a JSON object');
-      }
-      const bucketObj = scanObject(body, bucketOpen);
-      const existingServer = bucketObj.entries.find((entry) => entry.key === serverName);
-      if (existingServer) {
-        const indent = lineIndentAt(body, existingServer.keyStart);
-        nextBody = body.slice(0, existingServer.valueStart) + formatIndentedValue(entryValue, indent, eol) + body.slice(existingServer.valueEnd);
-      } else {
-        nextBody = insertPropertyIntoObject(body, bucketObj, serverName, entryValue, eol);
-      }
+      nextBody = insertPropertyIntoObject(body, bucketObj, serverName, entryValue, eol);
     }
   }
 
@@ -449,46 +528,18 @@ export function removeJsoncServerEntry(
   }
 
   const { hasBom, body } = stripBom(originalText);
-  const eol = detectEol(body);
 
-  let nextBody: string;
-  if (!hasJsoncSyntax(originalText)) {
-    const remaining: Record<string, unknown> = { ...bucket };
-    delete remaining[serverName];
-    const updated: Record<string, unknown> = { ...parsed, [bucketKey]: remaining };
-    nextBody = JSON.stringify(updated, null, 2).replace(/\n/g, eol) + eol;
-  } else {
-    const rootOpen = skipWsAndComments(body, 0);
-    const rootObj = scanObject(body, rootOpen);
-    const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
-    if (!bucketSpan) return { changed: false, text: originalText };
-    const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
-    const bucketObj = scanObject(body, bucketOpen);
-    const idx = bucketObj.entries.findIndex((entry) => entry.key === serverName);
-    if (idx === -1) return { changed: false, text: originalText };
-    const target = bucketObj.entries[idx];
+  // Always use span-based edits so formatting, whitespace, comments, BOM, and EOL are preserved.
+  const rootOpen = skipWsAndComments(body, 0);
+  const rootObj = scanObject(body, rootOpen);
+  const bucketSpan = rootObj.entries.find((entry) => entry.key === bucketKey);
+  if (!bucketSpan) return { changed: false, text: originalText };
+  const bucketOpen = skipWsAndComments(body, bucketSpan.valueStart);
+  const bucketObj = scanObject(body, bucketOpen);
+  const idx = bucketObj.entries.findIndex((entry) => entry.key === serverName);
+  if (idx === -1) return { changed: false, text: originalText };
 
-    let removeStart = target.keyStart;
-    while (removeStart > 0 && (body[removeStart - 1] === ' ' || body[removeStart - 1] === '\t')) {
-      removeStart -= 1;
-    }
-    let removeEnd = target.commaAfter !== undefined ? target.commaAfter + 1 : target.valueEnd;
-    if (removeStart === 0 || body[removeStart - 1] === '\n' || body[removeStart - 1] === '\r') {
-      let after = removeEnd;
-      while (after < body.length && (body[after] === ' ' || body[after] === '\t')) after += 1;
-      if (body[after] === '\r' && body[after + 1] === '\n') removeEnd = after + 2;
-      else if (body[after] === '\n' || body[after] === '\r') removeEnd = after + 1;
-    }
-
-    nextBody = body.slice(0, removeStart) + body.slice(removeEnd);
-    if (target.commaAfter === undefined && idx > 0) {
-      const prev = bucketObj.entries[idx - 1];
-      if (prev.commaAfter !== undefined) {
-        nextBody = nextBody.slice(0, prev.commaAfter) + nextBody.slice(prev.commaAfter + 1);
-      }
-    }
-  }
-
+  const nextBody = removeEntrySpan(body, bucketObj.entries, idx);
   const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
   const verified = parseJsonc<Record<string, unknown>>(finalText);
   const verifiedBucket = verified[bucketKey];

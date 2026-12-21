@@ -1,20 +1,34 @@
 /**
  * HyperSABMemory — Remove Command Engine
- * Clean uninstall: strips injected marker sections from rule files, removes
- * hypersabmemory entries from JSON/JSONC MCP configs (preserving other servers and comments),
- * deletes empty generated untracked rule files, and removes the local store directory.
+ * Single owner-aware inverse pipeline:
+ *   1. Reconcile transactional owned entries first using authenticated minimal inverses.
+ *   2. Never pass restored, removed, pending, or conflicted paths through legacy stripping.
+ *   3. Fail closed on malformed owned-entry state (never clobber or purge on corrupt state).
+ *   4. Skip --purge-data when conflicts or errors occurred.
+ *   5. Clean setup-only debris (.hypersabmemory/managed_files.json) on a pristine roundtrip
+ *      while preserving pre-existing/authored task and memory data unless --purge-data is passed.
  */
 
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
-import { hasJsoncSyntax, removeJsoncServerEntry } from '../harness/jsonc.js';
-import { normalizeManagedKey, readManagedFiles } from '../harness/managedFiles.js';
+import {
+  decodeStrictUtf8,
+  hasJsoncSyntax,
+  parseJsonc,
+  removeJsoncProperty,
+  removeJsoncServerEntry,
+  upsertJsoncProperty
+} from '../harness/jsonc.js';
+import {
+  normalizeManagedKey,
+  readManagedFiles,
+  removeManagedFilesManifest
+} from '../harness/managedFiles.js';
+import { retireOwnedColdCodexHooksFromText } from '../harness/universalAdapters.js';
 import { applyTransactionalRemove } from '../hooks/relayLifecycle.js';
 
-// Marker literals mirror src/harness/universalAdapters.ts; redefined here because
-// that module is owned by another workstream and exports no marker constants.
 const START = '<!-- HYPERSABMEMORY:START -->';
 const END = '<!-- HYPERSABMEMORY:END -->';
 
@@ -57,6 +71,7 @@ export interface RemoveResult {
   removedFiles: string[];
   storeRemoved: boolean;
   dataPreserved?: boolean;
+  incomplete?: boolean;
   conflicts?: Array<{ file: string; reason: string }>;
   errors: RemoveError[];
 }
@@ -160,7 +175,7 @@ function stripRuleFile(
 
   try {
     const abs = check.absPath;
-    const original = fs.readFileSync(abs, 'utf-8');
+    const original = decodeStrictUtf8(fs.readFileSync(abs));
     if (!original.includes(START)) return;
     const stripped = stripInjectedSections(original);
 
@@ -187,7 +202,7 @@ function stripRuleFile(
 function canDeleteEmptiedMcpFile(text: string, key: 'mcpServers' | 'servers'): boolean {
   if (hasJsoncSyntax(text)) return false;
   try {
-    const parsed: unknown = JSON.parse(text);
+    const parsed: unknown = parseJsonc(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
     const keys = Object.keys(parsed);
     if (keys.length === 0) return true;
@@ -216,7 +231,7 @@ function removeMcpEntry(
   if (!check.exists) return;
 
   try {
-    const raw = fs.readFileSync(check.absPath, 'utf-8');
+    const raw = decodeStrictUtf8(fs.readFileSync(check.absPath));
     const updated = removeJsoncServerEntry(raw, target.key, 'hypersabmemory');
     if (!updated.changed) return;
 
@@ -255,9 +270,11 @@ function cleanClaudeJson(
   }
   if (!check.exists) return;
 
+  let raw: string;
   let payload: Record<string, unknown>;
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(check.absPath, 'utf-8'));
+    raw = decodeStrictUtf8(fs.readFileSync(check.absPath));
+    const parsed: unknown = parseJsonc(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       errors.push({ file: '.claude.json', reason: 'expected a JSON object' });
       return;
@@ -271,14 +288,13 @@ function cleanClaudeJson(
   const instructions = payload.instructions;
   if (typeof instructions !== 'string' || !instructions.includes(START)) return;
   const stripped = stripInjectedSections(instructions).trim();
-  if (stripped) {
-    payload.instructions = stripped;
-  } else {
-    delete payload.instructions;
-  }
   try {
+    const nextText = stripped
+      ? upsertJsoncProperty(raw, 'instructions', stripped)
+      : removeJsoncProperty(raw, 'instructions').text;
+    const nextParsed = parseJsonc<Record<string, unknown>>(nextText);
     if (
-      Object.keys(payload).length === 0 &&
+      Object.keys(nextParsed).length === 0 &&
       !isGitTracked(workspaceDir, '.claude.json') &&
       managedCreated.has(normalizeManagedKey('.claude.json'))
     ) {
@@ -286,7 +302,7 @@ function cleanClaudeJson(
       removed.push(check.absPath);
       return;
     }
-    atomicWriteFile(check.absPath, `${JSON.stringify(payload, null, 2)}\n`);
+    atomicWriteFile(check.absPath, nextText);
     cleaned.push(check.absPath);
   } catch (err) {
     errors.push({ file: '.claude.json', reason: err instanceof Error ? err.message : String(err) });
@@ -309,64 +325,12 @@ function cleanCodexHooks(
   }
   if (!check.exists) return;
 
-  let payload: Record<string, unknown>;
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(check.absPath, 'utf-8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      errors.push({ file: relPosix, reason: 'expected a JSON object' });
-      return;
-    }
-    payload = parsed as Record<string, unknown>;
-  } catch (err) {
-    errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
-    return;
-  }
-
-  const hooksRaw = payload.hooks;
-  if (!hooksRaw || typeof hooksRaw !== 'object' || Array.isArray(hooksRaw)) return;
-  const hooksObj = { ...(hooksRaw as Record<string, unknown>) };
-  if (!Array.isArray(hooksObj.SessionStart)) return;
-
-  let changed = false;
-  const remainingGroups: unknown[] = [];
-  for (const group of hooksObj.SessionStart) {
-    if (!group || typeof group !== 'object' || Array.isArray(group)) {
-      remainingGroups.push(group);
-      continue;
-    }
-    const typedGroup = group as { hooks?: unknown; [key: string]: unknown };
-    if (!Array.isArray(typedGroup.hooks)) {
-      remainingGroups.push(group);
-      continue;
-    }
-    const keptHooks = typedGroup.hooks.filter((entry) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return true;
-      const cmd = (entry as { command?: unknown }).command;
-      const isHm = typeof cmd === 'string' && /hypersabmemory/i.test(cmd);
-      if (isHm) changed = true;
-      return !isHm;
-    });
-    if (keptHooks.length > 0) {
-      remainingGroups.push({ ...typedGroup, hooks: keptHooks });
-    }
-  }
-
-  if (!changed) return;
-
-  if (remainingGroups.length > 0) {
-    hooksObj.SessionStart = remainingGroups;
-  } else {
-    delete hooksObj.SessionStart;
-  }
-  if (Object.keys(hooksObj).length > 0) {
-    payload.hooks = hooksObj;
-  } else {
-    delete payload.hooks;
-  }
-
-  try {
+    const raw = decodeStrictUtf8(fs.readFileSync(check.absPath));
+    const res = retireOwnedColdCodexHooksFromText(raw);
+    if (!res.changed) return;
     if (
-      Object.keys(payload).length === 0 &&
+      res.emptied &&
       !isGitTracked(workspaceDir, relPosix) &&
       managedCreated.has(normalizeManagedKey(relPosix))
     ) {
@@ -375,7 +339,7 @@ function cleanCodexHooks(
       pruneEmptyParents(workspaceDir, relPath, ['.codex']);
       return;
     }
-    atomicWriteFile(check.absPath, `${JSON.stringify(payload, null, 2)}\n`);
+    atomicWriteFile(check.absPath, res.text);
     cleaned.push(check.absPath);
   } catch (err) {
     errors.push({ file: relPosix, reason: err instanceof Error ? err.message : String(err) });
@@ -383,35 +347,59 @@ function cleanCodexHooks(
 }
 
 /**
- * Removes everything HyperSABMemory injected into the workspace. Idempotent,
- * contained inside the workspace root, preserves pre-existing/authored task &
- * memory data by default (pass `{ purgeData: true }` to delete `.hypersabmemory/`),
- * and reports conflicts/failures honestly without clobbering user edits.
+ * Removes HyperSABMemory injections safely via one owner-aware inverse pipeline.
+ * Never passes restored, removed, pending, or conflicted paths through legacy stripping.
+ * Returns `incomplete: true` on any conflict or error and skips `--purge-data` until resolved.
  */
 export function removeInjection(workspaceDir: string, options: RemoveOptions = {}): RemoveResult {
   const cleanedFiles: string[] = [];
   const removedFiles: string[] = [];
   const errors: RemoveError[] = [];
   const conflicts: Array<{ file: string; reason: string }> = [];
-  const { createdFiles: managedCreated } = readManagedFiles(workspaceDir);
 
-  // Reconcile transactional owned entries (inverse preimages) first.
+  // 1. Reconcile transactional owned entries (authenticated minimal inverses) first.
   const tx = applyTransactionalRemove(workspaceDir, { privateStateRoot: options.privateStateRoot });
   cleanedFiles.push(...tx.restored);
   removedFiles.push(...tx.removed);
   for (const c of tx.conflicts) {
     conflicts.push({ file: c.relativePath, reason: c.reason });
   }
-
-  for (const relativePath of MARKER_RULE_FILES) {
-    stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles, errors);
+  for (const e of tx.errors) {
+    errors.push({ file: e.relativePath, reason: e.reason });
   }
-  cleanClaudeJson(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
-  cleanCodexHooks(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
 
-  for (const target of MCP_TARGETS) {
-    removeMcpEntry(workspaceDir, target, managedCreated, cleanedFiles, removedFiles, errors);
+  // Track every path handled or blocked by the owner-aware transaction.
+  // Legacy cleaners MUST NEVER strip or unlink any of these paths.
+  const txHandledKeys = new Set<string>();
+  for (const p of tx.restored) txHandledKeys.add(normalizeManagedKey(p));
+  for (const p of tx.removed) txHandledKeys.add(normalizeManagedKey(p));
+  for (const p of tx.pending) txHandledKeys.add(normalizeManagedKey(p));
+  for (const c of tx.conflicts) txHandledKeys.add(normalizeManagedKey(c.relativePath));
+  for (const e of tx.errors) txHandledKeys.add(normalizeManagedKey(e.relativePath));
+
+  // If owned-entries state itself failed closed, do not proceed with legacy stripping or purge.
+  const ownedStateCorrupt = tx.errors.some((e) => e.relativePath === 'owned-entries.json');
+
+  if (!ownedStateCorrupt) {
+    const { createdFiles: managedCreated } = readManagedFiles(workspaceDir);
+
+    for (const relativePath of MARKER_RULE_FILES) {
+      if (txHandledKeys.has(normalizeManagedKey(relativePath))) continue;
+      stripRuleFile(workspaceDir, relativePath, managedCreated, cleanedFiles, removedFiles, errors);
+    }
+    if (!txHandledKeys.has(normalizeManagedKey('.claude.json'))) {
+      cleanClaudeJson(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
+    }
+    if (!txHandledKeys.has(normalizeManagedKey('.codex/hooks.json'))) {
+      cleanCodexHooks(workspaceDir, managedCreated, cleanedFiles, removedFiles, errors);
+    }
+    for (const target of MCP_TARGETS) {
+      if (txHandledKeys.has(normalizeManagedKey(target.file))) continue;
+      removeMcpEntry(workspaceDir, target, managedCreated, cleanedFiles, removedFiles, errors);
+    }
   }
+
+  const hasUnresolved = conflicts.length > 0 || errors.length > 0 || tx.pending.length > 0;
 
   let storeRemoved = false;
   let dataPreserved = false;
@@ -420,22 +408,35 @@ export function removeInjection(workspaceDir: string, options: RemoveOptions = {
     errors.push({ file: '.hypersabmemory', reason: storeCheck.reason });
   } else if (storeCheck.exists) {
     if (options.purgeData === true) {
-      try {
-        fs.rmSync(storeCheck.absPath, { recursive: true, force: true });
-        storeRemoved = true;
-      } catch (err) {
-        errors.push({ file: '.hypersabmemory', reason: err instanceof Error ? err.message : String(err) });
+      if (hasUnresolved) {
+        dataPreserved = true;
+      } else {
+        try {
+          fs.rmSync(storeCheck.absPath, { recursive: true, force: true });
+          storeRemoved = true;
+        } catch (err) {
+          errors.push({ file: '.hypersabmemory', reason: err instanceof Error ? err.message : String(err) });
+        }
       }
     } else {
-      dataPreserved = true;
+      if (!hasUnresolved) {
+        // Remove setup-only ownership metadata debris on a clean roundtrip while keeping task/memory data.
+        removeManagedFilesManifest(workspaceDir);
+      }
+      if (fs.existsSync(storeCheck.absPath)) {
+        dataPreserved = true;
+      }
     }
   }
+
+  const incomplete = conflicts.length > 0 || errors.length > 0 || tx.pending.length > 0;
 
   return {
     cleanedFiles,
     removedFiles,
     storeRemoved,
     ...(dataPreserved ? { dataPreserved: true } : {}),
+    ...(incomplete ? { incomplete: true } : {}),
     ...(conflicts.length > 0 ? { conflicts } : {}),
     errors
   };

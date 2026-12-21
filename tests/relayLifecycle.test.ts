@@ -307,14 +307,16 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(cleanPending.conflicts).toEqual([]);
     expect(fs.readFileSync(hooksPath)).toEqual(originalBytes);
 
-    // 2. Full install preserves BOM/CRLF and userKey; repeat install is zero-diff idempotent
+    // 2. Full install preserves BOM/CRLF and userKey; repeat install (reusing same edit plan) is zero-diff, zero-conflict
     const inst = applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot });
     expect(inst.applied).toHaveLength(1);
     const afterInstall = fs.readFileSync(hooksPath, 'utf8');
     expect(afterInstall.startsWith('\uFEFF')).toBe(true);
     expect(afterInstall).toContain('\r\n');
     expect(afterInstall).toContain('"userKey": "keep-me"');
-    expect(applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot }).applied).toEqual([]);
+    const repeat = applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot });
+    expect(repeat.applied).toEqual([]);
+    expect(repeat.conflicts).toEqual([]);
 
     // 3. Clean remove achieves byte-exact roundtrip!
     const rm = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
@@ -334,6 +336,101 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(claude.detect(ws)).toBeUndefined();
     fs.writeFileSync(path.join(ws, 'CLAUDE.md'), '# Claude\n', 'utf8');
     expect(claude.detect(ws)?.host).toBe('claude');
+  });
+
+  it('P2 regression: v1->v2 upgrade deletes originally absent file, avoids copying credentials into inverse patches, and recovers from all interruption points', () => {
+    const ws = makeTmp('hm-tx-p2-');
+    const stateRoot = makeTmp('hm-tx-p2-state-');
+
+    // 1. Originally absent file upgraded v1 -> v2 MUST be deleted on remove (not restored to v1).
+    const absentRel = '.codex/new-config.json';
+    const absentAbs = path.join(ws, absentRel);
+    const v1Bytes = Buffer.from('{"version":1}\n', 'utf8');
+    const v2Bytes = Buffer.from('{"version":2}\n', 'utf8');
+    const inst1 = applyTransactionalInstall(
+      ws,
+      [{ relativePath: absentRel, locator: 'loc', expectedPreimageSha256: null, intendedBytes: v1Bytes }],
+      { privateStateRoot: stateRoot }
+    );
+    expect(inst1.applied).toHaveLength(1);
+    expect(inst1.applied[0].createdByInstall).toBe(true);
+
+    const inst2 = applyTransactionalInstall(
+      ws,
+      [{ relativePath: absentRel, locator: 'loc', expectedPreimageSha256: sha256(v1Bytes.toString('utf8')), intendedBytes: v2Bytes }],
+      { privateStateRoot: stateRoot }
+    );
+    expect(inst2.applied).toHaveLength(1);
+    expect(inst2.applied[0].createdByInstall).toBe(true);
+
+    const rmV2 = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
+    expect(rmV2.conflicts).toEqual([]);
+    expect(rmV2.removed).toEqual([absentRel]);
+    expect(fs.existsSync(absentAbs)).toBe(false);
+
+    // 2. Credential-bearing pre-existing file: minimal inverse patch MUST NOT copy unrelated secret token!
+    const secretRel = '.mcp.json';
+    const secretAbs = path.join(ws, secretRel);
+    const secretToken = 'ghp_DO_NOT_COPY_INTO_INVERSE_BACKUP_9999';
+    const origSecret = `{\n  "mcpServers": {\n    "github": { "env": { "TOKEN": "${secretToken}" } }\n  }\n}\n`;
+    const nextSecret = `{\n  "mcpServers": {\n    "github": { "env": { "TOKEN": "${secretToken}" } },\n    "hypersabmemory": { "command": "node", "args": ["mcp"] }\n  }\n}\n`;
+    fs.writeFileSync(secretAbs, origSecret, 'utf8');
+    const secInst = applyTransactionalInstall(
+      ws,
+      [{ relativePath: secretRel, locator: 'loc-secret', expectedPreimageSha256: sha256(origSecret), intendedBytes: Buffer.from(nextSecret, 'utf8') }],
+      { privateStateRoot: stateRoot }
+    );
+    expect(secInst.applied).toHaveLength(1);
+    const invFiles: string[] = [];
+    const walk = (d: string): void => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const full = path.join(d, e.name);
+        if (e.isDirectory()) walk(full);
+        else invFiles.push(full);
+      }
+    };
+    walk(stateRoot);
+    for (const f of invFiles) {
+      expect(fs.readFileSync(f, 'utf8')).not.toContain(secretToken);
+    }
+    const secRm = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
+    expect(secRm.conflicts).toEqual([]);
+    expect(fs.readFileSync(secretAbs, 'utf8')).toBe(origSecret);
+
+    // 3. Interruption after replace, on 2nd file, and during inverse disposal all recover cleanly!
+    const f1 = path.join(ws, 'one.txt');
+    const f2 = path.join(ws, 'two.txt');
+    const f1Orig = 'ONE_ORIG\n';
+    const f2Orig = 'TWO_ORIG\n';
+    fs.writeFileSync(f1, f1Orig, 'utf8');
+    fs.writeFileSync(f2, f2Orig, 'utf8');
+    const multiEdits = [
+      { relativePath: 'one.txt', locator: 'l1', expectedPreimageSha256: sha256(f1Orig), intendedBytes: Buffer.from('ONE_NEW\n', 'utf8') },
+      { relativePath: 'two.txt', locator: 'l2', expectedPreimageSha256: sha256(f2Orig), intendedBytes: Buffer.from('TWO_NEW\n', 'utf8') }
+    ];
+
+    expect(() => applyTransactionalInstall(ws, multiEdits, { privateStateRoot: stateRoot, interruptAt: 'after_replace', interruptOnFileIndex: 1 })).toThrow(/after_replace/);
+    expect(fs.readFileSync(f1, 'utf8')).toBe('ONE_NEW\n');
+    expect(readOwnedEntries(ws, stateRoot)[0]?.status).toBe('pending');
+    const recAfterReplace = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
+    expect(recAfterReplace.conflicts).toEqual([]);
+    expect(fs.readFileSync(f1, 'utf8')).toBe(f1Orig);
+
+    expect(() => applyTransactionalInstall(ws, multiEdits, { privateStateRoot: stateRoot, interruptAt: 'before_replace', interruptOnFileIndex: 2 })).toThrow(/before_replace/);
+    expect(fs.readFileSync(f1, 'utf8')).toBe('ONE_NEW\n');
+    expect(fs.readFileSync(f2, 'utf8')).toBe(f2Orig);
+    const recSecond = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
+    expect(recSecond.conflicts).toEqual([]);
+    expect(fs.readFileSync(f1, 'utf8')).toBe(f1Orig);
+    expect(fs.readFileSync(f2, 'utf8')).toBe(f2Orig);
+
+    applyTransactionalInstall(ws, multiEdits, { privateStateRoot: stateRoot });
+    expect(() => applyTransactionalRemove(ws, { privateStateRoot: stateRoot, interruptAt: 'before_inverse_dispose' })).toThrow(/before_inverse_dispose/);
+    const recDispose = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
+    expect(recDispose.conflicts).toEqual([]);
+    expect(fs.readFileSync(f1, 'utf8')).toBe(f1Orig);
+    expect(fs.readFileSync(f2, 'utf8')).toBe(f2Orig);
+    expect(readOwnedEntries(ws, stateRoot)).toEqual([]);
   });
 
   it('meets zero-tax warm idle gate (<=20 ms, 0 model-visible tokens across 1,000 dispatches)', () => {

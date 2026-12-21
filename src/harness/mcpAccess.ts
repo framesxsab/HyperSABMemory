@@ -8,7 +8,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { formatCliInvocation, formatNpxPackageSpec, getPackageVersion } from '../version.js';
 import { checkContainedWorkspacePath } from './gitWorktree.js';
-import { hasJsoncSyntax, parseJsonc, upsertJsoncServerEntry } from './jsonc.js';
+import { decodeStrictUtf8, hasJsoncSyntax, parseJsonc, upsertJsoncServerEntry } from './jsonc.js';
 import { recordManagedFiles } from './managedFiles.js';
 
 export type McpHost = 'cursor' | 'claude' | 'vscode';
@@ -234,6 +234,15 @@ export const MCP_TOOL_FLOW = [
   'hypersabmemory_sync_swarm'
 ];
 
+export interface PlannedMcpConfig {
+  rel: string;
+  abs: string;
+  host: McpHost;
+  content: string;
+  original?: Buffer;
+  mode?: number;
+}
+
 export class McpAccessEngine {
   private workspaceDir: string;
 
@@ -241,7 +250,11 @@ export class McpAccessEngine {
     this.workspaceDir = workspaceDir;
   }
 
-  public connect(options: McpConnectOptions = {}): McpConnectResult {
+  public planConfigs(options: McpConnectOptions = {}): {
+    launch: McpLaunch;
+    hosts: McpHost[];
+    configs: PlannedMcpConfig[];
+  } {
     const launch = resolveMcpLaunch(
       this.workspaceDir,
       options.packageVersion ? { packageVersion: options.packageVersion } : {}
@@ -250,17 +263,29 @@ export class McpAccessEngine {
       ? MCP_HOST_TARGETS.filter((target) => options.hosts!.includes(target.host))
       : MCP_HOST_TARGETS;
     if (selectedTargets.length === 0) {
-      return { launch, written: [], newlyCreated: [], modified: [], hosts: [] };
+      return { launch, hosts: [], configs: [] };
     }
-
-    const configs = selectedTargets.map((target) =>
-      this.planConfig(
+    const configs = selectedTargets.map((target) => ({
+      ...this.planConfig(
         target.file,
         target.key,
         launch,
         target.host === 'vscode' ? { type: 'stdio' } : {}
-      )
-    );
+      ),
+      host: target.host
+    }));
+    return {
+      launch,
+      hosts: selectedTargets.map((target) => target.host),
+      configs
+    };
+  }
+
+  public connect(options: McpConnectOptions = {}): McpConnectResult {
+    const { launch, hosts, configs } = this.planConfigs(options);
+    if (configs.length === 0) {
+      return { launch, written: [], newlyCreated: [], modified: [], hosts: [] };
+    }
     const staging = fs.mkdtempSync(path.join(this.workspaceDir, '.hypersabmemory-mcp-'));
     const createdDirs: string[] = [];
     const written: typeof configs = [];
@@ -313,7 +338,7 @@ export class McpAccessEngine {
       written: written.map((config) => config.abs),
       newlyCreated,
       modified,
-      hosts: selectedTargets.map((target) => target.host)
+      hosts
     };
   }
 
@@ -358,9 +383,12 @@ ${launchLabel}: ${result.launch.command} ${result.launch.args.join(' ')}`;
       const abs = check.absPath;
       if (check.exists) {
         const stat = fs.lstatSync(abs);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+          throw new Error('target must be a regular single-link file');
+        }
         mode = stat.mode & 0o777;
         original = fs.readFileSync(abs);
-        baseText = original.toString('utf-8');
+        baseText = decodeStrictUtf8(original);
       }
       const content = upsertJsoncServerEntry(baseText, key, 'hypersabmemory', entryValue);
       return { rel: relativePath.replace(/\\/g, '/'), abs, content, original, mode };

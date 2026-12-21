@@ -25,14 +25,27 @@ import { withFileLock } from '../memory/fileLock.js';
 import type { TaskLedger, TaskRecord } from '../memory/taskLedger.js';
 import { canonicalPath, checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import {
+  applyInversePatch,
   computeBytesSha256,
+  computeMinimalInversePatch,
+  normalizeManagedKey,
+  OwnedStateError,
   readOwnedEntries,
-  readPrivatePreimage,
-  removePrivatePreimage,
-  savePrivatePreimage,
+  readPrivateInversePatch,
+  removePrivateInversePatch,
+  savePrivateInversePatch,
+  withInstallLock,
   writeOwnedEntries,
   type OwnedEntry
 } from '../harness/managedFiles.js';
+import {
+  decodeStrictUtf8,
+  formatIndentedValue,
+  lineIndentAt,
+  parseJsonc,
+  scanObject,
+  skipWsAndComments
+} from '../harness/jsonc.js';
 import { inspectTaskSources } from '../harness/taskSources.js';
 
 export type EventKind =
@@ -285,35 +298,117 @@ function safeReadBytes(root: string, rel: string): { bytes: Buffer | null; sha25
   return { bytes, sha256: computeBytesSha256(bytes) };
 }
 
+function applyJsoncHooksGroupUpdate(
+  originalText: string,
+  eventNames: string[],
+  groupId: string,
+  groupEntry: Record<string, unknown>
+): string {
+  const parsed = parseJsonc<unknown>(originalText);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Expected JSON object');
+  }
+  const hasBom = originalText.startsWith('\uFEFF');
+  const body = hasBom ? originalText.slice(1) : originalText;
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const rootOpen = skipWsAndComments(body, 0);
+  const rootObj = scanObject(body, rootOpen);
+
+  const hooksSpan = rootObj.entries.find((e) => e.key === 'hooks');
+  if (!hooksSpan) {
+    const newHooks: Record<string, unknown> = {};
+    for (const ev of eventNames) newHooks[ev] = [groupEntry];
+    const baseIndent = lineIndentAt(body, rootObj.openBrace);
+    const propIndent = rootObj.entries.length > 0
+      ? lineIndentAt(body, rootObj.entries[rootObj.entries.length - 1].keyStart)
+      : baseIndent + '  ';
+    let updated = body;
+    let closePos = rootObj.closeBrace;
+    if (rootObj.entries.length > 0) {
+      const last = rootObj.entries[rootObj.entries.length - 1];
+      if (last.commaAfter === undefined) {
+        updated = updated.slice(0, last.valueEnd) + ',' + updated.slice(last.valueEnd);
+        closePos += 1;
+      }
+    }
+    let insertPos = closePos;
+    while (insertPos > rootObj.openBrace && (updated[insertPos - 1] === ' ' || updated[insertPos - 1] === '\t')) {
+      insertPos -= 1;
+    }
+    const precedesNewline = insertPos > rootObj.openBrace && (updated[insertPos - 1] === '\n' || updated[insertPos - 1] === '\r');
+    const formatted = `"hooks": ${formatIndentedValue(newHooks, propIndent, eol)}${rootObj.hasTrailingComma ? ',' : ''}`;
+    const nextBody = precedesNewline
+      ? updated.slice(0, insertPos) + propIndent + formatted + eol + updated.slice(insertPos)
+      : updated.slice(0, closePos) + eol + propIndent + formatted + eol + baseIndent + updated.slice(closePos);
+    const finalText = (hasBom ? '\uFEFF' : '') + nextBody;
+    parseJsonc(finalText);
+    return finalText;
+  }
+
+  let currentBody = body;
+  const parsedObj = parsed as Record<string, unknown>;
+  const existingHooks = parsedObj.hooks;
+  if (!existingHooks || typeof existingHooks !== 'object' || Array.isArray(existingHooks)) {
+    throw new Error('hooks must be a JSON object');
+  }
+  const existingHooksObj = existingHooks as Record<string, unknown>;
+
+  for (const ev of eventNames) {
+    const rOpen = skipWsAndComments(currentBody, 0);
+    const rObj = scanObject(currentBody, rOpen);
+    const hSpan = rObj.entries.find((e) => e.key === 'hooks')!;
+    const hOpen = skipWsAndComments(currentBody, hSpan.valueStart);
+    const hObj = scanObject(currentBody, hOpen);
+    const priorArr = Array.isArray(existingHooksObj[ev])
+      ? (existingHooksObj[ev] as unknown[]).filter((g) => !g || typeof g !== 'object' || (g as Record<string, unknown>).id !== groupId)
+      : [];
+    const nextArr = [...priorArr, groupEntry];
+    const evSpan = hObj.entries.find((e) => e.key === ev);
+    if (evSpan) {
+      const indent = lineIndentAt(currentBody, evSpan.keyStart);
+      currentBody = currentBody.slice(0, evSpan.valueStart) + formatIndentedValue(nextArr, indent, eol) + currentBody.slice(evSpan.valueEnd);
+    } else {
+      const baseIndent = lineIndentAt(currentBody, hObj.openBrace);
+      const propIndent = hObj.entries.length > 0
+        ? lineIndentAt(currentBody, hObj.entries[hObj.entries.length - 1].keyStart)
+        : baseIndent + '  ';
+      let closePos = hObj.closeBrace;
+      if (hObj.entries.length > 0) {
+        const last = hObj.entries[hObj.entries.length - 1];
+        if (last.commaAfter === undefined) {
+          currentBody = currentBody.slice(0, last.valueEnd) + ',' + currentBody.slice(last.valueEnd);
+          closePos += 1;
+        }
+      }
+      let insertPos = closePos;
+      while (insertPos > hObj.openBrace && (currentBody[insertPos - 1] === ' ' || currentBody[insertPos - 1] === '\t')) {
+        insertPos -= 1;
+      }
+      const precedesNewline = insertPos > hObj.openBrace && (currentBody[insertPos - 1] === '\n' || currentBody[insertPos - 1] === '\r');
+      const formatted = `${JSON.stringify(ev)}: ${formatIndentedValue(nextArr, propIndent, eol)}${hObj.hasTrailingComma ? ',' : ''}`;
+      currentBody = precedesNewline
+        ? currentBody.slice(0, insertPos) + propIndent + formatted + eol + currentBody.slice(insertPos)
+        : currentBody.slice(0, closePos) + eol + propIndent + formatted + eol + baseIndent + currentBody.slice(closePos);
+    }
+    existingHooksObj[ev] = nextArr;
+  }
+
+  const finalText = (hasBom ? '\uFEFF' : '') + currentBody;
+  parseJsonc(finalText);
+  return finalText;
+}
+
 function buildJsonConfigEdit(
   root: string,
   relPath: string,
   locator: string,
-  mutate: (obj: Record<string, unknown>) => Record<string, unknown>
+  eventNames: string[],
+  groupId: string,
+  groupEntry: Record<string, unknown>
 ): ConfigEdit {
   const existing = safeReadBytes(root, relPath);
-  let hasBom = false;
-  let eol = '\n';
-  let trailingNewline = true;
-  let parsed: Record<string, unknown> = {};
-  if (existing.bytes) {
-    let text = existing.bytes.toString('utf8');
-    if (text.startsWith('\uFEFF')) {
-      hasBom = true;
-      text = text.slice(1);
-    }
-    eol = text.includes('\r\n') ? '\r\n' : '\n';
-    trailingNewline = text.endsWith('\n');
-    const raw = JSON.parse(text) as unknown;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error(`Expected JSON object in ${relPath}`);
-    }
-    parsed = raw as Record<string, unknown>;
-  }
-  const next = mutate(parsed);
-  let out = JSON.stringify(next, null, 2).replace(/\n/g, eol);
-  if (trailingNewline) out += eol;
-  if (hasBom) out = '\uFEFF' + out;
+  const originalText = existing.bytes ? decodeStrictUtf8(existing.bytes) : '{}\n';
+  const out = applyJsoncHooksGroupUpdate(originalText, eventNames, groupId, groupEntry);
   return {
     relativePath: relPath,
     locator,
@@ -354,24 +449,21 @@ export function createCodexAdapter(): HarnessAdapter {
     plan(profile, _installed, options): ConfigEdit[] {
       const bin = pinExecutableVersion(options?.localBinPath);
       const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(options?.workspaceDir ?? process.cwd(), profile.configPaths[0], 'hypersabmemory.warm-lifecycle', (obj) => {
-        const hooks = (obj.hooks && typeof obj.hooks === 'object' && !Array.isArray(obj.hooks))
-          ? { ...(obj.hooks as Record<string, unknown>) }
-          : {};
-        for (const ev of ['PreToolUse', 'PostToolUse', 'PreCompact', 'SessionStart']) {
-          const prior = Array.isArray(hooks[ev]) ? (hooks[ev] as unknown[]).filter(g => JSON.stringify(g).indexOf('hypersabmemory-lifecycle') === -1) : [];
-          prior.push({
-            id: 'hypersabmemory-lifecycle',
-            type: 'mcp_tool',
-            server: 'hypersabmemory',
-            tool: 'hypersabmemory_task_context',
-            pinnedExecutable: bin,
-            pluginVersion: version
-          });
-          hooks[ev] = prior;
+      const edit = buildJsonConfigEdit(
+        options?.workspaceDir ?? process.cwd(),
+        profile.configPaths[0],
+        'hypersabmemory.warm-lifecycle',
+        ['PreToolUse', 'PostToolUse', 'PreCompact', 'SessionStart'],
+        'hypersabmemory-lifecycle',
+        {
+          id: 'hypersabmemory-lifecycle',
+          type: 'mcp_tool',
+          server: 'hypersabmemory',
+          tool: 'hypersabmemory_task_context',
+          pinnedExecutable: bin,
+          pluginVersion: version
         }
-        return { ...obj, hooks };
-      });
+      );
       return [edit];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
@@ -428,23 +520,20 @@ export function createClaudeCodeAdapter(): HarnessAdapter {
     plan(profile, _installed, options): ConfigEdit[] {
       const bin = pinExecutableVersion(options?.localBinPath);
       const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(options?.workspaceDir ?? process.cwd(), profile.configPaths[0], 'hypersabmemory.warm-lifecycle', (obj) => {
-        const hooks = (obj.hooks && typeof obj.hooks === 'object' && !Array.isArray(obj.hooks))
-          ? { ...(obj.hooks as Record<string, unknown>) }
-          : {};
-        for (const ev of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'UserPromptSubmit']) {
-          const prior = Array.isArray(hooks[ev]) ? (hooks[ev] as unknown[]).filter(g => JSON.stringify(g).indexOf('hypersabmemory-lifecycle') === -1) : [];
-          prior.push({
-            id: 'hypersabmemory-lifecycle',
-            type: 'mcp_tool',
-            server: 'hypersabmemory',
-            pinnedExecutable: bin,
-            pluginVersion: version
-          });
-          hooks[ev] = prior;
+      const edit = buildJsonConfigEdit(
+        options?.workspaceDir ?? process.cwd(),
+        profile.configPaths[0],
+        'hypersabmemory.warm-lifecycle',
+        ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'UserPromptSubmit'],
+        'hypersabmemory-lifecycle',
+        {
+          id: 'hypersabmemory-lifecycle',
+          type: 'mcp_tool',
+          server: 'hypersabmemory',
+          pinnedExecutable: bin,
+          pluginVersion: version
         }
-        return { ...obj, hooks };
-      });
+      );
       return [edit];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
@@ -504,23 +593,20 @@ export function createGeminiCliAdapter(): HarnessAdapter {
     plan(profile, _installed, options): ConfigEdit[] {
       const bin = pinExecutableVersion(options?.localBinPath);
       const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(options?.workspaceDir ?? process.cwd(), profile.configPaths[0], 'hypersabmemory.warm-lifecycle', (obj) => {
-        const hooks = (obj.hooks && typeof obj.hooks === 'object' && !Array.isArray(obj.hooks))
-          ? { ...(obj.hooks as Record<string, unknown>) }
-          : {};
-        for (const ev of ['BeforeTool', 'AfterTool', 'PreCompress', 'BeforeAgent']) {
-          const prior = Array.isArray(hooks[ev]) ? (hooks[ev] as unknown[]).filter(g => JSON.stringify(g).indexOf('hypersabmemory-lifecycle') === -1) : [];
-          prior.push({
-            id: 'hypersabmemory-lifecycle',
-            type: 'mcp_tool',
-            server: 'hypersabmemory',
-            pinnedExecutable: bin,
-            pluginVersion: version
-          });
-          hooks[ev] = prior;
+      const edit = buildJsonConfigEdit(
+        options?.workspaceDir ?? process.cwd(),
+        profile.configPaths[0],
+        'hypersabmemory.warm-lifecycle',
+        ['BeforeTool', 'AfterTool', 'PreCompress', 'BeforeAgent'],
+        'hypersabmemory-lifecycle',
+        {
+          id: 'hypersabmemory-lifecycle',
+          type: 'mcp_tool',
+          server: 'hypersabmemory',
+          pinnedExecutable: bin,
+          pluginVersion: version
         }
-        return { ...obj, hooks };
-      });
+      );
       return [edit];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
@@ -566,171 +652,414 @@ export interface TransactionalInstallResult {
 export interface TransactionalRemoveResult {
   restored: string[];
   removed: string[];
+  pending: string[];
   conflicts: Array<{ relativePath: string; reason: string }>;
+  errors: Array<{ relativePath: string; reason: string }>;
+}
+
+function pruneOwnedEmptyParents(workspaceDir: string, relativePath: string): void {
+  const allowed = new Set(
+    [
+      '.cursor',
+      '.cursor/rules',
+      '.vscode',
+      '.codex',
+      '.github',
+      '.agents',
+      '.agents/skills',
+      '.agents/skills/hypersabmemory'
+    ].map(normalizeManagedKey)
+  );
+  let cur = path.dirname(relativePath.replace(/\\/g, '/'));
+  while (cur && cur !== '.' && allowed.has(normalizeManagedKey(cur))) {
+    const check = checkContainedWorkspacePath(workspaceDir, cur, 'dir');
+    if (!check.ok || !check.exists) break;
+    try {
+      if (fs.readdirSync(check.absPath).length === 0) {
+        fs.rmdirSync(check.absPath);
+        cur = path.dirname(cur);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+function makeInverseId(relativePath: string, locator: string, postSha: string): string {
+  const hash = createHash('sha256').update(`${relativePath}\0${locator}\0${postSha}`).digest('hex').slice(0, 24);
+  return `inv_${hash}`;
+}
+
+function readCurrentFileSnapshot(absPath: string): { bytes: Buffer; sha256: string; mode: number } | { error: string } {
+  const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+  if (!stat) return { error: 'target disappeared before replace' };
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+    return { error: 'target is not a regular single-link file' };
+  }
+  const bytes = fs.readFileSync(absPath);
+  return { bytes, sha256: computeBytesSha256(bytes), mode: stat.mode & 0o777 };
 }
 
 export function applyTransactionalInstall(
   workspaceDir: string,
   edits: ConfigEdit[],
-  options: { installId?: string; privateStateRoot?: string; interruptAfterStep?: number } = {}
+  options: {
+    installId?: string;
+    privateStateRoot?: string;
+    interruptAfterStep?: number;
+    interruptAt?: 'before_replace' | 'after_replace' | 'before_inverse_dispose';
+    interruptOnFileIndex?: number;
+  } = {}
 ): TransactionalInstallResult {
   const installId = options.installId ?? `hsm-${Date.now()}-${randomBytes(4).toString('hex')}`;
-  const lockPath = path.join(canonicalPath(workspaceDir), '.git', 'hypersabmemory-install.lock');
-  const useLock = fs.existsSync(path.join(workspaceDir, '.git')) && fs.lstatSync(path.join(workspaceDir, '.git')).isDirectory();
-  const run = (): TransactionalInstallResult => {
+  return withInstallLock(workspaceDir, options.privateStateRoot, () => {
     const existing = readOwnedEntries(workspaceDir, options.privateStateRoot);
     const applied: OwnedEntry[] = [];
     const conflicts: Array<{ relativePath: string; reason: string }> = [];
     let step = 0;
 
-    for (const edit of edits) {
-      const check = checkContainedWorkspacePath(workspaceDir, edit.relativePath, 'file');
+    for (let editIdx = 0; editIdx < edits.length; editIdx += 1) {
+      const edit = edits[editIdx];
+      const fileNum = editIdx + 1;
+      const relPosix = edit.relativePath.replace(/\\/g, '/');
+      const check = checkContainedWorkspacePath(workspaceDir, relPosix, 'file');
       if (!check.ok) {
-        conflicts.push({ relativePath: edit.relativePath, reason: check.reason });
+        conflicts.push({ relativePath: relPosix, reason: check.reason });
         continue;
       }
       let currentBytes: Buffer | null = null;
       let currentSha: string | null = null;
       let mode: number | undefined;
       if (check.exists) {
-        const stat = fs.lstatSync(check.absPath);
-        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
-          conflicts.push({ relativePath: edit.relativePath, reason: 'target is not a regular single-link file' });
+        const snap = readCurrentFileSnapshot(check.absPath);
+        if ('error' in snap) {
+          conflicts.push({ relativePath: relPosix, reason: snap.error });
           continue;
         }
-        currentBytes = fs.readFileSync(check.absPath);
-        currentSha = computeBytesSha256(currentBytes);
-        mode = stat.mode & 0o777;
-      }
-
-      if (currentSha !== edit.expectedPreimageSha256) {
-        conflicts.push({ relativePath: edit.relativePath, reason: 'preimage hash changed before install replace' });
-        continue;
+        currentBytes = snap.bytes;
+        currentSha = snap.sha256;
+        mode = snap.mode;
       }
 
       const postSha = computeBytesSha256(edit.intendedBytes);
-      // Idempotent repeat setup produces zero diff.
-      if (currentSha === postSha) {
+      const priorIdx = existing.findIndex(
+        (e) => normalizeManagedKey(e.relativePath) === normalizeManagedKey(relPosix) && e.locator === edit.locator
+      );
+      const priorOwned = priorIdx >= 0 ? existing[priorIdx] : undefined;
+
+      // Idempotent repeat setup / reused edit plan produces zero diff and zero conflicts
+      // (as long as an existing owned record was not independently modified by the user).
+      if (currentSha === postSha && (!priorOwned || priorOwned.postimageSha256 === currentSha)) {
+        if (priorOwned && priorOwned.status === 'pending' && priorOwned.postimageSha256 === postSha) {
+          priorOwned.status = 'committed';
+          priorOwned.updatedAt = new Date().toISOString();
+          writeOwnedEntries(workspaceDir, existing, options.privateStateRoot);
+        }
         continue;
       }
 
-      let inverseId: string | undefined;
-      if (currentBytes !== null) {
-        // Keep the first preimage across upgrades for the same file+locator.
-        const priorOwned = existing.find(e => e.relativePath === edit.relativePath && e.locator === edit.locator && e.inverseId);
-        inverseId = priorOwned?.inverseId ?? `inv_${createHash('sha256').update(`${edit.relativePath}\0${edit.locator}`).digest('hex').slice(0, 24)}`;
-        savePrivatePreimage(workspaceDir, inverseId, currentBytes, options.privateStateRoot);
+      if (currentSha !== edit.expectedPreimageSha256) {
+        conflicts.push({ relativePath: relPosix, reason: 'preimage hash changed before install replace' });
+        continue;
+      }
+
+      // Preserve original ownership & first preimage across v1 -> v2 upgrades!
+      let originCreatedByInstall = currentBytes === null;
+      let originPreimageSha256: string | null = currentSha;
+      let originMode = mode ?? edit.mode;
+      let oldInverseToDispose: string | undefined;
+      let newInverseId: string | undefined;
+      let newInverseSha256: string | undefined;
+
+      if (priorOwned) {
+        if (priorOwned.postimageSha256 === currentSha) {
+          // Upgrading an untouched file we already own.
+          originCreatedByInstall = priorOwned.createdByInstall;
+          originPreimageSha256 = priorOwned.preimageSha256;
+          originMode = priorOwned.mode ?? originMode;
+          if (!originCreatedByInstall) {
+            if (!priorOwned.inverseId || currentBytes === null) {
+              conflicts.push({ relativePath: relPosix, reason: 'missing original inverse for owned file upgrade' });
+              continue;
+            }
+            const priorPatch = readPrivateInversePatch(
+              workspaceDir,
+              priorOwned.inverseId,
+              priorOwned.inverseSha256,
+              options.privateStateRoot
+            );
+            const originalBytes = applyInversePatch(currentBytes, priorPatch);
+            if (computeBytesSha256(originalBytes) !== priorOwned.preimageSha256) {
+              conflicts.push({ relativePath: relPosix, reason: 'original preimage verification failed during upgrade' });
+              continue;
+            }
+            const upgradedPatch = computeMinimalInversePatch(originalBytes, edit.intendedBytes);
+            newInverseId = makeInverseId(relPosix, edit.locator, postSha);
+            const saved = savePrivateInversePatch(workspaceDir, newInverseId, upgradedPatch, options.privateStateRoot);
+            newInverseSha256 = saved.inverseSha256;
+            if (priorOwned.inverseId !== newInverseId) {
+              oldInverseToDispose = priorOwned.inverseId;
+            }
+          } else {
+            // Originally absent file stays createdByInstall: true; removing v2 deletes it instead of restoring v1!
+            oldInverseToDispose = priorOwned.inverseId;
+          }
+        } else if (priorOwned.status === 'pending' && priorOwned.preimageSha256 === currentSha) {
+          originCreatedByInstall = priorOwned.createdByInstall;
+          originPreimageSha256 = priorOwned.preimageSha256;
+          originMode = priorOwned.mode ?? originMode;
+          if (!originCreatedByInstall && currentBytes !== null) {
+            const patch = computeMinimalInversePatch(currentBytes, edit.intendedBytes);
+            newInverseId = makeInverseId(relPosix, edit.locator, postSha);
+            const saved = savePrivateInversePatch(workspaceDir, newInverseId, patch, options.privateStateRoot);
+            newInverseSha256 = saved.inverseSha256;
+            if (priorOwned.inverseId && priorOwned.inverseId !== newInverseId) {
+              oldInverseToDispose = priorOwned.inverseId;
+            }
+          }
+        } else {
+          // User edited an owned file outside installer; refuse to silently overwrite ownership history.
+          conflicts.push({
+            relativePath: relPosix,
+            reason: 'owned file was modified outside installer; resolve or remove first'
+          });
+          continue;
+        }
+      } else if (currentBytes !== null) {
+        const patch = computeMinimalInversePatch(currentBytes, edit.intendedBytes);
+        newInverseId = makeInverseId(relPosix, edit.locator, postSha);
+        const saved = savePrivateInversePatch(workspaceDir, newInverseId, patch, options.privateStateRoot);
+        newInverseSha256 = saved.inverseSha256;
       }
 
       const pendingEntry: OwnedEntry = {
         installId,
-        relativePath: edit.relativePath,
+        relativePath: relPosix,
         locator: edit.locator,
-        preimageSha256: currentSha,
+        preimageSha256: originPreimageSha256,
         postimageSha256: postSha,
-        createdByInstall: currentBytes === null,
-        ...(inverseId ? { inverseId } : {}),
-        ...(mode !== undefined ? { mode } : {}),
+        createdByInstall: originCreatedByInstall,
+        ...(newInverseId ? { inverseId: newInverseId } : {}),
+        ...(newInverseSha256 ? { inverseSha256: newInverseSha256 } : {}),
+        ...(originMode !== undefined ? { mode: originMode } : {}),
         status: 'pending',
         updatedAt: new Date().toISOString()
       };
-      // Record pending inverse BEFORE replacement.
-      const withoutDup = existing.filter(e => !(e.relativePath === edit.relativePath && e.locator === edit.locator));
-      withoutDup.push(pendingEntry);
-      writeOwnedEntries(workspaceDir, withoutDup, options.privateStateRoot);
+
+      const prevEntries = [...existing];
+      const nextEntries = existing.filter(
+        (e) => !(normalizeManagedKey(e.relativePath) === normalizeManagedKey(relPosix) && e.locator === edit.locator)
+      );
+      nextEntries.push(pendingEntry);
+      writeOwnedEntries(workspaceDir, nextEntries, options.privateStateRoot);
 
       step += 1;
-      if (options.interruptAfterStep !== undefined && step === options.interruptAfterStep) {
-        throw new Error(`Simulated setup interruption at step ${step}`);
+      const shouldInterruptHere =
+        (options.interruptAfterStep !== undefined && step === options.interruptAfterStep) ||
+        (options.interruptOnFileIndex !== undefined && fileNum === options.interruptOnFileIndex);
+      if (
+        (options.interruptAfterStep !== undefined && step === options.interruptAfterStep && !options.interruptAt) ||
+        (shouldInterruptHere && options.interruptAt === 'before_replace')
+      ) {
+        throw new Error(`Simulated setup interruption at step ${step} (before_replace)`);
       }
 
-      // Stage same-directory write + atomic rename preserving mode.
+      // Stage same-directory write preserving mode.
       fs.mkdirSync(path.dirname(check.absPath), { recursive: true });
-      const tmp = `${check.absPath}.hsm-tmp-${process.pid}-${Date.now()}`;
-      fs.writeFileSync(tmp, edit.intendedBytes, mode !== undefined ? { mode } : undefined);
-      fs.renameSync(tmp, check.absPath);
+      const tmp = `${check.absPath}.hsm-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const writeMode = mode ?? edit.mode;
+      fs.writeFileSync(tmp, edit.intendedBytes, writeMode !== undefined ? { mode: writeMode } : undefined);
+
+      // Recheck preimage hash immediately before rename to prevent TOCTOU clobbering.
+      const liveCheck = checkContainedWorkspacePath(workspaceDir, relPosix, 'file');
+      let recheckSha: string | null = null;
+      if (!liveCheck.ok) {
+        fs.rmSync(tmp, { force: true });
+        writeOwnedEntries(workspaceDir, prevEntries, options.privateStateRoot);
+        if (newInverseId && (!priorOwned || priorOwned.inverseId !== newInverseId)) {
+          removePrivateInversePatch(workspaceDir, newInverseId, options.privateStateRoot);
+        }
+        conflicts.push({ relativePath: relPosix, reason: liveCheck.reason });
+        continue;
+      }
+      if (liveCheck.exists) {
+        const recheckSnap = readCurrentFileSnapshot(liveCheck.absPath);
+        if ('error' in recheckSnap) {
+          fs.rmSync(tmp, { force: true });
+          writeOwnedEntries(workspaceDir, prevEntries, options.privateStateRoot);
+          if (newInverseId && (!priorOwned || priorOwned.inverseId !== newInverseId)) {
+            removePrivateInversePatch(workspaceDir, newInverseId, options.privateStateRoot);
+          }
+          conflicts.push({ relativePath: relPosix, reason: recheckSnap.error });
+          continue;
+        }
+        recheckSha = recheckSnap.sha256;
+      }
+      if (recheckSha !== currentSha) {
+        fs.rmSync(tmp, { force: true });
+        writeOwnedEntries(workspaceDir, prevEntries, options.privateStateRoot);
+        if (newInverseId && (!priorOwned || priorOwned.inverseId !== newInverseId)) {
+          removePrivateInversePatch(workspaceDir, newInverseId, options.privateStateRoot);
+        }
+        conflicts.push({ relativePath: relPosix, reason: 'file changed concurrently immediately before replace' });
+        continue;
+      }
+
+      fs.renameSync(tmp, liveCheck.absPath);
+
+      if (shouldInterruptHere && options.interruptAt === 'after_replace') {
+        throw new Error(`Simulated setup interruption at step ${step} (after_replace)`);
+      }
 
       pendingEntry.status = 'committed';
       pendingEntry.updatedAt = new Date().toISOString();
-      writeOwnedEntries(workspaceDir, withoutDup, options.privateStateRoot);
+      writeOwnedEntries(workspaceDir, nextEntries, options.privateStateRoot);
       existing.length = 0;
-      existing.push(...withoutDup);
+      existing.push(...nextEntries);
+
+      if (shouldInterruptHere && options.interruptAt === 'before_inverse_dispose') {
+        throw new Error(`Simulated setup interruption at step ${step} (before_inverse_dispose)`);
+      }
+
+      if (oldInverseToDispose) {
+        removePrivateInversePatch(workspaceDir, oldInverseToDispose, options.privateStateRoot);
+      }
       applied.push(pendingEntry);
     }
 
     return { applied, conflicts };
-  };
-
-  return useLock ? withFileLock(lockPath, run) : run();
+  });
 }
 
 export function applyTransactionalRemove(
   workspaceDir: string,
-  options: { privateStateRoot?: string } = {}
+  options: { privateStateRoot?: string; interruptAt?: 'before_inverse_dispose' } = {}
 ): TransactionalRemoveResult {
-  const entries = readOwnedEntries(workspaceDir, options.privateStateRoot);
-  const restored: string[] = [];
-  const removed: string[] = [];
-  const conflicts: Array<{ relativePath: string; reason: string }> = [];
-  const remaining: OwnedEntry[] = [];
+  return withInstallLock(workspaceDir, options.privateStateRoot, () => {
+    const restored: string[] = [];
+    const removed: string[] = [];
+    const pending: string[] = [];
+    const conflicts: Array<{ relativePath: string; reason: string }> = [];
+    const errors: Array<{ relativePath: string; reason: string }> = [];
 
-  for (const entry of entries) {
-    const check = checkContainedWorkspacePath(workspaceDir, entry.relativePath, 'file');
-    if (!check.ok) {
-      conflicts.push({ relativePath: entry.relativePath, reason: check.reason });
-      remaining.push(entry);
-      continue;
-    }
-    if (!check.exists) {
-      if (entry.inverseId) removePrivatePreimage(workspaceDir, entry.inverseId, options.privateStateRoot);
-      continue;
-    }
-    const stat = fs.lstatSync(check.absPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
-      conflicts.push({ relativePath: entry.relativePath, reason: 'target is no longer a regular single-link file' });
-      remaining.push(entry);
-      continue;
-    }
-    const liveBytes = fs.readFileSync(check.absPath);
-    const liveSha = computeBytesSha256(liveBytes);
-
-    // Pending entry whose preimage still matches -> clean up pending record only.
-    if (entry.status === 'pending' && liveSha === entry.preimageSha256) {
-      if (entry.inverseId) removePrivatePreimage(workspaceDir, entry.inverseId, options.privateStateRoot);
-      continue;
+    let entries: OwnedEntry[];
+    try {
+      entries = readOwnedEntries(workspaceDir, options.privateStateRoot);
+    } catch (err) {
+      const msg = err instanceof OwnedStateError ? `[${err.code}] ${err.message}` : (err instanceof Error ? err.message : String(err));
+      errors.push({ relativePath: 'owned-entries.json', reason: msg });
+      return { restored, removed, pending, conflicts, errors };
     }
 
-    // Exact postimage match -> byte-exact rollback or deletion!
-    if (liveSha === entry.postimageSha256) {
-      if (entry.createdByInstall) {
-        fs.rmSync(check.absPath, { force: true });
-        removed.push(entry.relativePath);
-      } else if (entry.inverseId) {
-        const pre = readPrivatePreimage(workspaceDir, entry.inverseId, options.privateStateRoot);
-        if (!pre) {
-          conflicts.push({ relativePath: entry.relativePath, reason: 'missing private inverse preimage' });
-          remaining.push(entry);
+    const remaining: OwnedEntry[] = [];
+
+    for (const entry of entries) {
+      const check = checkContainedWorkspacePath(workspaceDir, entry.relativePath, 'file');
+      if (!check.ok) {
+        conflicts.push({ relativePath: entry.relativePath, reason: check.reason });
+        remaining.push(entry);
+        continue;
+      }
+      if (!check.exists) {
+        if (entry.inverseId) removePrivateInversePatch(workspaceDir, entry.inverseId, options.privateStateRoot);
+        if (entry.createdByInstall) {
+          pruneOwnedEmptyParents(workspaceDir, entry.relativePath);
+        }
+        continue;
+      }
+      const stat = fs.lstatSync(check.absPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+        conflicts.push({ relativePath: entry.relativePath, reason: 'target is no longer a regular single-link file' });
+        remaining.push(entry);
+        continue;
+      }
+      const liveBytes = fs.readFileSync(check.absPath);
+      const liveSha = computeBytesSha256(liveBytes);
+
+      // Pending entry interrupted before replace OR removing entry interrupted during inverse disposal.
+      if (entry.preimageSha256 !== null && liveSha === entry.preimageSha256) {
+        if (entry.status === 'pending' || entry.status === 'removing') {
+          if (entry.inverseId) removePrivateInversePatch(workspaceDir, entry.inverseId, options.privateStateRoot);
           continue;
         }
-        const tmp = `${check.absPath}.hsm-rm-${process.pid}-${Date.now()}`;
-        fs.writeFileSync(tmp, pre, entry.mode !== undefined ? { mode: entry.mode } : undefined);
-        fs.renameSync(tmp, check.absPath);
-        removePrivatePreimage(workspaceDir, entry.inverseId, options.privateStateRoot);
-        restored.push(entry.relativePath);
       }
-      continue;
+
+      // Exact postimage match -> byte-exact rollback via minimal inverse patch or deletion!
+      if (liveSha === entry.postimageSha256) {
+        if (entry.createdByInstall) {
+          entry.status = 'removing';
+          entry.updatedAt = new Date().toISOString();
+          writeOwnedEntries(workspaceDir, [...remaining, entry, ...entries.slice(entries.indexOf(entry) + 1)], options.privateStateRoot);
+          fs.rmSync(check.absPath, { force: true });
+          pruneOwnedEmptyParents(workspaceDir, entry.relativePath);
+          if (options.interruptAt === 'before_inverse_dispose') {
+            throw new Error('Simulated remove interruption (before_inverse_dispose)');
+          }
+          if (entry.inverseId) removePrivateInversePatch(workspaceDir, entry.inverseId, options.privateStateRoot);
+          removed.push(entry.relativePath);
+        } else if (entry.inverseId) {
+          let restoredBytes: Buffer;
+          try {
+            const patch = readPrivateInversePatch(
+              workspaceDir,
+              entry.inverseId,
+              entry.inverseSha256,
+              options.privateStateRoot
+            );
+            restoredBytes = applyInversePatch(liveBytes, patch);
+          } catch (err) {
+            conflicts.push({
+              relativePath: entry.relativePath,
+              reason: err instanceof Error ? err.message : 'missing or corrupt private inverse patch'
+            });
+            remaining.push(entry);
+            continue;
+          }
+          entry.status = 'removing';
+          entry.updatedAt = new Date().toISOString();
+          writeOwnedEntries(workspaceDir, [...remaining, entry, ...entries.slice(entries.indexOf(entry) + 1)], options.privateStateRoot);
+
+          const tmp = `${check.absPath}.hsm-rm-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          fs.writeFileSync(tmp, restoredBytes, entry.mode !== undefined ? { mode: entry.mode } : undefined);
+          // Recheck live postimage immediately before restoring.
+          const recheck = readCurrentFileSnapshot(check.absPath);
+          if ('error' in recheck || recheck.sha256 !== entry.postimageSha256) {
+            fs.rmSync(tmp, { force: true });
+            entry.status = 'committed';
+            conflicts.push({
+              relativePath: entry.relativePath,
+              reason: 'file changed concurrently during uninstall; user edits preserved'
+            });
+            remaining.push(entry);
+            continue;
+          }
+          fs.renameSync(tmp, check.absPath);
+          if (options.interruptAt === 'before_inverse_dispose') {
+            throw new Error('Simulated remove interruption (before_inverse_dispose)');
+          }
+          removePrivateInversePatch(workspaceDir, entry.inverseId, options.privateStateRoot);
+          restored.push(entry.relativePath);
+        } else {
+          conflicts.push({ relativePath: entry.relativePath, reason: 'missing private inverse patch reference' });
+          remaining.push(entry);
+        }
+        continue;
+      }
+
+      // User modified the file since install: NEVER clobber user edits; report conflict!
+      conflicts.push({
+        relativePath: entry.relativePath,
+        reason: 'file modified after install; user edits preserved (manual review required)'
+      });
+      if (entry.status === 'pending') pending.push(entry.relativePath);
+      remaining.push(entry);
     }
 
-    // User modified the file since install: NEVER clobber user edits; report conflict!
-    conflicts.push({
-      relativePath: entry.relativePath,
-      reason: 'file modified after install; user edits preserved (manual review required)'
-    });
-    remaining.push(entry);
-  }
-
-  writeOwnedEntries(workspaceDir, remaining, options.privateStateRoot);
-  return { restored, removed, conflicts };
+    writeOwnedEntries(workspaceDir, remaining, options.privateStateRoot);
+    return { restored, removed, pending, conflicts, errors };
+  });
 }
 
 // --- Core Warm Lifecycle Engine ---

@@ -94,9 +94,10 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
     initRepo(allDir);
     expect((await new OneShotSetupEngine(allDir).executeSetup({ all: true })).success).toBe(true);
     const managedAll = readManagedFiles(allDir);
-    for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.codex/hooks.json', '.claude.json']) {
+    for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.claude.json']) {
       expect(managedAll.createdFiles.has(rel)).toBe(true);
     }
+    expect(fs.existsSync(path.join(allDir, '.codex', 'hooks.json'))).toBe(false);
     const allRemove = removeInjection(allDir);
     expect(allRemove.errors).toEqual([]);
     expect(git(allDir, ['status', '--porcelain', '--untracked-files=all'])).toBe('');
@@ -146,7 +147,7 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
     expect((await new OneShotSetupEngine(detectedDir).executeSetup()).success).toBe(true);
     expect(fs.existsSync(path.join(detectedDir, '.cursor', 'mcp.json'))).toBe(true);
     expect(fs.existsSync(path.join(detectedDir, '.vscode', 'mcp.json'))).toBe(true);
-    expect(fs.existsSync(path.join(detectedDir, '.codex', 'hooks.json'))).toBe(true);
+    expect(fs.existsSync(path.join(detectedDir, '.codex', 'hooks.json'))).toBe(false);
     expect(fs.existsSync(path.join(detectedDir, '.github', 'copilot-instructions.md'))).toBe(true);
     expect(fs.existsSync(path.join(detectedDir, 'CLAUDE.md'))).toBe(false);
 
@@ -169,7 +170,7 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
       encoding: 'utf8'
     });
     expect(ok.status).toBe(0);
-    expect(fs.existsSync(path.join(cliDir, '.codex', 'hooks.json'))).toBe(true);
+    expect(fs.existsSync(path.join(cliDir, '.codex', 'hooks.json'))).toBe(false);
     expect(fs.existsSync(path.join(cliDir, '.agents', 'skills', 'hypersabmemory', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(cliDir, '.cursor'))).toBe(false);
   }, 45_000);
@@ -200,7 +201,7 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
     expect(stableAgents).not.toContain('hypersabmemory@1.5.0');
   });
 
-  it('Fix 5: generates Windows-safe node -e .codex/hooks.json, merges idempotently, and cleans up on remove', () => {
+  it('Fix 5: retires owned legacy cold node -e .codex/hooks.json entries while preserving user hooks and emits zero new cold hooks', () => {
     const dir = tmpDir('hm-codex-hooks-');
     fs.mkdirSync(path.join(dir, '.codex'), { recursive: true });
     const hooksPath = path.join(dir, '.codex', 'hooks.json');
@@ -209,7 +210,10 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
       JSON.stringify(
         {
           hooks: {
-            SessionStart: [{ matcher: 'custom', hooks: [{ type: 'command', command: 'echo user-hook' }] }]
+            SessionStart: [
+              { matcher: 'custom', hooks: [{ type: 'command', command: 'echo user-hook' }] },
+              { matcher: '*', hooks: [{ type: 'command', command: buildCodexHookCommand('1.6.0-preview.2') }] }
+            ]
           }
         },
         null,
@@ -225,17 +229,8 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
     const parsed = JSON.parse(fs.readFileSync(hooksPath, 'utf8')) as {
       hooks: { SessionStart: Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }> };
     };
-    expect(parsed.hooks.SessionStart).toHaveLength(2);
-    const hmHook = parsed.hooks.SessionStart[1].hooks[0].command;
-    expect(hmHook).toBe(buildCodexHookCommand('1.6.0-preview.2'));
-    expect(hmHook.startsWith('node -e ')).toBe(true);
-    expect(hmHook).toContain('hypersabmemory@1.6.0-preview.2');
-    expect(hmHook).not.toMatch(/python3|\$\(|case |esac/);
-
-    // Verify the node -e snippet is valid JS and exits 0 quickly when .hypersabmemory is absent
-    const inlineCode = hmHook.slice('node -e "'.length, -1);
-    const probe = spawnSync(process.execPath, ['-e', inlineCode], { cwd: dir, encoding: 'utf8', timeout: 5000 });
-    expect(probe.status).toBe(0);
+    expect(parsed.hooks.SessionStart).toHaveLength(1);
+    expect(parsed.hooks.SessionStart[0].hooks[0].command).toBe('echo user-hook');
 
     removeInjection(dir);
     const afterRemove = JSON.parse(fs.readFileSync(hooksPath, 'utf8')) as {
@@ -267,15 +262,13 @@ describe('HyperSABMemory 1.6.0-preview.2 dogfooding fixes', () => {
     for (const rel of [
       'AGENTS.md',
       path.join('.cursor', 'rules', 'hypersabmemory.mdc'),
-      path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md'),
-      path.join('.codex', 'hooks.json')
+      path.join('.agents', 'skills', 'hypersabmemory', 'SKILL.md')
     ]) {
       const text = fs.readFileSync(path.join(dir, rel), 'utf8');
       expect(text).toMatch(/^[\x00-\x7F]*$/);
       expect(text).not.toContain('Initialized HyperSABMemory');
-      if (rel !== path.join('.codex', 'hooks.json')) {
-        expect(text).toContain(expectedCli);
-      }
+      expect(text).not.toContain('Auto-injected Context Block');
+      expect(text).toContain(expectedCli);
     }
   }, 30_000);
 });

@@ -1,8 +1,8 @@
 /**
  * HyperSABMemory — One-Shot Setup Engine
- * Configures the complete HyperSABMemory ecosystem (IDE adapters + temporal memory store +
- * structural knowledge graph + minimal-change rules + 3-5m auto-commits)
- * in a single command for instant deployment across any codebase.
+ * Configures the HyperSABMemory ecosystem using transactional reversible config edits,
+ * zero-tax defaults (no cold Node -> npx SessionStart hooks, no unsolicited memory snapshot headers),
+ * and honest target reporting (never claiming inert targets as configured).
  */
 
 import { execFile } from 'child_process';
@@ -14,10 +14,11 @@ import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { seedWorkspace, writeGenesisRecord } from '../memory/seeding.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
+import { applyTransactionalInstall, type ConfigEdit } from '../hooks/relayLifecycle.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
 import { McpAccessEngine, type McpHost } from '../harness/mcpAccess.js';
 import { canonicalPath, isPathContained, resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
-import { recordManagedFiles } from '../harness/managedFiles.js';
+import { computeBytesSha256, recordManagedFiles } from '../harness/managedFiles.js';
 import { mcpHostsForTargets, resolveSetupTargets, type SetupTarget } from '../harness/setupTargets.js';
 import { formatCliInvocation } from '../version.js';
 import { withFileLock } from '../memory/fileLock.js';
@@ -84,6 +85,8 @@ export interface SetupOutcome {
   mcpOnly?: boolean;
   wiredHosts?: McpHost[];
   selectedTargets?: SetupTarget[];
+  unsupportedTargets?: SetupTarget[];
+  conflicts?: Array<{ relativePath: string; reason: string }>;
   genesisHash?: string;
   error?: string;
 }
@@ -92,8 +95,12 @@ export interface ExecuteSetupOptions {
   checkpoint?: boolean;
   injectTracked?: boolean;
   mcpOnly?: boolean;
+  /** Opt in to injecting a non-authoritative context block snapshot into rule files (off in zero-tax default). */
+  injectContextSnapshot?: boolean;
   targets?: string | SetupTarget[];
   all?: boolean;
+  /** Override private local inverse state root (for isolated tests). */
+  privateStateRoot?: string;
 }
 
 export class OneShotSetupEngine {
@@ -104,7 +111,7 @@ export class OneShotSetupEngine {
   }
 
   /**
-   * Executes the full one-shot setup sequence.
+   * Executes the full one-shot setup sequence using transactional reversible installation.
    */
   public async executeSetup(options: ExecuteSetupOptions = {}): Promise<SetupOutcome> {
     let createdFiles: string[] = [];
@@ -125,31 +132,69 @@ export class OneShotSetupEngine {
         all: options.all
       });
       const mcpHosts = mcpHostsForTargets(resolved.targets);
-
-      const access = new McpAccessEngine(this.targetDir);
-      const connected = access.connect({ hosts: mcpHosts });
-      createdFiles = createdFiles.concat(connected.written);
-
-      // 0. Cold-start bootstrap: seed first-boot facts before the engine loads the store.
-      const seedResult = await seedWorkspace(this.targetDir);
-
       const mcpOnly = options.mcpOnly === true;
 
-      // 1. Sync selected/detected IDE adapters (preserving Git-tracked instruction files unless explicitly opted in)
-      const memory = new TemporalMemoryEngine(this.targetDir);
-      const adapterResult = mcpOnly
-        ? { createdFiles: [] as string[], skippedTrackedFiles: [] as string[] }
-        : new UniversalAdaptersEngine(this.targetDir).syncAllAdapters({
-            contextBlock: memory.getContextBlock(),
+      // 1. Plan MCP config edits (span-preserving JSON/JSONC, rejecting duplicate keys/invalid UTF-8).
+      const access = new McpAccessEngine(this.targetDir);
+      const plannedMcp = access.planConfigs({ hosts: mcpHosts });
+      const edits: ConfigEdit[] = plannedMcp.configs.map((cfg) => ({
+        relativePath: cfg.rel,
+        locator: `hypersabmemory.mcp.${cfg.host}`,
+        expectedPreimageSha256: cfg.original ? computeBytesSha256(cfg.original) : null,
+        intendedBytes: Buffer.from(cfg.content, 'utf-8'),
+        ...(cfg.mode !== undefined ? { mode: cfg.mode } : {})
+      }));
+
+      // 2. Plan zero-tax adapter edits (NO cold Node -> npx hooks, NO unsolicited context header snapshot).
+      const adapters = new UniversalAdaptersEngine(this.targetDir);
+      let adapterPlan = mcpOnly
+        ? {
+            edits: [] as ConfigEdit[],
+            configuredTargets: [] as SetupTarget[],
+            unsupportedTargets: Array.from(resolved.targets).filter((t) => t === 'gemini-cli' || t === 'opencode'),
+            skippedTrackedFiles: [] as string[]
+          }
+        : adapters.planAdapterEdits({
+            ...(options.injectContextSnapshot === true
+              ? { contextBlock: new TemporalMemoryEngine(this.targetDir).getContextBlock() }
+              : {}),
             preserveTrackedFiles: options.injectTracked !== true,
             ...(options.targets !== undefined ? { targets: options.targets } : {}),
             ...(options.all === true ? { all: true } : {})
           });
-      createdFiles = createdFiles.concat(adapterResult.createdFiles);
 
+      edits.push(...adapterPlan.edits);
+
+      // 3. Apply all edits transactionally with shared lock, minimal authenticated inverses, and preimage rechecks.
+      const tx = applyTransactionalInstall(this.targetDir, edits, {
+        privateStateRoot: options.privateStateRoot
+      });
+
+      const appliedPaths = tx.applied.map((e) => path.resolve(this.targetDir, e.relativePath));
+      createdFiles = createdFiles.concat(appliedPaths);
+
+      if (tx.conflicts.length > 0) {
+        return {
+          success: false,
+          createdFiles,
+          skippedTrackedFiles: adapterPlan.skippedTrackedFiles,
+          ...(mcpOnly ? { mcpOnly: true } : {}),
+          unsupportedTargets: adapterPlan.unsupportedTargets,
+          conflicts: tx.conflicts,
+          error: `Setup encountered ${tx.conflicts.length} conflict(s): ${tx.conflicts.map((c) => `${c.relativePath} (${c.reason})`).join('; ')}`
+        };
+      }
+
+      // 4. Cold-start bootstrap: seed first-boot facts after config safety checks succeed.
+      const seedResult = await seedWorkspace(this.targetDir);
+      const memory = new TemporalMemoryEngine(this.targetDir);
+
+      // Keep legacy managed_files.json accurate for existing diagnostics while clean remove deletes it.
+      const appliedCreated = tx.applied.filter((e) => e.createdByInstall).map((e) => e.relativePath);
+      const appliedModified = tx.applied.filter((e) => !e.createdByInstall).map((e) => e.relativePath);
       recordManagedFiles(
         this.targetDir,
-        { created: connected.newlyCreated, modified: connected.modified },
+        { created: appliedCreated, modified: appliedModified },
         { createStoreDir: true }
       );
 
@@ -170,13 +215,24 @@ export class OneShotSetupEngine {
         }
       }
 
+      // Report ONLY targets that actually have configured files written or wired (never inert gemini-cli / opencode).
+      const configuredSet = new Set<SetupTarget>();
+      if (plannedMcp.hosts.length > 0) configuredSet.add('mcp');
+      for (const h of plannedMcp.hosts) {
+        if (h === 'cursor' || h === 'vscode' || h === 'claude') configuredSet.add(h);
+      }
+      for (const t of adapterPlan.configuredTargets) {
+        configuredSet.add(t);
+      }
+
       return {
         success: true,
         createdFiles,
-        skippedTrackedFiles: adapterResult.skippedTrackedFiles,
+        skippedTrackedFiles: adapterPlan.skippedTrackedFiles,
         ...(mcpOnly ? { mcpOnly: true } : {}),
-        wiredHosts: connected.hosts ?? mcpHosts,
-        selectedTargets: Array.from(resolved.targets),
+        wiredHosts: plannedMcp.hosts,
+        selectedTargets: Array.from(configuredSet),
+        ...(adapterPlan.unsupportedTargets.length > 0 ? { unsupportedTargets: adapterPlan.unsupportedTargets } : {}),
         ...(genesisHash ? { genesisHash } : {})
       };
     } catch (err) {
@@ -225,6 +281,13 @@ export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = 
       console.log(picocolors.green(`[OK] Configured targets: ${outcome.selectedTargets.join(', ')}.`));
     } else {
       console.log(picocolors.green('[OK] Minimal-change rules installed.'));
+    }
+    if (outcome.unsupportedTargets && outcome.unsupportedTargets.length > 0) {
+      console.log(
+        picocolors.yellow(
+          `[i] Detected but not configured (no native writer wired yet): ${outcome.unsupportedTargets.join(', ')}.`
+        )
+      );
     }
     if (outcome.skippedTrackedFiles && outcome.skippedTrackedFiles.length > 0) {
       console.log(
