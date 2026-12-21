@@ -14,7 +14,12 @@ import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { seedWorkspace, writeGenesisRecord } from '../memory/seeding.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
-import { applyTransactionalInstall, type ConfigEdit } from '../hooks/relayLifecycle.js';
+import {
+  applyTransactionalInstall,
+  createCodexAdapter,
+  provisionHostChannelSecret,
+  type ConfigEdit
+} from '../hooks/relayLifecycle.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
 import { McpAccessEngine, MCP_TOOL_FLOW, type McpHost } from '../harness/mcpAccess.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
@@ -110,6 +115,10 @@ export interface ExecuteSetupOptions {
   mcpOnly?: boolean;
   /** True zero-tax mode: skips generating static rule files (e.g. 540-token AGENTS.md) and reports schema overhead transparently. */
   zeroTax?: boolean;
+  /** Opt in to wiring warm nested Codex mcp_tool lifecycle hooks + private non-model-visible channel secret. */
+  nativeHooks?: boolean;
+  /** Optional channel ID for --native-hooks (default: 'default'). */
+  hookChannelId?: string;
   /** Opt in to injecting a non-authoritative context block snapshot into rule files (off in zero-tax default). */
   injectContextSnapshot?: boolean;
   targets?: string | SetupTarget[];
@@ -186,6 +195,24 @@ export class OneShotSetupEngine {
 
       edits.push(...adapterPlan.edits);
 
+      // 2b. Opt-in warm native lifecycle hooks (--native-hooks): emits nested mcp_tool Codex hooks
+      // (zero cold CLI command hooks!) and provisions private 0o600 channel secret outside the repo.
+      let nativeHooksWired = false;
+      if (options.nativeHooks === true) {
+        const codexAdapter = createCodexAdapter();
+        const codexProfile = codexAdapter.detect(this.targetDir);
+        if (codexProfile) {
+          const channelId = options.hookChannelId?.trim() || 'default';
+          provisionHostChannelSecret(this.targetDir, channelId, options.privateStateRoot);
+          const hookEdits = codexAdapter.plan(codexProfile, [], {
+            workspaceDir: this.targetDir,
+            channelId
+          });
+          edits.push(...hookEdits);
+          nativeHooksWired = true;
+        }
+      }
+
       // 3. Apply all edits transactionally with shared lock, minimal authenticated inverses, and preimage rechecks.
       const tx = applyTransactionalInstall(this.targetDir, edits, {
         privateStateRoot: options.privateStateRoot
@@ -253,15 +280,16 @@ export class OneShotSetupEngine {
         .filter((e) => e.locator.startsWith('hypersabmemory.rule.'))
         .reduce((sum, e) => sum + TokenCompressor.estimateTokens(e.intendedBytes.toString('utf-8')), 0);
       const hasMcp = plannedMcp.hosts.length > 0;
+      const mcpToolCount = hasMcp ? MCP_TOOL_FLOW.length + 1 : 0; // +1 warm hypersabmemory_lifecycle_event
       const overhead: SetupOverheadReport = {
         staticRuleTokens,
         staticRuleFiles,
-        mcpToolCount: hasMcp ? MCP_TOOL_FLOW.length : 0,
+        mcpToolCount,
         estimatedMcpSchemaTokens: hasMcp ? ESTIMATED_MCP_SCHEMA_TOKENS : 0,
         coldHooksInstalled: 0,
         zeroTaxMode: zeroTax,
         notes: hasMcp
-          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${MCP_TOOL_FLOW.length} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).`
+          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${mcpToolCount} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).${nativeHooksWired ? ' Warm mcp_tool Codex lifecycle hooks wired.' : ''}`
           : `0 cold hooks; ${staticRuleTokens} est. static rule tokens; 0 MCP tools wired.`
       };
 

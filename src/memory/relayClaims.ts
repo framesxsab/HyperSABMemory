@@ -97,8 +97,17 @@ export type AcquireClaimResult =
       elapsedMs: number;
     }
   | {
+      status: 'acquired_over_budget';
+      committed: true;
+      overBudget: true;
+      claims: ClaimRecord[];
+      warnings: string[];
+      elapsedMs: number;
+    }
+  | {
       status: 'conflict' | 'deferred' | 'unavailable';
       reason: string;
+      committed?: false;
       conflictingPath?: string;
       holderOwner?: string;
       holderWorktree?: string;
@@ -449,26 +458,40 @@ export class RelayClaimsStore {
   private runWithBudget<T>(
     fn: (db: Database.Database) => T,
     mutating = false
-  ): { ok: true; value: T; elapsedMs: number } | { ok: false; reason: string; overBudget?: boolean; reconcileRequired?: boolean; elapsedMs: number } {
+  ):
+    | { ok: true; value: T; overBudget: boolean; elapsedMs: number }
+    | { ok: false; reason: string; overBudget?: boolean; reconcileRequired?: boolean; elapsedMs: number } {
     const started = performance.now();
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0 && performance.now() - started >= this.budgetMs) {
-        return { ok: false, reason: `coordination budget exhausted (${this.budgetMs} ms)`, overBudget: true, elapsedMs: performance.now() - started };
+      if (performance.now() - started >= this.budgetMs) {
+        return { ok: false, reason: `coordination budget exhausted before transaction (${this.budgetMs} ms)`, overBudget: true, elapsedMs: performance.now() - started };
       }
       try {
         const db = this.ensureOpen();
+        // Re-check budget AFTER lazy open and BEFORE entering BEGIN IMMEDIATE so an expired budget never commits!
+        if (performance.now() - started >= this.budgetMs) {
+          return {
+            ok: false,
+            reason: `coordination budget exhausted before commit (${(performance.now() - started).toFixed(2)} ms >= ${this.budgetMs} ms)`,
+            overBudget: true,
+            elapsedMs: performance.now() - started
+          };
+        }
         const value = fn(db);
         const elapsedMs = performance.now() - started;
         if (elapsedMs > this.budgetMs) {
+          if (mutating) {
+            // Never claim 'deferred' after a mutating transaction may have already committed!
+            return { ok: true, value, overBudget: true, elapsedMs };
+          }
           return {
             ok: false,
             reason: `coordination deadline exceeded (${elapsedMs.toFixed(2)} ms > ${this.budgetMs} ms)`,
             overBudget: true,
-            ...(mutating ? { reconcileRequired: true } : {}),
             elapsedMs
           };
         }
-        return { ok: true, value, elapsedMs };
+        return { ok: true, value, overBudget: false, elapsedMs };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const code = (err as { code?: string })?.code ?? '';
@@ -645,9 +668,20 @@ export class RelayClaimsStore {
     if (!res.ok) {
       return {
         status: res.overBudget ? 'deferred' : 'unavailable',
+        committed: false,
         reason: res.reason,
         ...(res.overBudget ? { overBudget: true } : {}),
         ...(res.reconcileRequired ? { reconcileRequired: true } : {}),
+        elapsedMs: res.elapsedMs
+      };
+    }
+    if (res.overBudget && res.value.status === 'acquired') {
+      return {
+        status: 'acquired_over_budget',
+        committed: true,
+        overBudget: true,
+        claims: res.value.claims,
+        warnings: res.value.warnings,
         elapsedMs: res.elapsedMs
       };
     }

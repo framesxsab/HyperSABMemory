@@ -15,6 +15,8 @@ import { promisify } from 'util';
 import { FileWatcherHook } from '../hooks/fileWatcher.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { createCodexAdapter, readHostChannelSecret, RelayLifecycleEngine } from '../hooks/relayLifecycle.js';
+import { appendPersistedTaskTrace } from '../harness/relay.js';
+import { TaskLedger } from '../memory/taskLedger.js';
 import { HyperSABMemoryMcpServer } from '../mcp/server.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
@@ -80,6 +82,7 @@ program
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .option('--mcp-only', 'Wire MCP configs and local store without creating IDE instruction/rule files', false)
   .option('--zero-tax', 'Zero-tax setup: skip static rule files (AGENTS.md) and report static/schema token overhead transparently', false)
+  .option('--native-hooks', 'Opt in to wiring warm nested Codex mcp_tool lifecycle hooks + private channel secret', false)
   .option('--targets <csv>', 'Comma-separated targets to configure (mcp,agents,cursor,vscode,claude,windsurf,copilot,codex,antigravity,cline)')
   .option('--all', 'Configure all supported IDE adapters and MCP hosts', false)
   .action(async (options) => {
@@ -90,6 +93,7 @@ program
       injectTracked: options.injectTracked === true,
       mcpOnly: options.mcpOnly === true,
       zeroTax: options.zeroTax === true,
+      nativeHooks: options.nativeHooks === true,
       ...(options.targets !== undefined ? { targets: String(options.targets) } : {}),
       all: options.all === true
     });
@@ -546,7 +550,7 @@ program
 
 program
   .command('hook-event')
-  .description('Authenticated non-model-visible local host lifecycle channel (Codex local hooks)')
+  .description('Diagnostic-only authenticated local host lifecycle receiver (never emitted in mcp_tool plan())')
   .requiredOption('--host <host>', 'Host surface (codex)')
   .option('--hsm-hook-channel <channel>', 'Session-bound private channel identifier', 'default')
   .action(async (options) => {
@@ -563,22 +567,43 @@ program
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     const rawText = Buffer.concat(chunks).toString('utf8').trim();
-    let payload: unknown = {};
+    let payload: Record<string, unknown> = {};
     if (rawText) {
       try {
-        payload = JSON.parse(rawText);
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
       } catch {
         process.stdout.write('{}\n');
         return;
       }
     }
+    const ledgerProvider = (dir: string) => new TaskLedger(dir);
+    let taskId: string | undefined = typeof payload.taskId === 'string' && payload.taskId.trim()
+      ? payload.taskId.trim()
+      : undefined;
+    if (!taskId) {
+      try {
+        const active = ledgerProvider(workspaceDir).list().filter((t) => t.state !== 'reported_complete');
+        if (active.length === 1) taskId = active[0].id;
+      } catch {
+        // No task ledger present
+      }
+    }
     const adapter = createCodexAdapter();
-    const engine = new RelayLifecycleEngine();
+    const engine = new RelayLifecycleEngine({
+      ledgerProvider,
+      persistRejections: true,
+      traceWriter: appendPersistedTaskTrace
+    });
+    engine.hydrateState(workspaceDir);
     const binding = {
       workspaceDir,
       canonicalRoot: workspaceDir,
       sessionId: channelId,
       actor: 'codex-host',
+      ...(taskId ? { taskId } : {}),
       trust: channelToken ? ('host_isolated' as const) : ('untrusted' as const),
       ...(channelToken ? { channelToken } : {})
     };

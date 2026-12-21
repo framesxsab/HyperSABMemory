@@ -7,10 +7,12 @@ import {
   applyTransactionalInstall,
   applyTransactionalRemove,
   buildHarnessAdapters,
+  computeApplyPatchPostimagesInMemory,
   computeExecutionQuarantineDigest,
   createClaudeCodeAdapter,
   createCodexAdapter,
   createGeminiCliAdapter,
+  LIFECYCLE_MCP_TOOL_NAME,
   provisionHostChannelSecret,
   readHostChannelSecret,
   redactDiagnosticCode,
@@ -18,6 +20,10 @@ import {
   UnsupportedHostLifecycleError,
   type SessionBinding
 } from '../src/hooks/relayLifecycle.js';
+import { OneShotSetupEngine } from '../src/cli/oneShotSetup.js';
+import { appendPersistedTaskTrace } from '../src/harness/relay.js';
+import { DashboardServer } from '../src/server/dashboardServer.js';
+import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { readOwnedEntries } from '../src/harness/managedFiles.js';
 
@@ -409,13 +415,25 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(() => codex.plan(profile, [], { workspaceDir: ws, localBinPath: '/home/u/.npm/_npx/abc/cli.js' })).toThrow(/_npx/);
 
     const edits = codex.plan(profile, [], { workspaceDir: ws, localBinPath: '/usr/local/bin/hypersabmemory', pluginVersion: '1.7.0', channelId: 'sess-1' });
-    // Documented nested Codex hook schema (matcher + hooks[{ type: 'command', command }])
+    // Documented nested warm Codex mcp_tool schema:
+    // - NEVER emits a cold CLI command hook
+    // - tool matcher ONLY on PreToolUse / PostToolUse (never on SessionStart / PreCompact / PostCompact)
+    // - includes PostCompact!
     const plannedObj = JSON.parse(edits[0].intendedBytes.toString('utf8').replace(/^\uFEFF/, '')) as {
-      hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+      hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; server: string; tool: string; command?: string }> }>>;
     };
-    expect(plannedObj.hooks.PreToolUse[0].matcher).toBeTruthy();
-    expect(plannedObj.hooks.PreToolUse[0].hooks[0].type).toBe('command');
-    expect(plannedObj.hooks.PreToolUse[0].hooks[0].command).toContain('hook-event --host codex');
+    expect(plannedObj.hooks.PreToolUse[0].matcher).toBe('Bash|apply_patch|Edit|Write');
+    expect(plannedObj.hooks.PostToolUse[0].matcher).toBe('Bash|apply_patch|Edit|Write');
+    expect(plannedObj.hooks.PreCompact[0].matcher).toBeUndefined();
+    expect(plannedObj.hooks.PostCompact[0].matcher).toBeUndefined();
+    expect(plannedObj.hooks.SessionStart[0].matcher).toBeUndefined();
+    for (const evName of ['PreToolUse', 'PostToolUse', 'PreCompact', 'PostCompact', 'SessionStart']) {
+      const h = plannedObj.hooks[evName][0].hooks[0];
+      expect(h.type).toBe('mcp_tool');
+      expect(h.server).toBe('hypersabmemory');
+      expect(h.tool).toBe(LIFECYCLE_MCP_TOOL_NAME);
+      expect(h.command).toBeUndefined();
+    }
 
     expect(() => applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot, interruptAfterStep: 1 })).toThrow(/interruption/);
     expect(fs.readFileSync(hooksPath)).toEqual(originalBytes);
@@ -560,4 +578,121 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(durations[Math.floor(durations.length * 0.95)]).toBeLessThanOrEqual(20);
     expect(durations[durations.length - 1]).toBeLessThanOrEqual(20);
   });
+
+  it('wires end-to-end warm MCP lifecycle: native apply_patch in-memory postimage denial, PreCompact->PostCompact reload, persisted /api/tasks/traces, and opt-in --native-hooks setup', async () => {
+    const ws = makeTmp('hm-e2e-warm-');
+    const stateRoot = makeTmp('hm-e2e-state-');
+    fs.mkdirSync(path.join(ws, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    const targetFile = path.join(ws, 'src', 'app.js');
+    fs.writeFileSync(targetFile, 'exports.val = 1;\n', 'utf8');
+
+    // 1. Default setup creates ZERO .codex/hooks.json; opt-in --native-hooks wires nested mcp_tool + private secret.
+    const defaultRes = await new OneShotSetupEngine(ws).executeSetup({ privateStateRoot: stateRoot, zeroTax: true });
+    expect(defaultRes.success).toBe(true);
+    expect(fs.existsSync(path.join(ws, '.codex', 'hooks.json'))).toBe(false);
+
+    const optInRes = await new OneShotSetupEngine(ws).executeSetup({ privateStateRoot: stateRoot, zeroTax: true, nativeHooks: true, hookChannelId: 'chan-e2e' });
+    expect(optInRes.success).toBe(true);
+    expect(fs.existsSync(path.join(ws, '.codex', 'hooks.json'))).toBe(true);
+    const token = readHostChannelSecret(ws, 'chan-e2e', stateRoot)!;
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+    const hooksObj = JSON.parse(fs.readFileSync(path.join(ws, '.codex', 'hooks.json'), 'utf8')) as {
+      hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; tool: string }> }>>;
+    };
+    expect(hooksObj.hooks.PreToolUse[0].hooks[0]).toMatchObject({ type: 'mcp_tool', tool: LIFECYCLE_MCP_TOOL_NAME });
+    expect(hooksObj.hooks.PostCompact[0].matcher).toBeUndefined();
+
+    // 2. Native apply_patch in-memory hunk hashing produces real preimage/postimage WITHOUT touching disk!
+    const patch = '*** Begin Patch\n*** Update File: src/app.js\n@@\n-exports.val = 1;\n+exports.val = 999;\n*** End Patch\n';
+    const computed = computeApplyPatchPostimagesInMemory(ws, patch);
+    expect(computed.preimageSha256ByPath['src/app.js']).toBe(sha256('exports.val = 1;\n'));
+    expect(computed.candidatePostimageByPath['src/app.js']).toBe(sha256('exports.val = 999;\n'));
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe('exports.val = 1;\n');
+
+    // 3. Real warm MCP server lifecycle: PostToolUse failure -> PreToolUse native apply_patch denial -> PreCompact -> PostCompact reload -> /api/tasks/traces!
+    const ledger = new TaskLedger(ws);
+    const task = ledger.createAndClaim({
+      goal: 'Warm MCP lifecycle E2E',
+      acceptanceCriteria: ['Denies exact replay and persists traces'],
+      sourceRefs: ['src/app.js'],
+      agentId: 'codex-host'
+    });
+    const mcp = new HyperSABMemoryMcpServer(ws, { privateStateRoot: stateRoot });
+    const binding: SessionBinding = {
+      workspaceDir: ws,
+      canonicalRoot: ws,
+      sessionId: 'chan-e2e',
+      actor: 'codex-host',
+      taskId: task.id,
+      trust: 'host_isolated',
+      channelToken: token
+    };
+    mcp.bindLifecycleSession(binding);
+    const codex = createCodexAdapter();
+
+    const postEv = codex.decode({
+      hook_event_name: 'PostToolUse',
+      eventId: 'ev-e2e-fail',
+      tool_name: 'apply_patch',
+      tool_input: { patch },
+      runnerArgv: ['node', '--test'],
+      checkId: 'chk-e2e',
+      resultKind: 'fail',
+      diagnosticCode: 'E_BAD_VAL'
+    }, binding)!;
+    mcp.handleAuthenticatedHostEvent(postEv, { channelToken: token });
+
+    // PreToolUse with SAME native apply_patch (no synthetic candidatePostimageByPath!) MUST DENY!
+    const preEv = codex.decode({
+      hook_event_name: 'PreToolUse',
+      eventId: 'ev-e2e-replay',
+      tool_name: 'apply_patch',
+      tool_input: { patch },
+      runnerArgv: ['node', '--test'],
+      checkId: 'chk-e2e'
+    }, binding)!;
+    const preOutcome = mcp.handleAuthenticatedHostEvent(preEv, { channelToken: token });
+    expect(preOutcome.kind).toBe('deny');
+    const encodedDeny = codex.encode(preOutcome, 'before');
+    expect((encodedDeny.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
+    expect((encodedDeny.hookSpecificOutput as Record<string, unknown>).hookEventName).toBe('PreToolUse');
+
+    // PreCompact -> PostCompact reload
+    mcp.handleAuthenticatedHostEvent({ eventId: 'ev-e2e-compact', kind: 'compact', sessionId: 'chan-e2e', actor: 'codex-host', compactionEpoch: 1, seq: 1 }, { channelToken: token });
+    const reload = mcp.handleAuthenticatedHostEvent({ eventId: 'ev-e2e-resume', kind: 'resume', sessionId: 'chan-e2e', actor: 'codex-host' }, { channelToken: token });
+    expect(reload.kind).toBe('context');
+
+    // /api/tasks/traces serves REAL persisted lifecycle events written automatically by production engine!
+    const dash = new DashboardServer(0, ws);
+    await dash.start();
+    try {
+      const port = ((dash as any).server.address() as { port: number }).port;
+      const resp = await fetch(`http://127.0.0.1:${port}/api/tasks/traces`);
+      const body = await resp.json() as {
+        historyStatus: string;
+        traces: Array<{ attempts: Array<{ action: string; outcome: string }>; proofReceipts: Array<unknown>; gaps: string[] }>;
+      };
+      expect(body.historyStatus).toBe('ok');
+      expect(body.traces[0].attempts.some((a) => a.action === 'before:quarantine_deny' && a.outcome === 'blocked')).toBe(true);
+      expect(body.traces[0].proofReceipts.length).toBeGreaterThanOrEqual(3);
+      expect(body.traces[0].gaps).toEqual([]);
+    } finally {
+      await dash.stop();
+    }
+
+    // Real recordObservedCheckpoint commits cleanly through TaskLedger
+    const cpEngine = new RelayLifecycleEngine({
+      ledgerProvider: (dir) => new TaskLedger(dir),
+      privateStateRoot: stateRoot,
+      traceWriter: appendPersistedTaskTrace
+    });
+    const cpRes = cpEngine.recordObservedCheckpoint(ws, binding, {
+      taskId: task.id,
+      summary: 'Observed via lifecycle engine',
+      nextAction: 'Verify fix'
+    });
+    expect(cpRes.status).toBe('committed');
+    expect(ledger.get(task.id).summary).toBe('Observed via lifecycle engine');
+  }, 20_000);
 });

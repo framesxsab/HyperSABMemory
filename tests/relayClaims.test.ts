@@ -352,4 +352,67 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
     expect(id).not.toBeNull();
     expect(id!.repoId).toMatch(/^[a-f0-9]{24}$/);
   }, 20_000);
+
+  it('reports acquired_over_budget honestly when commit succeeds past 15 ms and defers without committing when budget expires before BEGIN IMMEDIATE', () => {
+    const stateRoot = makeTmp('hm-claims-budget-state-');
+    const ws = makeTmp('hm-claims-budget-ws-');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'a.js'), 'export const a = 1;\n');
+
+    // 1. Cold un-prewarmed acquire() exceeds 15 ms during DB creation: MUST either defer WITHOUT committing
+    // OR return acquired_over_budget WITH committed: true (NEVER 'deferred' after committing!).
+    const coldStore = new RelayClaimsStore({
+      repoId: 'repo_cold_honest',
+      missionId: 'miss_cold_honest',
+      members: ['a'],
+      stateRootOverride: stateRoot
+    });
+    try {
+      const coldRes = coldStore.acquire({ paths: ['src/a.js'], owner: 'a', worktreeRoot: ws });
+      const liveRows = coldStore.queryActiveClaims('default');
+      expect(liveRows.status).toBe('ok');
+      const count = liveRows.status === 'ok' ? liveRows.claims.length : -1;
+      if (coldRes.status === 'deferred') {
+        expect(coldRes.committed).toBe(false);
+        expect(count).toBe(0);
+      } else {
+        expect(['acquired', 'acquired_over_budget']).toContain(coldRes.status);
+        expect(count).toBe(1);
+        if (coldRes.status === 'acquired_over_budget') {
+          expect(coldRes.committed).toBe(true);
+          expect(coldRes.overBudget).toBe(true);
+        }
+      }
+    } finally {
+      coldStore.close();
+    }
+
+    // 2. Explicit 0 ms budget defers cleanly before BEGIN IMMEDIATE with zero committed rows!
+    const zeroBudgetStore = new RelayClaimsStore(
+      { repoId: 'repo_zero_b', missionId: 'miss_zero_b', members: ['a'], stateRootOverride: stateRoot },
+      { budgetMs: 0 }
+    );
+    try {
+      expect(zeroBudgetStore.prewarm().status).toBe('ok');
+      const deferred = zeroBudgetStore.acquire({ paths: ['src/a.js'], owner: 'a', worktreeRoot: ws });
+      expect(deferred.status).toBe('deferred');
+      if (deferred.status === 'deferred') {
+        expect(deferred.committed).toBe(false);
+      }
+    } finally {
+      zeroBudgetStore.close();
+    }
+    const verifyStore = new RelayClaimsStore({
+      repoId: 'repo_zero_b',
+      missionId: 'miss_zero_b',
+      members: ['a'],
+      stateRootOverride: stateRoot
+    });
+    try {
+      expect(verifyStore.prewarm().status).toBe('ok');
+      expect(verifyStore.listActiveClaims('default')).toEqual([]);
+    } finally {
+      verifyStore.close();
+    }
+  });
 });

@@ -25,7 +25,17 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult, tokenizeSearchQuery } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
-import { RelayLifecycleEngine, type HandleEventOptions, type Outcome, type RelayEventInput } from '../hooks/relayLifecycle.js';
+import {
+  createCodexAdapter,
+  LIFECYCLE_MCP_TOOL_NAME,
+  readHostChannelSecret,
+  RelayLifecycleEngine,
+  type HandleEventOptions,
+  type Outcome,
+  type RelayEventInput,
+  type SessionBinding
+} from '../hooks/relayLifecycle.js';
+import { appendPersistedTaskTrace, buildProofReceipt } from '../harness/relay.js';
 import { captureTaskSourceContents, createTaskSourceContentInspector, inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
 import { evaluateMemoryEvidence } from '../harness/memoryEvidence.js';
 import { extractNonBoilerplateRationale } from '../harness/experiencePromotion.js';
@@ -213,9 +223,11 @@ export class HyperSABMemoryMcpServer {
   private tasks: TaskLedger;
   public readonly lifecycle: RelayLifecycleEngine;
   private workspaceDir: string;
+  private privateStateRoot?: string;
 
-  constructor(workspaceDir: string = process.cwd()) {
+  constructor(workspaceDir: string = process.cwd(), options: { privateStateRoot?: string } = {}) {
     this.workspaceDir = workspaceDir;
+    this.privateStateRoot = options.privateStateRoot;
     // Validate workspace existence first so non-existent paths fail closed before mkdirSync side effects.
     this.tasks = new TaskLedger(workspaceDir);
     this.memory = new TemporalMemoryEngine(workspaceDir);
@@ -226,9 +238,13 @@ export class HyperSABMemoryMcpServer {
     this.graph = new StructuralGraphEngine(workspaceDir);
     this.hybridSearch = new HybridSearchEngine(workspaceDir, this.memory, this.graph);
     this.swarm = new SwarmMeshEngine(workspaceDir);
-    // Warm in-process lifecycle engine (zero added model-visible MCP tool schema tokens).
+    // Warm in-process lifecycle engine bound to TaskLedger, persistent rejections/compaction,
+    // real persisted trace history, and opt-in WAL write fencing (gated by HSM_EXPERIMENTAL_WRITE_FENCING=1).
     this.lifecycle = new RelayLifecycleEngine({
-      ledgerProvider: (dir) => new TaskLedger(dir)
+      ledgerProvider: (dir) => new TaskLedger(dir),
+      privateStateRoot: this.privateStateRoot,
+      persistRejections: true,
+      traceWriter: appendPersistedTaskTrace
     });
 
     this.server = new Server(
@@ -410,6 +426,21 @@ export class HyperSABMemoryMcpServer {
               }
             }
           },
+          {
+            name: LIFECYCLE_MCP_TOOL_NAME,
+            description: 'Warm local host lifecycle hook receiver (Codex mcp_tool contract).',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                channelId: { type: 'string' },
+                channelToken: { type: 'string' },
+                overrideToken: { type: 'string' },
+                taskId: { type: 'string' },
+                event: { type: 'object' }
+              },
+              required: ['event']
+            }
+          },
           ...TASK_TOOLS
         ]
       };
@@ -421,7 +452,95 @@ export class HyperSABMemoryMcpServer {
 
       try {
         const taskResult = executeTaskTool(this.workspaceDir, this.tasks, name, args);
-        if (taskResult) return taskResult;
+        if (taskResult) {
+          if (
+            !taskResult.isError &&
+            (name === 'hypersabmemory_task_create' || name === 'hypersabmemory_task_claim' || name === 'hypersabmemory_task_checkpoint')
+          ) {
+            const sc = taskResult.structuredContent as { taskId?: unknown; revision?: unknown; owner?: unknown; state?: unknown };
+            if (typeof sc.taskId === 'string' && typeof sc.revision === 'number') {
+              try {
+                const actor = typeof args?.agentId === 'string' && args.agentId.trim()
+                  ? args.agentId.trim()
+                  : (typeof sc.owner === 'string' ? sc.owner : 'mcp-agent');
+                const action = name.replace('hypersabmemory_', '');
+                const outcome = sc.state === 'reported_complete' ? 'reported' : 'observed';
+                const receipt = buildProofReceipt({
+                  taskId: sc.taskId,
+                  revision: sc.revision,
+                  actor,
+                  host: 'mcp',
+                  surface: 'mcp-stdio',
+                  provenance: outcome === 'reported' ? 'reported' : 'observed',
+                  eventIds: [],
+                  sourceDigests: {},
+                  terminalStatus: 'unknown',
+                  coverage: 'complete',
+                  estimated: { capsuleTokens: 0, coldReadTokensAvoided: 0 }
+                });
+                appendPersistedTaskTrace(this.workspaceDir, {
+                  schemaVersion: 1,
+                  taskId: sc.taskId,
+                  revision: sc.revision,
+                  actor,
+                  parentActor: null,
+                  action,
+                  outcome,
+                  at: new Date().toISOString(),
+                  proofReceipt: receipt
+                });
+              } catch {
+                // Best-effort trace recording must not break task mutations
+              }
+            }
+          }
+          return taskResult;
+        }
+
+        if (name === LIFECYCLE_MCP_TOOL_NAME) {
+          const channelId = typeof args?.channelId === 'string' && args.channelId.trim()
+            ? args.channelId.trim()
+            : 'default';
+          const providedToken = typeof args?.channelToken === 'string' ? args.channelToken.trim() : undefined;
+          const providedOverride = typeof args?.overrideToken === 'string' ? args.overrideToken.trim() : undefined;
+          const storedSecret = readHostChannelSecret(this.workspaceDir, channelId, this.privateStateRoot);
+          const payload = args?.event && typeof args.event === 'object' && !Array.isArray(args.event)
+            ? (args.event as Record<string, unknown>)
+            : {};
+          const requestedTaskId = typeof args?.taskId === 'string' && args.taskId.trim()
+            ? args.taskId.trim()
+            : (typeof payload.taskId === 'string' && payload.taskId.trim() ? payload.taskId.trim() : undefined);
+          let resolvedTaskId = requestedTaskId;
+          if (!resolvedTaskId) {
+            try {
+              const active = this.tasks.list().filter((t) => t.state !== 'reported_complete');
+              if (active.length === 1) resolvedTaskId = active[0].id;
+            } catch {
+              // Leave unresolved if ledger unavailable
+            }
+          }
+          const binding: SessionBinding = {
+            workspaceDir: this.workspaceDir,
+            canonicalRoot: this.workspaceDir,
+            sessionId: channelId,
+            actor: 'codex-host',
+            ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+            trust: storedSecret ? 'host_isolated' : 'untrusted',
+            ...(storedSecret ? { channelToken: storedSecret } : {})
+          };
+          this.lifecycle.bindSession(binding);
+          const adapter = createCodexAdapter();
+          const decoded = adapter.decode(payload, binding);
+          if (!decoded) {
+            return { content: [{ type: 'text', text: '{}' }] };
+          }
+          const outcome = this.handleAuthenticatedHostEvent(decoded, {
+            ...(providedToken ? { channelToken: providedToken } : {}),
+            ...(providedOverride ? { overrideToken: providedOverride } : {})
+          });
+          const encoded = adapter.encode(outcome, decoded.kind);
+          return { content: [{ type: 'text', text: JSON.stringify(encoded) }] };
+        }
 
         if (name === 'hypersabmemory_get_context') {
           const activeFile = (args?.activeFile as string) || '';
@@ -851,6 +970,10 @@ export class HyperSABMemoryMcpServer {
 
       throw new Error(`Unknown resource: ${uri}`);
     });
+  }
+
+  public bindLifecycleSession(binding: SessionBinding): void {
+    this.lifecycle.bindSession(binding);
   }
 
   public handleAuthenticatedHostEvent(ev: RelayEventInput, options: HandleEventOptions = {}): Outcome {

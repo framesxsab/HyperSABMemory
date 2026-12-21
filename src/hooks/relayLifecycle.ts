@@ -21,8 +21,18 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { TaskLedger, TaskRecord } from '../memory/taskLedger.js';
+import { TaskError, type TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { canonicalPath, checkContainedWorkspacePath } from '../harness/gitWorktree.js';
+import {
+  enrollVerifiedMission,
+  isExperimentalWriteFencingEnabled,
+  RelayClaimsStore
+} from '../memory/relayClaims.js';
+import {
+  appendPersistedTaskTrace,
+  buildProofReceipt,
+  type PersistedTaskTraceEvent
+} from '../harness/relay.js';
 import {
   applyInversePatch,
   computeBytesSha256,
@@ -344,6 +354,122 @@ function extractApplyPatchPaths(patchText: string): string[] {
   return [...found];
 }
 
+/**
+ * Applies Codex `apply_patch` hunks strictly IN MEMORY against current contained workspace files
+ * (zero disk writes) to derive authentic preimage and candidate postimage SHA-256 digests.
+ */
+export function computeApplyPatchPostimagesInMemory(
+  workspaceDir: string,
+  patchText: string
+): { preimageSha256ByPath: Record<string, string>; candidatePostimageByPath: Record<string, string> } {
+  const preimageSha256ByPath: Record<string, string> = {};
+  const candidatePostimageByPath: Record<string, string> = {};
+  if (!workspaceDir || !patchText) return { preimageSha256ByPath, candidatePostimageByPath };
+
+  const lines = patchText.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const headerMatch = lines[i].match(/^\*\*\*\s+(Update|Add|Delete)\s+File:\s+(.+?)\s*$/);
+    if (!headerMatch) {
+      i += 1;
+      continue;
+    }
+    const op = headerMatch[1];
+    const relPath = headerMatch[2].replace(/\\/g, '/').replace(/^\.\//, '');
+    i += 1;
+    const bodyLines: string[] = [];
+    while (i < lines.length && !lines[i].startsWith('*** ')) {
+      bodyLines.push(lines[i]);
+      i += 1;
+    }
+    if (!relPath || relPath.includes('\0') || path.isAbsolute(relPath)) continue;
+
+    if (op === 'Add') {
+      const added = bodyLines
+        .filter((l) => l.startsWith('+'))
+        .map((l) => l.slice(1));
+      const postBytes = Buffer.from(added.join('\n') + (added.length > 0 ? '\n' : ''), 'utf8');
+      candidatePostimageByPath[relPath] = computeBytesSha256(postBytes);
+      continue;
+    }
+
+    const check = checkContainedWorkspacePath(workspaceDir, relPath, 'file');
+    if (!check.ok || !check.exists) continue;
+    const stat = fs.lstatSync(check.absPath, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
+    const originalBytes = fs.readFileSync(check.absPath);
+    preimageSha256ByPath[relPath] = computeBytesSha256(originalBytes);
+
+    if (op === 'Delete') {
+      candidatePostimageByPath[relPath] = computeBytesSha256(Buffer.alloc(0));
+      continue;
+    }
+
+    // op === 'Update': apply sequential @@ hunks in memory while preserving dominant EOL.
+    const originalText = originalBytes.toString('utf8');
+    const eol = originalText.includes('\r\n') ? '\r\n' : '\n';
+    const hasTrailingNewline = originalText.endsWith('\n');
+    const fileLines = originalText.length === 0
+      ? []
+      : originalText.replace(/\r?\n$/, '').split(/\r?\n/);
+
+    let appliedAll = true;
+    let searchFrom = 0;
+    let h = 0;
+    while (h < bodyLines.length) {
+      if (bodyLines[h].startsWith('@@')) {
+        h += 1;
+        const hunkOld: string[] = [];
+        const hunkNew: string[] = [];
+        while (h < bodyLines.length && !bodyLines[h].startsWith('@@')) {
+          const ln = bodyLines[h];
+          if (ln.startsWith('-')) hunkOld.push(ln.slice(1));
+          else if (ln.startsWith('+')) hunkNew.push(ln.slice(1));
+          else if (ln.startsWith(' ')) {
+            hunkOld.push(ln.slice(1));
+            hunkNew.push(ln.slice(1));
+          }
+          h += 1;
+        }
+        if (hunkOld.length === 0 && hunkNew.length > 0) {
+          fileLines.splice(searchFrom, 0, ...hunkNew);
+          searchFrom += hunkNew.length;
+          continue;
+        }
+        let matchIdx = -1;
+        for (let pos = searchFrom; pos <= fileLines.length - hunkOld.length; pos += 1) {
+          let ok = true;
+          for (let k = 0; k < hunkOld.length; k += 1) {
+            if (fileLines[pos + k] !== hunkOld[k]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            matchIdx = pos;
+            break;
+          }
+        }
+        if (matchIdx === -1) {
+          appliedAll = false;
+          break;
+        }
+        fileLines.splice(matchIdx, hunkOld.length, ...hunkNew);
+        searchFrom = matchIdx + hunkNew.length;
+      } else {
+        h += 1;
+      }
+    }
+
+    if (appliedAll) {
+      const nextText = fileLines.join(eol) + (hasTrailingNewline && fileLines.length > 0 ? eol : '');
+      candidatePostimageByPath[relPath] = computeBytesSha256(Buffer.from(nextText, 'utf8'));
+    }
+  }
+
+  return { preimageSha256ByPath, candidatePostimageByPath };
+}
+
 function tokenizeSimpleCommand(cmd: string): string[] {
   const tokens: string[] = [];
   const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
@@ -389,17 +515,36 @@ function normalizeEventInput(raw: Record<string, unknown>, fallbackKind: EventKi
   let paths: string[] | undefined = Array.isArray(raw.paths)
     ? raw.paths.filter((p): p is string => typeof p === 'string')
     : undefined;
+  let patchText: string | undefined;
+  if (toolInput) {
+    if (typeof toolInput.patch === 'string') patchText = toolInput.patch;
+    else if (typeof toolInput.input === 'string' && toolName === 'apply_patch') patchText = toolInput.input;
+  }
   if ((!paths || paths.length === 0) && toolInput) {
-    if (typeof toolInput.patch === 'string') {
-      const extracted = extractApplyPatchPaths(toolInput.patch);
-      if (extracted.length > 0) paths = extracted;
-    } else if (typeof toolInput.input === 'string' && toolName === 'apply_patch') {
-      const extracted = extractApplyPatchPaths(toolInput.input);
+    if (patchText) {
+      const extracted = extractApplyPatchPaths(patchText);
       if (extracted.length > 0) paths = extracted;
     } else if (typeof toolInput.file_path === 'string') {
       paths = [toolInput.file_path.replace(/\\/g, '/')];
     } else if (Array.isArray(toolInput.files)) {
       paths = toolInput.files.filter((f): f is string => typeof f === 'string').map((f) => f.replace(/\\/g, '/'));
+    }
+  }
+
+  // Derive real preimage/postimage SHA-256 hashes IN MEMORY for native apply_patch payloads (zero disk writes).
+  let derivedPreimage = raw.preimageSha256ByPath && typeof raw.preimageSha256ByPath === 'object'
+    ? (raw.preimageSha256ByPath as Record<string, string>)
+    : undefined;
+  let derivedPostimage = raw.candidatePostimageByPath && typeof raw.candidatePostimageByPath === 'object'
+    ? (raw.candidatePostimageByPath as Record<string, string>)
+    : undefined;
+  if (patchText && binding.workspaceDir && (!derivedPostimage || Object.keys(derivedPostimage).length === 0)) {
+    const computed = computeApplyPatchPostimagesInMemory(binding.workspaceDir, patchText);
+    if (Object.keys(computed.candidatePostimageByPath).length > 0) {
+      derivedPostimage = { ...(derivedPostimage ?? {}), ...computed.candidatePostimageByPath };
+    }
+    if (Object.keys(computed.preimageSha256ByPath).length > 0) {
+      derivedPreimage = { ...computed.preimageSha256ByPath, ...(derivedPreimage ?? {}) };
     }
   }
 
@@ -447,8 +592,8 @@ function normalizeEventInput(raw: Record<string, unknown>, fallbackKind: EventKi
     ...(typeof raw.toolCallId === 'string' ? { toolCallId: raw.toolCallId } : typeof raw.tool_use_id === 'string' ? { toolCallId: raw.tool_use_id } : {}),
     toolClass,
     ...(paths ? { paths } : {}),
-    ...(raw.preimageSha256ByPath && typeof raw.preimageSha256ByPath === 'object' ? { preimageSha256ByPath: raw.preimageSha256ByPath as Record<string, string> } : {}),
-    ...(raw.candidatePostimageByPath && typeof raw.candidatePostimageByPath === 'object' ? { candidatePostimageByPath: raw.candidatePostimageByPath as Record<string, string> } : {}),
+    ...(derivedPreimage ? { preimageSha256ByPath: derivedPreimage } : {}),
+    ...(derivedPostimage ? { candidatePostimageByPath: derivedPostimage } : {}),
     ...(runnerArgv ? { runnerArgv } : {}),
     ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : typeof toolInput?.cwd === 'string' ? { cwd: toolInput.cwd } : {}),
     ...(raw.runtimeInputs && typeof raw.runtimeInputs === 'object' ? { runtimeInputs: raw.runtimeInputs as Record<string, string> } : {}),
@@ -487,10 +632,11 @@ function safeReadBytes(root: string, rel: string): { bytes: Buffer | null; sha25
   return { bytes, sha256: computeBytesSha256(bytes) };
 }
 
+export const LIFECYCLE_MCP_TOOL_NAME = 'hypersabmemory_lifecycle_event';
+
 function applyJsoncHooksGroupUpdate(
   originalText: string,
-  eventNames: string[],
-  groupMatcher: string,
+  eventSpecs: Array<{ event: string; matcher?: string }>,
   groupEntry: Record<string, unknown>
 ): string {
   const parsed = parseJsonc<unknown>(originalText);
@@ -509,17 +655,23 @@ function applyJsoncHooksGroupUpdate(
     const obj = g as { id?: unknown; hooks?: unknown };
     if (obj.id === marker) return true;
     if (Array.isArray(obj.hooks)) {
-      return obj.hooks.some((h) => h && typeof h === 'object' && typeof (h as { command?: unknown }).command === 'string' && String((h as { command: string }).command).includes('--hsm-hook-channel'));
+      return obj.hooks.some((h) => {
+        if (!h || typeof h !== 'object') return false;
+        const entry = h as { command?: unknown; type?: unknown; tool?: unknown };
+        if (typeof entry.command === 'string' && entry.command.includes('--hsm-hook-channel')) return true;
+        if (entry.type === 'mcp_tool' && entry.tool === LIFECYCLE_MCP_TOOL_NAME) return true;
+        return false;
+      });
     }
     return false;
   };
 
-  const nestedGroup = { matcher: groupMatcher, hooks: [groupEntry] };
+  const makeGroup = (matcher?: string) => (matcher ? { matcher, hooks: [groupEntry] } : { hooks: [groupEntry] });
 
   const hooksSpan = rootObj.entries.find((e) => e.key === 'hooks');
   if (!hooksSpan) {
     const newHooks: Record<string, unknown> = {};
-    for (const ev of eventNames) newHooks[ev] = [nestedGroup];
+    for (const spec of eventSpecs) newHooks[spec.event] = [makeGroup(spec.matcher)];
     const baseIndent = lineIndentAt(body, rootObj.openBrace);
     const propIndent = rootObj.entries.length > 0
       ? lineIndentAt(body, rootObj.entries[rootObj.entries.length - 1].keyStart)
@@ -555,7 +707,9 @@ function applyJsoncHooksGroupUpdate(
   }
   const existingHooksObj = existingHooks as Record<string, unknown>;
 
-  for (const ev of eventNames) {
+  for (const spec of eventSpecs) {
+    const ev = spec.event;
+    const nestedGroup = makeGroup(spec.matcher);
     const rOpen = skipWsAndComments(currentBody, 0);
     const rObj = scanObject(currentBody, rOpen);
     const hSpan = rObj.entries.find((e) => e.key === 'hooks')!;
@@ -659,7 +813,9 @@ export function createCodexAdapter(): HarnessAdapter {
       };
     },
     plan(profile, _installed, options): ConfigEdit[] {
-      const bin = pinExecutableVersion(options?.localBinPath);
+      if (options?.localBinPath && /(?:^|[\\/])_npx(?:[\\/]|$)/.test(options.localBinPath)) {
+        throw new Error('Refusing ephemeral _npx cache executable for lifecycle hook pinning.');
+      }
       const channelId = options?.channelId ?? 'default';
       if (!/^[a-zA-Z0-9._-]{1,80}$/.test(channelId)) {
         throw new Error(`Invalid host channelId: ${channelId}`);
@@ -667,13 +823,24 @@ export function createCodexAdapter(): HarnessAdapter {
       const root = options?.workspaceDir ?? process.cwd();
       const existing = safeReadBytes(root, profile.configPaths[0]);
       const originalText = existing.bytes ? decodeStrictUtf8(existing.bytes) : '{}\n';
-      const quotedBin = JSON.stringify(bin);
-      const command = `${quotedBin} hook-event --host codex --hsm-hook-channel ${channelId}`;
+      // Emit documented nested warm mcp_tool contract (NEVER a cold CLI command hook!).
+      // Apply tool matcher ONLY to PreToolUse / PostToolUse (never to SessionStart / PreCompact / PostCompact).
       const out = applyJsoncHooksGroupUpdate(
         originalText,
-        ['PreToolUse', 'PostToolUse', 'PreCompact', 'SessionStart'],
-        'Bash|apply_patch|Edit|Write',
-        { type: 'command', command, timeout: 10 }
+        [
+          { event: 'PreToolUse', matcher: 'Bash|apply_patch|Edit|Write' },
+          { event: 'PostToolUse', matcher: 'Bash|apply_patch|Edit|Write' },
+          { event: 'PreCompact' },
+          { event: 'PostCompact' },
+          { event: 'SessionStart' }
+        ],
+        {
+          type: 'mcp_tool',
+          server: 'hypersabmemory',
+          tool: LIFECYCLE_MCP_TOOL_NAME,
+          arguments: { channelId },
+          timeout: 10
+        }
       );
       return [{
         relativePath: profile.configPaths[0],
@@ -1279,15 +1446,243 @@ export class RelayLifecycleEngine {
   private readonly trustedTokens = new Map<string, string>();
   private readonly overrideTokens = new Map<string, string>();
   private readonly privateStateRoot?: string;
+  private readonly persistRejectionsEnabled: boolean;
+  private readonly traceWriter?: (root: string, ev: PersistedTaskTraceEvent) => void;
+  private readonly claimsStores = new Map<string, RelayClaimsStore>();
 
   constructor(options: {
     ledgerProvider?: (workspaceDir: string) => TaskLedger;
     reservationCheck?: (binding: SessionBinding, ev: RelayEventInput) => ReserveWriteCheck;
     privateStateRoot?: string;
+    persistRejections?: boolean;
+    traceWriter?: (root: string, ev: PersistedTaskTraceEvent) => void;
   } = {}) {
     this.ledgerProvider = options.ledgerProvider;
     this.reservationCheck = options.reservationCheck;
     this.privateStateRoot = options.privateStateRoot;
+    this.persistRejectionsEnabled = options.persistRejections === true;
+    this.traceWriter = options.traceWriter;
+  }
+
+  private rejectionStorePath(workspaceDir: string): string {
+    const wsHash = createHash('sha256').update(normRootKey(workspaceDir)).digest('hex').slice(0, 24);
+    return path.join(resolvePrivateStateRoot(this.privateStateRoot, workspaceDir), 'rejections', `${wsHash}.json`);
+  }
+
+  private persistRejections(workspaceDir: string): void {
+    if (!this.persistRejectionsEnabled) return;
+    const rootKey = normRootKey(workspaceDir);
+    const filePath = this.rejectionStorePath(workspaceDir);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const scoped: Record<string, StoredRejectionReceipt> = {};
+    for (const [k, v] of this.rejections) {
+      if (v.canonicalRoot === rootKey) scoped[k] = v;
+    }
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, rejections: scoped }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(filePath, 0o600); } catch {}
+    }
+  }
+
+  public hydrateState(workspaceDir: string): { rejectionsLoaded: number; snapshotsLoaded: number } {
+    const rootKey = normRootKey(workspaceDir);
+    let rejectionsLoaded = 0;
+    let snapshotsLoaded = 0;
+    try {
+      const rejPath = this.rejectionStorePath(workspaceDir);
+      const stat = fs.lstatSync(rejPath, { throwIfNoEntry: false });
+      if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1) {
+        const parsed = JSON.parse(decodeStrictUtf8(fs.readFileSync(rejPath))) as { rejections?: Record<string, StoredRejectionReceipt> };
+        if (parsed?.rejections && typeof parsed.rejections === 'object') {
+          for (const [k, v] of Object.entries(parsed.rejections)) {
+            if (v && v.canonicalRoot === rootKey && typeof v.executionDigest === 'string' && typeof v.expiresAtMs === 'number') {
+              this.rejections.set(k, v);
+              rejectionsLoaded += 1;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fail closed on corrupt rejection cache; leave map unchanged
+    }
+    try {
+      const snapPath = this.snapshotStorePath(workspaceDir);
+      const stat = fs.lstatSync(snapPath, { throwIfNoEntry: false });
+      if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1) {
+        const parsed = JSON.parse(decodeStrictUtf8(fs.readFileSync(snapPath))) as Record<string, CompactionSnapshot>;
+        for (const [k, snap] of Object.entries(parsed ?? {})) {
+          if (snap && snap.canonicalRoot === rootKey) {
+            const { stateDigest, flushedAt: _f, reconcileRequired: _r, ...canonical } = snap;
+            if (computeSnapshotDigest(canonical) === stateDigest) {
+              this.snapshots.set(k, snap);
+              snapshotsLoaded += 1;
+            }
+          }
+        }
+      }
+    } catch {
+      // Corrupt snapshot handled lazily in loadVerifiedSnapshot
+    }
+    return { rejectionsLoaded, snapshotsLoaded };
+  }
+
+  private emitTrace(
+    workspaceDir: string,
+    input: {
+      taskId: string;
+      revision: number;
+      actor: string;
+      parentActor?: string;
+      action: string;
+      outcome: PersistedTaskTraceEvent['outcome'];
+      eventId?: string;
+      host?: string;
+      surface?: string;
+      provenance?: 'observed' | 'reported' | 'inferred' | 'replayed';
+      sourceDigests?: Record<string, string>;
+      coverage?: 'complete' | 'partial' | 'advisory_only' | 'unavailable';
+    }
+  ): void {
+    if (!this.traceWriter || !input.taskId) return;
+    try {
+      const receipt = buildProofReceipt({
+        taskId: input.taskId,
+        revision: input.revision,
+        actor: input.actor,
+        ...(input.parentActor ? { parentActor: input.parentActor } : {}),
+        host: input.host ?? 'codex',
+        surface: input.surface ?? 'codex-local',
+        provenance: input.provenance ?? 'observed',
+        eventIds: input.eventId ? [input.eventId] : [],
+        sourceDigests: input.sourceDigests ?? {},
+        terminalStatus: input.outcome === 'pass' || input.outcome === 'fail' || input.outcome === 'blocked' || input.outcome === 'deferred'
+          ? input.outcome
+          : 'unknown',
+        coverage: input.coverage ?? 'complete',
+        estimated: { capsuleTokens: 0, coldReadTokensAvoided: 0 }
+      });
+      this.traceWriter(workspaceDir, {
+        schemaVersion: 1,
+        taskId: input.taskId,
+        revision: input.revision,
+        actor: input.actor,
+        parentActor: input.parentActor ?? null,
+        action: input.action,
+        outcome: input.outcome,
+        at: new Date().toISOString(),
+        ...(input.eventId ? { eventId: input.eventId } : {}),
+        proofReceipt: receipt
+      });
+    } catch {
+      // Trace persistence is best-effort and must never break safety checks
+    }
+  }
+
+  /**
+   * Performs a real TaskLedger checkpoint with genuine TASK_COMMIT_UNCERTAIN reconciliation
+   * by rereading tasks.json rather than toggling a synthetic flag.
+   */
+  public recordObservedCheckpoint(
+    workspaceDir: string,
+    binding: SessionBinding,
+    update: {
+      taskId: string;
+      summary?: string;
+      nextAction?: string;
+      openIssues?: string[];
+      checks?: string[];
+    }
+  ): { status: 'committed' | 'reconciled_uncertain' | 'unavailable'; revision?: number; owner?: string; reason?: string } {
+    if (!this.ledgerProvider) {
+      return { status: 'unavailable', reason: 'no ledgerProvider configured' };
+    }
+    const ledger = this.ledgerProvider(workspaceDir);
+    let current: TaskRecord;
+    try {
+      current = ledger.get(update.taskId);
+    } catch (err) {
+      return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
+    }
+    try {
+      const updated = ledger.checkpoint({
+        taskId: current.id,
+        agentId: binding.actor,
+        expectedRevision: current.revision,
+        leaseGeneration: current.leaseGeneration,
+        ...(update.summary !== undefined ? { summary: update.summary } : {}),
+        ...(update.nextAction !== undefined ? { nextAction: update.nextAction } : {}),
+        ...(update.openIssues !== undefined ? { openIssues: update.openIssues } : {}),
+        ...(update.checks !== undefined ? { checks: update.checks } : {})
+      });
+      this.emitTrace(workspaceDir, {
+        taskId: updated.id,
+        revision: updated.revision,
+        actor: binding.actor,
+        parentActor: binding.parentActor,
+        action: 'checkpoint:observed',
+        outcome: 'observed',
+        sourceDigests: Object.fromEntries(updated.sourceRefs.map((s) => [s.path, s.sha256]))
+      });
+      return { status: 'committed', revision: updated.revision, owner: updated.owner };
+    } catch (err) {
+      if (err instanceof TaskError && err.code === 'TASK_COMMIT_UNCERTAIN') {
+        try {
+          const fresh = ledger.get(update.taskId);
+          this.emitTrace(workspaceDir, {
+            taskId: fresh.id,
+            revision: fresh.revision,
+            actor: binding.actor,
+            parentActor: binding.parentActor,
+            action: 'checkpoint:reconcile_uncertain',
+            outcome: 'deferred',
+            coverage: 'partial'
+          });
+          return {
+            status: 'reconciled_uncertain',
+            revision: fresh.revision,
+            owner: fresh.owner,
+            reason: `Reconciled TASK_COMMIT_UNCERTAIN from tasks.json (r${fresh.revision} gen:${fresh.leaseGeneration} owner:${fresh.owner ?? 'none'})`
+          };
+        } catch (readErr) {
+          return { status: 'unavailable', reason: readErr instanceof Error ? readErr.message : String(readErr) };
+        }
+      }
+      return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private checkOptInClaimsFence(binding: SessionBinding, ev: RelayEventInput): ReserveWriteCheck {
+    if (!isExperimentalWriteFencingEnabled() || !binding.missionId || !ev.paths || ev.paths.length === 0) {
+      return { allowed: true };
+    }
+    try {
+      const storeKey = `${normRootKey(binding.workspaceDir)}\0${binding.missionId}`;
+      let store = this.claimsStores.get(storeKey);
+      if (!store) {
+        const enrolled = enrollVerifiedMission(binding.workspaceDir, binding.missionId, [binding.actor], this.privateStateRoot);
+        if (!enrolled) return { allowed: true };
+        store = new RelayClaimsStore(enrolled.membership);
+        this.claimsStores.set(storeKey, store);
+      }
+      const acq = store.acquire({
+        paths: ev.paths,
+        owner: binding.actor,
+        worktreeRoot: binding.workspaceDir,
+        ...(ev.preimageSha256ByPath ? { baseSha256ByPath: ev.preimageSha256ByPath } : {})
+      });
+      if (acq.status === 'acquired' || acq.status === 'acquired_over_budget') {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        reason: acq.reason,
+        receiptId: acq.holderGeneration !== undefined ? `rcpt_fence_g${acq.holderGeneration}` : 'rcpt_fence'
+      };
+    } catch (err) {
+      return { allowed: false, reason: `Write fence unavailable: ${err instanceof Error ? err.message : String(err)}`, receiptId: 'rcpt_fence_err' };
+    }
   }
 
   private snapshotStorePath(workspaceDir: string): string {
@@ -1462,6 +1857,9 @@ export class RelayLifecycleEngine {
     // Per-event authentication against non-model-visible channel secret!
     const trusted = this.isAuthenticatedTrusted(binding, options.channelToken);
     const { taskId, taskRevision } = this.resolveCurrentTaskRevision(binding);
+    if (this.persistRejectionsEnabled) {
+      this.hydrateState(binding.workspaceDir);
+    }
 
     // Derive missing preimage/postimage hashes locally for contained workspace paths when absent.
     const derivePaths = (rawPaths: string[] | undefined, suppliedPre: Record<string, string> | undefined) =>
@@ -1500,6 +1898,17 @@ export class RelayLifecycleEngine {
             this.failureCounts.delete(k);
           }
         }
+        this.persistRejections(binding.workspaceDir);
+        this.emitTrace(binding.workspaceDir, {
+          taskId,
+          revision: taskRevision,
+          actor: binding.actor,
+          parentActor: binding.parentActor,
+          action: 'after:check',
+          outcome: 'pass',
+          eventId: ev.eventId,
+          sourceDigests: Object.fromEntries(paths.map((p) => [p.path, p.sha256]))
+        });
         return { kind: 'silent' };
       }
 
@@ -1545,6 +1954,18 @@ export class RelayLifecycleEngine {
         basis
       };
       this.rejections.set(scopeKey, receipt);
+      this.persistRejections(binding.workspaceDir);
+      this.emitTrace(binding.workspaceDir, {
+        taskId,
+        revision: taskRevision,
+        actor: binding.actor,
+        parentActor: binding.parentActor,
+        action: 'after:check',
+        outcome: 'fail',
+        eventId: ev.eventId,
+        sourceDigests: preimageMap,
+        coverage: completeEvidence && trusted ? 'complete' : 'advisory_only'
+      });
       return { kind: 'silent' };
     }
 
@@ -1554,9 +1975,20 @@ export class RelayLifecycleEngine {
         return { kind: 'silent' };
       }
 
-      if ((ev.toolClass === 'edit' || ev.toolClass === 'write') && this.reservationCheck) {
-        const res = this.reservationCheck(binding, ev);
+      if (ev.toolClass === 'edit' || ev.toolClass === 'write') {
+        const res = this.reservationCheck
+          ? this.reservationCheck(binding, ev)
+          : this.checkOptInClaimsFence(binding, ev);
         if (!res.allowed) {
+          this.emitTrace(binding.workspaceDir, {
+            taskId,
+            revision: taskRevision,
+            actor: binding.actor,
+            parentActor: binding.parentActor,
+            action: 'before:reservation_deny',
+            outcome: 'blocked',
+            eventId: ev.eventId
+          });
           return {
             kind: 'deny',
             reason: res.reason ?? 'Target path is reserved by another collaborating agent.',
@@ -1598,6 +2030,16 @@ export class RelayLifecycleEngine {
         const scopeKey = this.rejectionScopeKey(binding.canonicalRoot, taskId, taskRevision, digest);
         const hit = this.rejections.get(scopeKey);
         if (hit && hit.basis !== 'advisory' && hit.expiresAtMs > nowMs && hit.taskId === taskId && hit.taskRevision === taskRevision) {
+          this.emitTrace(binding.workspaceDir, {
+            taskId,
+            revision: taskRevision,
+            actor: binding.actor,
+            parentActor: binding.parentActor,
+            action: 'before:quarantine_deny',
+            outcome: 'blocked',
+            eventId: ev.eventId,
+            sourceDigests: hit.preimageHashes
+          });
           return {
             kind: 'deny',
             reason: `Exact replay of rejected candidate (${hit.diagnosticCode}) denied; change approach or pass authorized override.`,
@@ -1655,6 +2097,16 @@ export class RelayLifecycleEngine {
       };
       this.snapshots.set(`${binding.canonicalRoot}\0${binding.taskId}`, snap);
       this.persistSnapshot(binding.workspaceDir, snap);
+      this.emitTrace(binding.workspaceDir, {
+        taskId: binding.taskId,
+        revision,
+        actor: binding.actor,
+        parentActor: binding.parentActor,
+        action: 'compact:snapshot',
+        outcome: 'observed',
+        eventId: ev.eventId,
+        sourceDigests: Object.fromEntries(sourcePins.map((p) => [p.path, p.sha256]))
+      });
       return { kind: 'silent' };
     }
 
@@ -1740,6 +2192,16 @@ export class RelayLifecycleEngine {
         ...(liveUnresolvedIssue ? [`Unresolved: ${liveUnresolvedIssue}`] : []),
         ...(driftedPaths.length === 0 && liveNextAction ? [`Next: ${liveNextAction}`] : [])
       ];
+      this.emitTrace(binding.workspaceDir, {
+        taskId: snap.taskId,
+        revision: liveRevision,
+        actor: binding.actor,
+        parentActor: binding.parentActor,
+        action: 'resume:compaction_reload',
+        outcome: deferred ? 'deferred' : 'observed',
+        eventId: ev.eventId,
+        sourceDigests: Object.fromEntries(livePinStates.map((p) => [p.path, p.liveSha256]))
+      });
       return { kind: 'context', text: lines.join('\n'), deferred };
     }
 
