@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -267,6 +267,114 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
       });
     } finally {
       await client.close().catch(() => undefined);
+    }
+  });
+
+  it('closes E1-E2 review blockers: rejects corrupt stores before checkpointing, discloses partial state on second promotion failure, and leaves uncited decisions unlinked from shared helpers', () => {
+    const ws = makeWorkspace('hm-exp-v2-');
+    writeFiles(ws, {
+      'src/scanner.ts': 'export function scanCode(v: string) { return v.trim(); }\n',
+      'src/pricing.ts': 'export function priceItem(n: number) { return n * 10; }\n',
+      'src/helper.ts': 'export const sharedHelper = 1;\n'
+    });
+
+    // E2: Scanner task captures both src/scanner.ts and shared src/helper.ts, then promotes an uncited scanner decision
+    const scanTask = startTask(ws, {
+      goal: 'Fix scanner trimming behavior',
+      acceptanceCriteria: ['Avoid trimming significant suffixes'],
+      sourcePaths: ['src/scanner.ts', 'src/helper.ts'],
+      agent: 'scanner-agent'
+    });
+    checkpointTask(ws, scanTask.shortId, {
+      agent: 'scanner-agent',
+      decisions: ['Scanner must preserve trailing markers without mutating token length'],
+      rememberDecisions: true,
+      release: true
+    });
+
+    const active = new TemporalMemoryEngine(ws).getActive();
+    expect(active).toHaveLength(1);
+    expect(active[0].artifacts).toBeUndefined();
+
+    // Unrelated pricing task uses src/pricing.ts and shared src/helper.ts: must NOT receive uncited scanner decision via shared helper
+    const ledger = new TaskLedger(ws);
+    const pricingTask = ledger.create({
+      goal: 'Adjust pricing rounding',
+      acceptanceCriteria: ['Deterministic integer cents'],
+      sourceRefs: ['src/pricing.ts', 'src/helper.ts']
+    });
+    const briefPricing = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
+      taskId: pricingTask.id,
+      brief: true
+    })!.structuredContent as Record<string, any>;
+    expect(briefPricing.memories).toBeUndefined();
+
+    // E1: With a corrupt memory store and release=true, MCP task_checkpoint with rememberItems rejects BEFORE advancing revision or releasing ownership
+    const claimBefore = ledger.claim({ taskId: pricingTask.id, agentId: 'pricing-agent' });
+    const revBefore = claimBefore.revision;
+    fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), '{corrupt json', 'utf8');
+    fs.writeFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json.bak'), '{corrupt bak', 'utf8');
+    const corruptAttempt = executeTaskTool(ws, ledger, 'hypersabmemory_task_checkpoint', {
+      taskId: pricingTask.id,
+      agentId: 'pricing-agent',
+      expectedRevision: revBefore,
+      leaseGeneration: claimBefore.leaseGeneration,
+      release: true,
+      rememberItems: [{ statement: 'Keep pricing deterministic', evidencePaths: ['src/pricing.ts'] }]
+    });
+    expect(corruptAttempt?.isError).toBe(true);
+    expect(corruptAttempt?.structuredContent?.error).toMatchObject({ code: 'MEMORY_STORE_UNREADABLE' });
+    const afterReject = ledger.get(pricingTask.id);
+    expect(afterReject.revision).toBe(revBefore);
+    expect(afterReject.owner).toBe('pricing-agent');
+
+    // E1b: Second-promotion failure discloses committed revision, released owner, and completedPromotions
+    const ws2 = makeWorkspace('hm-exp-partial-');
+    writeFiles(ws2, { 'src/a.ts': 'export const a = 1;\n', 'src/b.ts': 'export const b = 2;\n' });
+    const ledger2 = new TaskLedger(ws2);
+    const t2 = ledger2.create({
+      goal: 'Test partial promotion disclosure',
+      acceptanceCriteria: ['Verify partial promotion metadata'],
+      sourceRefs: ['src/a.ts', 'src/b.ts']
+    });
+    const c2 = ledger2.claim({ taskId: t2.id, agentId: 'agent-p' });
+    const origRemember = TemporalMemoryEngine.prototype.remember;
+    let callCount = 0;
+    const spy = vi.spyOn(TemporalMemoryEngine.prototype, 'remember').mockImplementation(function (this: TemporalMemoryEngine, ...args) {
+      callCount += 1;
+      if (callCount === 2) {
+        throw new Error('simulated mid-promotion disk error');
+      }
+      return origRemember.apply(this, args);
+    });
+    try {
+      const partialRes = executeTaskTool(ws2, ledger2, 'hypersabmemory_task_checkpoint', {
+        taskId: t2.id,
+        agentId: 'agent-p',
+        expectedRevision: c2.revision,
+        leaseGeneration: c2.leaseGeneration,
+        release: true,
+        rememberItems: [
+          { statement: 'First valid decision in src/a.ts', evidencePaths: ['src/a.ts'] },
+          { statement: 'Second item fails mid-promotion in src/b.ts', evidencePaths: ['src/b.ts'] }
+        ]
+      });
+      expect(partialRes?.isError).toBe(true);
+      expect(partialRes?.structuredContent?.error).toMatchObject({
+        code: 'PARTIAL_DECISION_PROMOTION',
+        details: {
+          persistedRevision: c2.revision + 1,
+          ownershipState: 'released'
+        }
+      });
+      const details = (partialRes?.structuredContent?.error as Record<string, any>).details;
+      expect(details.completedPromotions).toHaveLength(1);
+      expect(details.completedPromotions[0].statement).toBe('First valid decision in src/a.ts');
+      const postTask = ledger2.get(t2.id);
+      expect(postTask.revision).toBe(c2.revision + 1);
+      expect(postTask.owner).toBeUndefined();
+    } finally {
+      spy.mockRestore();
     }
   });
 });

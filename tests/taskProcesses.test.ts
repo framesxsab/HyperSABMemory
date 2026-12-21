@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import * as fs from 'node:fs';
@@ -8,6 +8,51 @@ import { spawnSync } from 'node:child_process';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+
+it('uses one active-memory snapshot for explicit task grounding and reads fresh on the next request', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-task-grounded-snapshot-'));
+  const readSnapshot = vi.spyOn(TemporalMemoryEngine.prototype, 'getActiveSnapshot');
+  try {
+    const source = 'src/implementation.ts';
+    const declaration = 'export function storeRecord() { return 4; }';
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, source), declaration + '\n');
+    const engine = new TemporalMemoryEngine(dir);
+    const fact = engine.remember('decision', 'storeRecord implementation uses a local store', [], { artifacts: [source] });
+    const ledger = new TaskLedger(dir);
+    const task = ledger.create({ goal: 'Locate storeRecord', acceptanceCriteria: ['identify the declaration'], sourceRefs: [source] });
+    const query = 'Does `' + source + '` contain `' + declaration + '`?';
+    const ask = () => executeTaskTool(dir, ledger, 'hypersabmemory_task_grounded_query', { taskId: task.id, query });
+
+    expect(ask()?.structuredContent).toMatchObject({
+      candidates: expect.arrayContaining([expect.objectContaining({ recordId: fact.id })]),
+      requirements: [expect.objectContaining({
+        role: 'implementation', verificationState: 'verified',
+        verifiedFacts: expect.arrayContaining([expect.objectContaining({ sourcePath: source })])
+      })]
+    });
+    expect(readSnapshot).toHaveBeenCalledTimes(1);
+
+    expect(engine.forget(fact.id)?.status).toBe('forgotten');
+    readSnapshot.mockClear();
+    const afterForget = ask();
+    expect(afterForget?.isError).not.toBe(true);
+    expect(afterForget?.structuredContent.candidates).toEqual(expect.any(Array));
+    expect(afterForget?.structuredContent.candidates).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ recordId: fact.id })])
+    );
+    expect(readSnapshot).toHaveBeenCalledTimes(1);
+
+    fs.writeFileSync(path.join(dir, source), declaration.replace('4', '5') + '\n');
+    expect(ask()?.structuredContent).toMatchObject({
+      canAssert: false,
+      staleSources: [expect.objectContaining({ path: source, status: 'modified' })]
+    });
+  } finally {
+    readSnapshot.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it('marks requested roles unresolved when no verified sources are available', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-task-missing-roles-'));

@@ -1364,7 +1364,8 @@ export function executeTaskTool(
       const crossFile = crossFileAnswer(workspaceDir, task, sources, query, conflicts);
       if (crossFile) return result(crossFile);
       if (isExplicitGroundedQuery(query)) {
-        const hybrid = new HybridSearchEngine(workspaceDir);
+        const snapshot = new TemporalMemoryEngine(workspaceDir).getActiveSnapshot();
+        const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => snapshot.records });
         const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts);
         return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources));
       }

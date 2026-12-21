@@ -83,7 +83,9 @@ function inspectTarball(file) {
   return {
     sha256: digest(bytes),
     integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
-    contentManifestSha256: contentManifest.sha256
+    contentManifestSha256: contentManifest.sha256,
+    contentManifestVersion: contentManifest.version,
+    contentManifestFormat: contentManifest.format
   };
 }
 
@@ -245,35 +247,64 @@ function candidateIdentity(bindAcceptance = true) {
   return {
     ...identity, ledgerSha256: digest(readFileSync(ledgerPath)),
     evaluatedCommit: ledger.candidateCommit, evaluatedTarballSha256: ledger.tarballSha256,
+    ...(typeof ledger.tarballIntegrity === 'string'
+      ? { evaluatedTarballIntegrity: ledger.tarballIntegrity }
+      : {}),
     ...(typeof ledger.contentManifestSha256 === 'string'
       ? { evaluatedContentManifestSha256: ledger.contentManifestSha256 }
+      : {}),
+    ...(ledger.contentManifestVersion !== undefined
+      ? { evaluatedContentManifestVersion: ledger.contentManifestVersion }
       : {})
   };
 }
 
-function assertMatchesAcceptanceArtifact(hashes, identity) {
-  assert.match(hashes.contentManifestSha256, /^[a-f0-9]{64}$/, 'invalid contentManifestSha256 digest');
-  if (identity.evaluatedContentManifestSha256) {
+export function assertMatchesAcceptanceArtifact(hashes, identity) {
+  assert.match(String(hashes?.sha256 ?? ''), /^[a-f0-9]{64}$/, 'invalid tarball sha256 digest');
+  assert.match(String(hashes?.integrity ?? ''), /^sha512-[A-Za-z0-9+/=]+$/, 'invalid tarball sha512 integrity');
+  assert.match(String(hashes?.contentManifestSha256 ?? ''), /^[a-f0-9]{64}$/, 'invalid contentManifestSha256 digest');
+
+  // Strict canonical acceptance binding: raw SHA-256 and SHA-512 integrity must always match.
+  // Never warn through a mismatch on legacy or modern ledgers.
+  assert.equal(
+    hashes.sha256,
+    identity.evaluatedTarballSha256,
+    'tarball SHA-256 does not match the evaluated acceptance ledger'
+  );
+  if (identity.evaluatedTarballIntegrity !== undefined) {
+    assert.equal(
+      hashes.integrity,
+      identity.evaluatedTarballIntegrity,
+      'tarball SHA-512 integrity does not match the evaluated acceptance ledger'
+    );
+  }
+  if (identity.evaluatedContentManifestSha256 !== undefined) {
+    assert.match(
+      String(identity.evaluatedContentManifestSha256),
+      /^[a-f0-9]{64}$/,
+      'acceptance ledger contentManifestSha256 is invalid'
+    );
     assert.equal(
       hashes.contentManifestSha256,
       identity.evaluatedContentManifestSha256,
       'packed content manifest does not match the evaluated acceptance ledger'
     );
-    return;
   }
-  if (hashes.sha256 !== identity.evaluatedTarballSha256) {
-    process.stderr.write(
-      `[release-candidate] legacy ledger has no contentManifestSha256; skipping cross-OS raw .tgz gzip mismatch (${hashes.sha256} vs ${identity.evaluatedTarballSha256})\n`
+  if (identity.evaluatedContentManifestVersion !== undefined) {
+    assert.equal(
+      hashes.contentManifestVersion,
+      identity.evaluatedContentManifestVersion,
+      'packed content manifest version does not match the evaluated acceptance ledger'
     );
   }
 }
 
-function verifyCandidateReceipt(directory, file, identity, sourceMode) {
+export function verifyCandidateReceipt(directory, file, identity, sourceMode) {
   const receipt = json(path.join(directory, sourceMode + '.json'));
   assert.equal(receipt.schemaVersion, 1);
   assert.equal(receipt.mode, sourceMode);
   assert.equal(receipt.passed, true, 'candidate ' + sourceMode + ' did not pass');
-  if (sourceMode === 'prepare') {
+  if (sourceMode === 'prepare' || sourceMode === 'prepare-from-artifact') {
     assert.equal(receipt.preflight?.eligible, true, 'candidate has no passing preflight');
   }
   const hashes = inspectTarball(file);
@@ -306,8 +337,8 @@ function pack(directory, file, identity) {
 
 async function main(mode, directory) {
   assert.ok(
-    ['pack', 'prepare', 'publish-dry-run', 'verify', 'publish', 'published'].includes(mode) && directory,
-    'usage: release-candidate.mjs pack|prepare|publish-dry-run|verify|publish|published DIRECTORY'
+    ['pack', 'prepare', 'prepare-from-artifact', 'publish-dry-run', 'verify', 'publish', 'published'].includes(mode) && directory,
+    'usage: release-candidate.mjs pack|prepare|prepare-from-artifact|publish-dry-run|verify|publish|published DIRECTORY'
   );
   const report = { schemaVersion: 1, mode, passed: false };
   mkdirSync(directory, { recursive: true });
@@ -318,6 +349,19 @@ async function main(mode, directory) {
     const file = path.join(directory, name + '-' + identity.version + '.tgz');
     if (mode === 'pack') {
       Object.assign(report.candidate, pack(directory, file, identity));
+    } else if (mode === 'prepare-from-artifact') {
+      // Strictly bind an already-packed canonical artifact (never repack locally).
+      report.preflight = runReleasePreflight();
+      assert.equal(report.preflight.eligible, true, 'release preflight denied publication');
+      const metadata = await registryMetadata();
+      checkRegistry(metadata, identity);
+      const hashes = inspectTarball(file);
+      assertMatchesAcceptanceArtifact(hashes, identity);
+      Object.assign(report.candidate, hashes, {
+        artifactSource: 'canonical-prebuilt',
+        latestBefore: metadata['dist-tags'].latest,
+        ...(metadata['dist-tags'].preview !== undefined ? { previewBefore: metadata['dist-tags'].preview } : {})
+      });
     } else if (mode === 'prepare') {
       report.preflight = runReleasePreflight();
       assert.equal(report.preflight.eligible, true, 'release preflight denied publication');
@@ -325,6 +369,7 @@ async function main(mode, directory) {
       checkRegistry(metadata, identity);
       const hashes = pack(directory, file, identity);
       Object.assign(report.candidate, hashes, {
+        artifactSource: 'local-repack',
         latestBefore: metadata['dist-tags'].latest,
         ...(metadata['dist-tags'].preview !== undefined ? { previewBefore: metadata['dist-tags'].preview } : {})
       });

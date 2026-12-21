@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import {
   classifyReleaseVersion,
   computeProtectedSubtreeHash,
@@ -18,7 +19,9 @@ import {
   runPreviewAcceptancePreflight,
   runPreviewPreflight,
   runReleasePreflight,
-  sanitizeChildEnv
+  sanitizeChildEnv,
+  TARBALL_MANIFEST_FORMAT,
+  TARBALL_MANIFEST_VERSION
 } from '../scripts/release-preflight.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -795,37 +798,142 @@ describe('Stable release acceptance gate', () => {
     }
   }, 30_000);
 
-  it('computes OS-independent content-manifest digests ignoring CRLF/mtime/gzip differences', () => {
+  it('computes versioned length-framed manifest digests ignoring archive headers while sensitivity-checking bytes, modes, and paths', () => {
+    const buildTgz = (entries: Array<{ name: string; content?: Buffer; mode?: number; type?: string; mtime?: number }>) => {
+      const blocks: Buffer[] = [];
+      for (const entry of entries) {
+        const hdr = Buffer.alloc(512, 0);
+        const nameBuf = Buffer.from(entry.name, 'utf8');
+        nameBuf.copy(hdr, 0, 0, Math.min(nameBuf.length, 100));
+        const mode = (entry.mode ?? 0o644).toString(8).padStart(7, '0') + '\0';
+        hdr.write(mode, 100, 'ascii');
+        hdr.write('0000000\0', 108, 'ascii');
+        hdr.write('0000000\0', 116, 'ascii');
+        const payload = entry.content ?? Buffer.alloc(0);
+        hdr.write(payload.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+        hdr.write((entry.mtime ?? 0).toString(8).padStart(11, '0') + '\0', 136, 'ascii');
+        hdr.fill(0x20, 148, 156);
+        hdr.write(entry.type ?? '0', 156, 'ascii');
+        hdr.write('ustar\0', 257, 'ascii');
+        hdr.write('00', 263, 'ascii');
+        let sum = 0;
+        for (let i = 0; i < 512; i += 1) sum += hdr[i];
+        hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+        blocks.push(hdr);
+        if (payload.length > 0) {
+          const pad = (512 - (payload.length % 512)) % 512;
+          blocks.push(payload, Buffer.alloc(pad, 0));
+        }
+      }
+      blocks.push(Buffer.alloc(1024, 0));
+      return gzipSync(Buffer.concat(blocks));
+    };
+
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-manifest-test-'));
+    const write = (name: string, buf: Buffer) => {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, buf);
+      return p;
+    };
     try {
-      const aDir = path.join(tmp, 'a');
-      const bDir = path.join(tmp, 'b');
-      fs.mkdirSync(path.join(aDir, 'package'), { recursive: true });
-      fs.mkdirSync(path.join(bDir, 'package'), { recursive: true });
-      fs.writeFileSync(path.join(aDir, 'package', 'index.js'), 'export const x = 1;\r\nexport const y = 2;\r\n', 'utf8');
-      fs.writeFileSync(path.join(bDir, 'package', 'index.js'), 'export const x = 1;\nexport const y = 2;\n', 'utf8');
-      fs.writeFileSync(path.join(aDir, 'package', 'bin.dat'), Buffer.from([0, 1, 2, 13, 10, 3]));
-      fs.writeFileSync(path.join(bDir, 'package', 'bin.dat'), Buffer.from([0, 1, 2, 13, 10, 3]));
-      const past = new Date('2020-01-01T00:00:00Z');
-      const future = new Date('2026-06-01T00:00:00Z');
-      fs.utimesSync(path.join(aDir, 'package', 'index.js'), past, past);
-      fs.utimesSync(path.join(bDir, 'package', 'index.js'), future, future);
+      const jsLf = Buffer.from('export const x = 1;\nexport const y = 2;\n', 'utf8');
+      const jsCrlf = Buffer.from('export const x = 1;\r\nexport const y = 2;\r\n', 'utf8');
+      const opaqueBin = Buffer.from([0x01, 0x0d, 0x0a, 0x02, 0xfe]); // NUL-free with CRLF!
 
-      const tgzA = path.join(tmp, 'a.tgz');
-      const tgzB = path.join(tmp, 'b.tgz');
-      execFileSync('tar', ['-czf', tgzA, '-C', aDir, 'package']);
-      execFileSync('tar', ['-czf', tgzB, '-C', bDir, 'package']);
+      const base = computeTarballManifestDigest(
+        write('base.tgz', buildTgz([
+          { name: 'package/index.js', content: jsLf, mode: 0o644, mtime: 100 },
+          { name: 'package/bin.dat', content: opaqueBin, mode: 0o644, mtime: 100 }
+        ]))
+      );
+      expect(base.version).toBe(TARBALL_MANIFEST_VERSION);
+      expect(base.format).toBe(TARBALL_MANIFEST_FORMAT);
+      expect(base.fileCount).toBe(2);
 
-      const digestA = computeTarballManifestDigest(tgzA);
-      const digestB = computeTarballManifestDigest(tgzB);
-      expect(digestA.fileCount).toBe(2);
-      expect(digestA.sha256).toBe(digestB.sha256);
+      // Different mtime / entry order -> IDENTICAL digest
+      const headerDiff = computeTarballManifestDigest(
+        write('hdr.tgz', buildTgz([
+          { name: 'package/bin.dat', content: opaqueBin, mode: 0o644, mtime: 999999 },
+          { name: 'package/index.js', content: jsLf, mode: 0o644, mtime: 999999 }
+        ]))
+      );
+      expect(headerDiff.sha256).toBe(base.sha256);
 
-      // Mutating a single byte changes the manifest digest
-      fs.writeFileSync(path.join(bDir, 'package', 'index.js'), 'export const x = 1;\nexport const y = 3;\n', 'utf8');
-      const tgzC = path.join(tmp, 'c.tgz');
-      execFileSync('tar', ['-czf', tgzC, '-C', bDir, 'package']);
-      expect(computeTarballManifestDigest(tgzC).sha256).not.toBe(digestA.sha256);
+      // Changed CRLF vs LF bytes MUST change digest (exact raw bytes preserved)
+      const crlfDiff = computeTarballManifestDigest(
+        write('crlf.tgz', buildTgz([
+          { name: 'package/index.js', content: jsCrlf, mode: 0o644 },
+          { name: 'package/bin.dat', content: opaqueBin, mode: 0o644 }
+        ]))
+      );
+      expect(crlfDiff.sha256).not.toBe(base.sha256);
+
+      // Changed opaque NUL-free binary byte MUST change digest
+      const binDiff = computeTarballManifestDigest(
+        write('bin.tgz', buildTgz([
+          { name: 'package/index.js', content: jsLf, mode: 0o644 },
+          { name: 'package/bin.dat', content: Buffer.from([0x01, 0x0a, 0x02, 0xfe]), mode: 0o644 }
+        ]))
+      );
+      expect(binDiff.sha256).not.toBe(base.sha256);
+
+      // Changed executable bit MUST change digest
+      const modeDiff = computeTarballManifestDigest(
+        write('mode.tgz', buildTgz([
+          { name: 'package/index.js', content: jsLf, mode: 0o755 },
+          { name: 'package/bin.dat', content: opaqueBin, mode: 0o644 }
+        ]))
+      );
+      expect(modeDiff.sha256).not.toBe(base.sha256);
+
+      // Added or removed file MUST change digest
+      const extraFile = computeTarballManifestDigest(
+        write('extra.tgz', buildTgz([
+          { name: 'package/index.js', content: jsLf, mode: 0o644 },
+          { name: 'package/bin.dat', content: opaqueBin, mode: 0o644 },
+          { name: 'package/extra.js', content: Buffer.from('// extra\n'), mode: 0o644 }
+        ]))
+      );
+      expect(extraFile.sha256).not.toBe(base.sha256);
+      const removedFile = computeTarballManifestDigest(
+        write('removed.tgz', buildTgz([{ name: 'package/index.js', content: jsLf, mode: 0o644 }]))
+      );
+      expect(removedFile.sha256).not.toBe(base.sha256);
+
+      // Unsafe, nonregular, duplicate, case-colliding, and file/dir-colliding entries rejected
+      expect(() =>
+        computeTarballManifestDigest(write('trav.tgz', buildTgz([{ name: 'package/../evil.js', content: jsLf }])))
+      ).toThrow(/Unsafe/);
+      expect(() =>
+        computeTarballManifestDigest(write('abs.tgz', buildTgz([{ name: '/etc/passwd', content: jsLf }])))
+      ).toThrow(/Unsafe/);
+      expect(() =>
+        computeTarballManifestDigest(write('bs.tgz', buildTgz([{ name: 'package\\evil.js', content: jsLf }])))
+      ).toThrow(/Unsafe/);
+      expect(() =>
+        computeTarballManifestDigest(write('sym.tgz', buildTgz([{ name: 'package/link', type: '2' }])))
+      ).toThrow(/Nonregular/);
+      expect(() =>
+        computeTarballManifestDigest(write('hard.tgz', buildTgz([{ name: 'package/hlink', type: '1' }])))
+      ).toThrow(/Nonregular/);
+      expect(() =>
+        computeTarballManifestDigest(write('dup.tgz', buildTgz([
+          { name: 'package/a.js', content: jsLf },
+          { name: 'package/a.js', content: jsLf }
+        ])))
+      ).toThrow(/Duplicate/);
+      expect(() =>
+        computeTarballManifestDigest(write('case.tgz', buildTgz([
+          { name: 'package/a.js', content: jsLf },
+          { name: 'package/A.js', content: jsLf }
+        ])))
+      ).toThrow(/Case-colliding/);
+      expect(() =>
+        computeTarballManifestDigest(write('fdir.tgz', buildTgz([
+          { name: 'package/foo', content: jsLf },
+          { name: 'package/foo/bar.js', content: jsLf }
+        ])))
+      ).toThrow(/Colliding file\/directory/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  assertMatchesAcceptanceArtifact,
   buildNpmPublishArgs,
   checkRegistry,
   expectedReleaseEnvironment,
@@ -11,8 +12,11 @@ import {
   releaseChannel,
   runIsolatedNpmPublish,
   validateReleaseEnvironment,
-  validateScopedDeltaGitDiff
+  validateScopedDeltaGitDiff,
+  verifyCandidateReceipt
 } from '../scripts/release-candidate.mjs';
+import { createHash } from 'node:crypto';
+import { computeTarballManifestDigest } from '../scripts/release-preflight.mjs';
 
 const preview = { version: '1.5.0-preview.1', tag: 'preview', latestBefore: '1.4.1', integrity: 'sha512-candidate' };
 const metadata = () => ({
@@ -207,6 +211,128 @@ describe('release candidate policy', () => {
       expect(stableDryRes.stderr + stableDryRes.stdout).toContain('Publishing to https://registry.npmjs.org/ with tag latest');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('strictly enforces canonical tarball SHA-256, SHA-512 integrity, manifest version/digest, and legacy mismatch rejection', () => {
+    const validHashes = {
+      sha256: '1'.repeat(64),
+      integrity: 'sha512-' + Buffer.from('canonical-bytes').toString('base64'),
+      contentManifestSha256: '2'.repeat(64),
+      contentManifestVersion: 2
+    };
+    const fullIdentity = {
+      evaluatedTarballSha256: validHashes.sha256,
+      evaluatedTarballIntegrity: validHashes.integrity,
+      evaluatedContentManifestSha256: validHashes.contentManifestSha256,
+      evaluatedContentManifestVersion: 2
+    };
+
+    // Exact canonical match passes
+    expect(() => assertMatchesAcceptanceArtifact(validHashes, fullIdentity)).not.toThrow();
+
+    // Legacy ledger (no manifest) passes ONLY on exact raw SHA-256 equality
+    expect(() =>
+      assertMatchesAcceptanceArtifact(validHashes, { evaluatedTarballSha256: validHashes.sha256 })
+    ).not.toThrow();
+
+    // Legacy mismatch MUST throw (never warn through)
+    expect(() =>
+      assertMatchesAcceptanceArtifact(validHashes, { evaluatedTarballSha256: '9'.repeat(64) })
+    ).toThrow(/SHA-256/);
+
+    // Swapped tarball (matching manifest, different raw SHA-256) MUST throw
+    expect(() =>
+      assertMatchesAcceptanceArtifact({ ...validHashes, sha256: '3'.repeat(64) }, fullIdentity)
+    ).toThrow(/SHA-256/);
+
+    // Wrong SHA-512 integrity MUST throw
+    expect(() =>
+      assertMatchesAcceptanceArtifact(
+        { ...validHashes, integrity: 'sha512-' + Buffer.from('tampered').toString('base64') },
+        fullIdentity
+      )
+    ).toThrow(/SHA-512 integrity/);
+
+    // Invalid or absent manifest digest MUST throw
+    expect(() =>
+      assertMatchesAcceptanceArtifact({ ...validHashes, contentManifestSha256: '' }, fullIdentity)
+    ).toThrow(/contentManifestSha256/);
+    expect(() =>
+      assertMatchesAcceptanceArtifact(validHashes, { ...fullIdentity, evaluatedContentManifestSha256: 'bad' })
+    ).toThrow(/invalid/);
+    expect(() =>
+      assertMatchesAcceptanceArtifact(validHashes, { ...fullIdentity, evaluatedContentManifestSha256: '4'.repeat(64) })
+    ).toThrow(/manifest/);
+
+    // Manifest version mismatch MUST throw
+    expect(() =>
+      assertMatchesAcceptanceArtifact(validHashes, { ...fullIdentity, evaluatedContentManifestVersion: 1 })
+    ).toThrow(/version/);
+  });
+
+  it('verifies prepare-from-artifact receipts and rejects swapped tarballs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-artifact-receipt-'));
+    try {
+      const pkgDir = path.join(tmp, 'pkg');
+      fs.mkdirSync(pkgDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.7.0' }), 'utf8');
+      const packed = invokeNpm(['pack', '--ignore-scripts', '--pack-destination', tmp], {
+        cwd: pkgDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 30_000
+      });
+      expect(packed.status).toBe(0);
+      const tgz = path.join(tmp, 'hypersabmemory-1.7.0.tgz');
+      const raw = fs.readFileSync(tgz);
+      const sha256 = createHash('sha256').update(raw).digest('hex');
+      const integrity = 'sha512-' + createHash('sha512').update(raw).digest('base64');
+      const manifest = computeTarballManifestDigest(tgz);
+      const identity = {
+        name: 'hypersabmemory',
+        version: '1.7.0',
+        tag: 'latest',
+        commit: 'a'.repeat(40),
+        evaluatedCommit: 'a'.repeat(40),
+        evaluatedTarballSha256: sha256,
+        evaluatedTarballIntegrity: integrity,
+        evaluatedContentManifestSha256: manifest.sha256,
+        evaluatedContentManifestVersion: manifest.version
+      };
+      const receipt = {
+        schemaVersion: 1,
+        mode: 'prepare-from-artifact',
+        passed: true,
+        preflight: { eligible: true },
+        candidate: {
+          ...identity,
+          sha256,
+          integrity,
+          contentManifestSha256: manifest.sha256,
+          contentManifestVersion: manifest.version,
+          contentManifestFormat: manifest.format
+        }
+      };
+      fs.writeFileSync(path.join(tmp, 'prepare-from-artifact.json'), JSON.stringify(receipt, null, 2), 'utf8');
+      expect(verifyCandidateReceipt(tmp, tgz, identity, 'prepare-from-artifact').sha256).toBe(sha256);
+
+      // Tampering with a single byte in the tarball must fail receipt verification
+      const tampered = path.join(tmp, 'tampered.tgz');
+      const mutated = Buffer.from(raw);
+      mutated[mutated.length - 1] ^= 0xff;
+      fs.writeFileSync(tampered, mutated);
+      expect(() => verifyCandidateReceipt(tmp, tampered, identity, 'prepare-from-artifact')).toThrow();
+
+      // Failing preflight in prepare-from-artifact receipt must fail verification
+      fs.writeFileSync(
+        path.join(tmp, 'prepare-from-artifact.json'),
+        JSON.stringify({ ...receipt, preflight: { eligible: false } }, null, 2),
+        'utf8'
+      );
+      expect(() => verifyCandidateReceipt(tmp, tgz, identity, 'prepare-from-artifact')).toThrow(/passing preflight/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
 });
