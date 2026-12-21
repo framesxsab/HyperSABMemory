@@ -236,13 +236,14 @@ describe('fail-closed release preflight guard', () => {
     expect(releaseWorkflow).toContain('windows-latest');
     expect(releaseWorkflow).toContain('macos-latest');
     expect(releaseWorkflow).toContain('needs: gates');
-    expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag'");
+    expect(releaseWorkflow).toContain('qualifiedArtifactRunId');
+    expect(releaseWorkflow).toContain('prepare-from-artifact');
     expect(releaseWorkflow).toContain('publish-preview:');
     expect(releaseWorkflow).toContain('publish-stable:');
     expect(releaseWorkflow).toContain('environment: npm-preview');
     expect(releaseWorkflow).toContain('environment: npm-stable');
-    expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')");
-    expect(releaseWorkflow).toContain("if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')");
+    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')");
+    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')");
     expect(releaseWorkflow).toContain('id-token: write');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = preview');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = latest');
@@ -943,6 +944,14 @@ describe('Stable release acceptance gate', () => {
         ])))
       ).toThrow(/Case-folded file\/directory ancestor collision/);
 
+      // Case-colliding sibling directories rejected (package/Sub/a.js vs package/sub/b.js)
+      expect(() =>
+        computeTarballManifestDigest(write('case-dir.tgz', buildTgz([
+          { name: 'package/Sub/a.js', content: jsLf },
+          { name: 'package/sub/b.js', content: jsLf }
+        ])))
+      ).toThrow(/Case-colliding sibling directories/);
+
       // Missing package/ root rejected
       expect(() =>
         computeTarballManifestDigest(write('noroot.tgz', buildTgz([{ name: 'index.js', content: jsLf }])))
@@ -1144,16 +1153,21 @@ describe('Stable release acceptance gate', () => {
       const badJsonRes = runReleasePreflight({ cwd: tmp, acceptanceLedgerPath: badJsonPath, checkBuildArtifact: false });
       expect(badJsonRes.eligible).toBe(false);
       expect(badJsonRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_LEDGER_MALFORMED');
+
+      // 2. Self-contained moved-repo drift check (works in a .git-less git archive export):
+      // restore pinned ledger and advance BOTH source bytes and HEAD commit from candidateCommit.
+      fs.writeFileSync(pinnedPath, JSON.stringify(pinnedLedger, null, 2), 'utf8');
+      fs.writeFileSync(path.join(tmp, 'src', 'index.ts'), 'export const v = 1000;\n', 'utf8');
+      git('add', '.');
+      git('commit', '-m', 'moved-past-candidate');
+      const movedRes = runReleasePreflight({ cwd: tmp, checkBuildArtifact: false });
+      expect(movedRes.eligible).toBe(false);
+      const movedCodes = movedRes.failureReasons.map((r: { code: string }) => r.code).sort();
+      expect(movedCodes).toContain('SRC_TREE_HASH_MISMATCH');
+      expect(movedCodes).toContain('STABLE_CANDIDATE_COMMIT_MISMATCH');
+      expect(movedRes.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-
-    // 2. Real historical v1.6.1 ledger against moved repo MUST explicitly fail with exact drift codes!
-    const movedRes = runReleasePreflight({ cwd: repoRoot, checkBuildArtifact: false });
-    expect(movedRes.eligible).toBe(false);
-    const movedCodes = movedRes.failureReasons.map((r: { code: string }) => r.code).sort();
-    expect(movedCodes).toContain('SRC_TREE_HASH_MISMATCH');
-    expect(movedCodes).toContain('STABLE_CANDIDATE_COMMIT_MISMATCH');
-    expect(movedRes.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
   });
 });

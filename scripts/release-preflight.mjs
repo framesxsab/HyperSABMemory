@@ -269,7 +269,11 @@ function parseTarEntriesStrict(tarBytes) {
       const prefixPath = parts.slice(0, i).join('/');
       dirPrefixes.add(prefixPath);
       const foldedPrefix = prefixPath.toLowerCase();
-      if (!foldedDirPrefixes.has(foldedPrefix)) {
+      const priorDir = foldedDirPrefixes.get(foldedPrefix);
+      if (priorDir && priorDir !== prefixPath) {
+        throw new Error(`Case-colliding sibling directories rejected: ${priorDir} vs ${prefixPath}`);
+      }
+      if (!priorDir) {
         foldedDirPrefixes.set(foldedPrefix, prefixPath);
       }
     }

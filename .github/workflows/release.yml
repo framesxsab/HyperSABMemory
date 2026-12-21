@@ -50,19 +50,62 @@ jobs:
       - run: npm run eval:baseline
       - run: npm run package:smoke
       - run: npm run release:preflight
-      - name: Download pre-qualified canonical tarball (when supplied)
-        if: runner.os == 'Linux' && inputs.qualified_artifact_run_id != ''
+      - name: Resolve canonical artifact source (never repack on tags)
+        id: artifact
+        if: runner.os == 'Linux'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_RUN_ID: ${{ inputs.qualified_artifact_run_id }}
+          INPUT_ARTIFACT_ID: ${{ inputs.expected_artifact_id }}
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const eventName = process.env.EVENT_NAME;
+            const refType = process.env.REF_TYPE;
+            let runId = (process.env.INPUT_RUN_ID || '').trim();
+            let artifactId = (process.env.INPUT_ARTIFACT_ID || '').trim();
+            if (!runId && refType === 'tag') {
+              const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+              const ledgerPath = 'docs/acceptance/v' + version + '-acceptance.json';
+              if (!fs.existsSync(ledgerPath)) {
+                console.error('Missing acceptance ledger for tag release: ' + ledgerPath);
+                process.exit(1);
+              }
+              const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+              runId = String(ledger.qualifiedArtifactRunId || '').trim();
+              if (!runId) {
+                console.error('Tag release requires qualifiedArtifactRunId in ' + ledgerPath + ' or workflow_dispatch input qualified_artifact_run_id (refusing to repack on tags).');
+                process.exit(1);
+              }
+              if (!artifactId && typeof ledger.tarballSha256 === 'string' && /^[a-f0-9]{64}$/.test(ledger.tarballSha256)) {
+                artifactId = 'sha256:' + ledger.tarballSha256;
+              }
+            }
+            if (runId && !/^[0-9]+$/.test(runId)) {
+              console.error('Invalid qualified artifact run ID: ' + runId);
+              process.exit(1);
+            }
+            if (eventName === 'push' && refType === 'tag' && !runId) {
+              console.error('Refusing to repack on push tag without a qualified artifact run ID.');
+              process.exit(1);
+            }
+            const lines = ['run_id=' + runId, 'artifact_id=' + artifactId];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join('\n') + '\n');
+          "
+      - name: Download pre-qualified canonical tarball (when resolved)
+        if: runner.os == 'Linux' && steps.artifact.outputs.run_id != ''
         uses: actions/download-artifact@v4
         with:
           name: npm-candidate
           path: ${{ runner.temp }}/npm-candidate
-          run-id: ${{ inputs.qualified_artifact_run_id }}
+          run-id: ${{ steps.artifact.outputs.run_id }}
           github-token: ${{ github.token }}
       - name: Prepare, smoke, and dry-run publish the single canonical tarball
         if: runner.os == 'Linux'
         env:
-          EXPECTED_ARTIFACT_ID: ${{ inputs.expected_artifact_id }}
-          QUALIFIED_RUN_ID: ${{ inputs.qualified_artifact_run_id }}
+          EXPECTED_ARTIFACT_ID: ${{ steps.artifact.outputs.artifact_id }}
+          QUALIFIED_RUN_ID: ${{ steps.artifact.outputs.run_id }}
         run: |
           if [ -n "$QUALIFIED_RUN_ID" ]; then
             npm run release:candidate -- prepare-from-artifact "$RUNNER_TEMP/npm-candidate"
@@ -80,7 +123,7 @@ jobs:
 
   publish-preview:
     needs: gates
-    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')
     runs-on: ubuntu-latest
     environment: npm-preview
     permissions:
@@ -127,7 +170,7 @@ jobs:
 
   publish-stable:
     needs: gates
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     environment: npm-stable
     permissions:

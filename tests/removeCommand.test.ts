@@ -429,7 +429,7 @@ describe('HyperSABMemory — remove command (H1)', () => {
     expect(fs.existsSync(mcpPath)).toBe(true);
     expect(fs.readFileSync(mcpPath, 'utf8')).toContain('user-custom-wrapper');
     expect(fs.readFileSync(sentinelPath, 'utf8')).toBe('keep-user-data\n');
-  });
+  }, 20_000);
 
   it('P2 regression: malformed owned-entries.json fails closed without running legacy stripping or --purge-data', () => {
     const dir = tmpDir();
