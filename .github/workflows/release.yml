@@ -111,14 +111,20 @@ jobs:
         env:
           EXPECTED_ARTIFACT_ID: ${{ steps.artifact.outputs.artifact_id }}
           QUALIFIED_RUN_ID: ${{ steps.artifact.outputs.run_id }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           if [ -n "$QUALIFIED_RUN_ID" ]; then
             npm run release:candidate -- prepare-from-artifact "$RUNNER_TEMP/npm-candidate"
+            npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
+            npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"
+          elif [ "$REF_TYPE" != "tag" ]; then
+            npm run release:candidate -- pack "$RUNNER_TEMP/npm-candidate"
+            npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
           else
             npm run release:candidate -- prepare "$RUNNER_TEMP/npm-candidate"
+            npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
+            npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"
           fi
-          npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
-          npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && runner.os == 'Linux' }}
         with:

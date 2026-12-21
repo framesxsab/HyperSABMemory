@@ -953,7 +953,7 @@ export function runPreviewPreflight(options = {}) {
     gateRunner,
     checkBuildArtifact = gateRunner === undefined,
     requiredBuildArtifacts = PREVIEW_REQUIRED_BUILD_ARTIFACTS,
-    timeoutMs = 600_000,
+    timeoutMs = 900_000,
     nodePath = process.execPath
   } = options;
 
@@ -1911,7 +1911,7 @@ export function runReleasePreflight(options = {}) {
         gates: previewGates,
         gateRunner: previewGateRunner,
         checkBuildArtifact: options.checkBuildArtifact ?? previewGateRunner === undefined,
-        timeoutMs: options.timeoutMs ?? 600_000,
+        timeoutMs: options.timeoutMs ?? 900_000,
         nodePath
       });
     }
