@@ -1,27 +1,26 @@
 /**
- * HyperSABMemory — Unified Warm Lifecycle Engine & Harness Adapter Contract (Phase 2 / Pillar 2)
+ * HyperSABMemory — Unified Warm Lifecycle Engine & Trusted Codex Host Contract (Phase 2 / Pillar 2, hardened)
  *
- * Implements the single `HarnessAdapter` boundary (detect, plan, decode, encode) for:
- *   - Codex local (`codex`)
- *   - Claude Code (`claude`)
- *   - Gemini CLI (`gemini-cli` — explicitly labels deferred compaction recovery)
+ * Implements one real documented host contract end-to-end (Codex local hooks using nested
+ * `{ matcher, hooks: [{ type: 'command', command }] }` schemas + an isolated, non-model-visible,
+ * session-bound authenticated local host channel). Unproven hosts (Claude Code, Gemini CLI) are
+ * explicitly marked advisory-only and refuse to emit broken hook plans.
  *
- * Strict Zero-Tax Idle Gate:
- *   Unbound or irrelevant events return `{ kind: 'silent' }` immediately from an
- *   in-memory map with ZERO Git calls, ZERO AST parsing, ZERO DB opens, and ZERO
- *   model-visible tokens. Cold Node process spawn hooks are never installed on the
- *   idle/hot path.
- *
- * Trust boundary:
- *   Ordinary MCP submissions default to `trust: 'untrusted'` (advisory only).
- *   Enforcement-grade recording and denials require `trusted_in_process` or
- *   `host_isolated` channel authentication.
+ * Trust & safety invariants (P3, P4):
+ *   - Per-event authentication via timing-safe comparison against a non-model-visible channel
+ *     credential; ordinary MCP submissions stay strictly advisory (`untrusted`).
+ *   - Native tool payload decoding (`Bash`, `apply_patch`, `exit_code`) with local file SHA-256.
+ *   - Complete-evidence requirement: incomplete single failures remain advisory.
+ *   - Scoped `(canonicalRoot, taskId, taskRevision)` rejection store with TTL, immediate pass
+ *     invalidation, override authority check, and strict cross-task isolation.
+ *   - Persistent compaction snapshots in private local state (`0o600`) with verified `stateDigest`,
+ *     authoritative `TaskLedger` rebuild on reload, full live target-byte hashing, and real
+ *     `TASK_COMMIT_UNCERTAIN` reconciliation by rereading `tasks.json`.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { withFileLock } from '../memory/fileLock.js';
 import type { TaskLedger, TaskRecord } from '../memory/taskLedger.js';
 import { canonicalPath, checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import {
@@ -33,6 +32,7 @@ import {
   readOwnedEntries,
   readPrivateInversePatch,
   removePrivateInversePatch,
+  resolvePrivateStateRoot,
   savePrivateInversePatch,
   withInstallLock,
   writeOwnedEntries,
@@ -71,13 +71,23 @@ export type CompactionRecoveryMode = 'synchronous' | 'deferred' | 'unsupported';
 export interface Profile {
   host: 'codex' | 'claude' | 'gemini-cli';
   surface: string;
-  transport: 'warm_mcp' | 'in_process';
+  transport: 'warm_mcp' | 'in_process' | 'host_channel';
   configPaths: string[];
   events: string[];
   compactionRecovery: CompactionRecoveryMode;
   supportsDeny: boolean;
   requiresTrustReview: boolean;
+  status: 'supported' | 'advisory_only';
   coldSpawnAllowed: false;
+}
+
+export class UnsupportedHostLifecycleError extends Error {
+  public readonly host: string;
+  constructor(host: string, message: string) {
+    super(message);
+    this.name = 'UnsupportedHostLifecycleError';
+    this.host = host;
+  }
 }
 
 export interface ConfigEdit {
@@ -95,8 +105,12 @@ export interface SessionBinding {
   actor: string;
   parentActor?: string;
   taskId?: string;
+  taskRevision?: number;
   trust: HostTrustLevel;
+  /** Non-model-visible session channel credential; never exposed to model context. */
   channelToken?: string;
+  /** Separate capability token authorizing explicit override bypasses. */
+  overrideToken?: string;
   missionId?: string;
 }
 
@@ -129,7 +143,11 @@ export type HostReply = Record<string, unknown>;
 export interface HarnessAdapter {
   readonly host: Profile['host'];
   detect(root: string): Profile | undefined;
-  plan(profile: Profile, installed: OwnedEntry[], options?: { workspaceDir?: string; localBinPath?: string; pluginVersion?: string }): ConfigEdit[];
+  plan(
+    profile: Profile,
+    installed: OwnedEntry[],
+    options?: { workspaceDir?: string; localBinPath?: string; pluginVersion?: string; channelId?: string }
+  ): ConfigEdit[];
   decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined;
   encode(outcome: Outcome, event: EventKind): HostReply;
 }
@@ -147,19 +165,23 @@ export interface QuarantineExecutionInput {
 export interface StoredRejectionReceipt {
   receiptId: string;
   executionDigest: string;
+  canonicalRoot: string;
+  taskId: string;
+  taskRevision: number;
   diagnosticCode: string;
   failingTestId?: string;
   paths: string[];
   preimageHashes: Record<string, string>;
   postimageHashes: Record<string, string>;
+  checkId?: string;
   recordedAt: string;
+  expiresAtMs: number;
   basis: 'verified_runtime' | 'repeated_deterministic' | 'advisory';
-  taskId?: string;
-  taskRevision?: number;
 }
 
 export interface CompactionSnapshot {
-  schemaVersion: 1;
+  schemaVersion: 2;
+  canonicalRoot: string;
   taskId: string;
   actor: string;
   revision: number;
@@ -183,6 +205,24 @@ export interface ReserveWriteCheck {
   receiptId?: string;
 }
 
+export interface HandleEventOptions {
+  /** Per-event authentication proof compared via timingSafeEqual against the non-model-visible channel secret. */
+  channelToken?: string;
+  /** Per-event override capability token required to authorize `overrideApproved: true`. */
+  overrideToken?: string;
+  recoveryMode?: CompactionRecoveryMode;
+  expectedLedgerRevision?: number;
+  /** Override rejection TTL ms (default: 30 minutes). */
+  rejectionTtlMs?: number;
+  /** Explicitly flag that the caller observed an uncertain commit requiring tasks.json reconciliation. */
+  reconcileUncertain?: boolean;
+  /** Clock override for deterministic TTL/expiry tests. */
+  nowMs?: number;
+}
+
+export const DEFAULT_REJECTION_TTL_MS = 30 * 60_000;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
 const SECRET_DIAGNOSTIC_RE =
   /(?:-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[a-z0-9+._~/-]{6,}|(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*\S|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16})/i;
 
@@ -191,6 +231,75 @@ export function redactDiagnosticCode(raw: string | undefined): string {
   const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
   if (!cleaned || SECRET_DIAGNOSTIC_RE.test(cleaned)) return 'REDACTED_DIAGNOSTIC';
   return cleaned.slice(0, 80);
+}
+
+function constantTimeTokenMatch(expected: string | undefined, provided: string | undefined): boolean {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function normRootKey(workspaceDir: string): string {
+  const c = canonicalPath(workspaceDir);
+  return process.platform === 'win32' ? c.toLowerCase() : c;
+}
+
+function computeSnapshotDigest(canonical: Omit<CompactionSnapshot, 'stateDigest' | 'flushedAt' | 'reconcileRequired'>): string {
+  return createHash('sha256').update('HSM-COMPACT-V2\0', 'utf8').update(JSON.stringify(canonical), 'utf8').digest('hex');
+}
+
+function readLocalFileSha256(workspaceDir: string, relPath: string): string | null {
+  try {
+    const check = checkContainedWorkspacePath(workspaceDir, relPath, 'file');
+    if (!check.ok || !check.exists) return null;
+    const stat = fs.lstatSync(check.absPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
+    return computeBytesSha256(fs.readFileSync(check.absPath));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Provisions a private local (`0o600`) non-model-visible session credential for an
+ * isolated host lifecycle channel outside the repository.
+ */
+export function provisionHostChannelSecret(
+  workspaceDir: string,
+  sessionId: string,
+  privateStateRoot?: string
+): { token: string; tokenPath: string } {
+  if (!/^[a-zA-Z0-9._-]{1,80}$/.test(sessionId)) {
+    throw new Error(`Invalid host channel sessionId: ${sessionId}`);
+  }
+  const wsHash = createHash('sha256').update(normRootKey(workspaceDir)).digest('hex').slice(0, 24);
+  const dir = path.join(resolvePrivateStateRoot(privateStateRoot, workspaceDir), 'channels', wsHash);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tokenPath = path.join(dir, `${sessionId}.token`);
+  const token = randomBytes(32).toString('hex');
+  const tmp = `${tokenPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, tokenPath);
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(tokenPath, 0o600); } catch {}
+  }
+  return { token, tokenPath };
+}
+
+export function readHostChannelSecret(
+  workspaceDir: string,
+  sessionId: string,
+  privateStateRoot?: string
+): string | null {
+  if (!/^[a-zA-Z0-9._-]{1,80}$/.test(sessionId)) return null;
+  const wsHash = createHash('sha256').update(normRootKey(workspaceDir)).digest('hex').slice(0, 24);
+  const tokenPath = path.join(resolvePrivateStateRoot(privateStateRoot, workspaceDir), 'channels', wsHash, `${sessionId}.token`);
+  const stat = fs.lstatSync(tokenPath, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 256) return null;
+  const token = fs.readFileSync(tokenPath, 'utf8').trim();
+  return /^[a-f0-9]{64}$/.test(token) ? token : null;
 }
 
 /**
@@ -208,7 +317,7 @@ export function computeExecutionQuarantineDigest(input: {
   const canonical: QuarantineExecutionInput = {
     version: 'hsm-quarantine-v1',
     paths: [...input.paths]
-      .map(p => ({ path: p.path.replace(/\\/g, '/'), sha256: p.sha256 }))
+      .map((p) => ({ path: p.path.replace(/\\/g, '/'), sha256: p.sha256 }))
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.sha256.localeCompare(b.sha256))),
     postimageHashes: Object.entries(input.postimageHashes ?? {})
       .map(([p, h]) => ({ path: p.replace(/\\/g, '/'), sha256: h }))
@@ -224,6 +333,26 @@ export function computeExecutionQuarantineDigest(input: {
     .update('HSM-QUARANTINE-V1\0', 'utf8')
     .update(JSON.stringify(canonical), 'utf8')
     .digest('hex');
+}
+
+function extractApplyPatchPaths(patchText: string): string[] {
+  const found = new Set<string>();
+  for (const line of patchText.split(/\r?\n/)) {
+    const m = line.match(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$/);
+    if (m && m[1]) found.add(m[1].replace(/\\/g, '/').replace(/^\.\//, ''));
+  }
+  return [...found];
+}
+
+function tokenizeSimpleCommand(cmd: string): string[] {
+  const tokens: string[] = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cmd)) !== null) {
+    tokens.push(m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]);
+    if (tokens.length >= 32) break;
+  }
+  return tokens;
 }
 
 function normalizeEventInput(raw: Record<string, unknown>, fallbackKind: EventKind, binding: SessionBinding): RelayEventInput | undefined {
@@ -249,23 +378,83 @@ function normalizeEventInput(raw: Record<string, unknown>, fallbackKind: EventKi
     toolClass = 'mcp';
   }
 
+  // Decode real native tool_input and tool_response payloads (Bash, apply_patch, exit_code)!
+  const toolInput = raw.tool_input && typeof raw.tool_input === 'object' && !Array.isArray(raw.tool_input)
+    ? (raw.tool_input as Record<string, unknown>)
+    : undefined;
+  const toolResponse = raw.tool_response && typeof raw.tool_response === 'object' && !Array.isArray(raw.tool_response)
+    ? (raw.tool_response as Record<string, unknown>)
+    : undefined;
+
+  let paths: string[] | undefined = Array.isArray(raw.paths)
+    ? raw.paths.filter((p): p is string => typeof p === 'string')
+    : undefined;
+  if ((!paths || paths.length === 0) && toolInput) {
+    if (typeof toolInput.patch === 'string') {
+      const extracted = extractApplyPatchPaths(toolInput.patch);
+      if (extracted.length > 0) paths = extracted;
+    } else if (typeof toolInput.input === 'string' && toolName === 'apply_patch') {
+      const extracted = extractApplyPatchPaths(toolInput.input);
+      if (extracted.length > 0) paths = extracted;
+    } else if (typeof toolInput.file_path === 'string') {
+      paths = [toolInput.file_path.replace(/\\/g, '/')];
+    } else if (Array.isArray(toolInput.files)) {
+      paths = toolInput.files.filter((f): f is string => typeof f === 'string').map((f) => f.replace(/\\/g, '/'));
+    }
+  }
+
+  let runnerArgv: string[] | undefined = Array.isArray(raw.runnerArgv)
+    ? raw.runnerArgv.filter((a): a is string => typeof a === 'string')
+    : undefined;
+  if ((!runnerArgv || runnerArgv.length === 0) && toolInput && typeof toolInput.command === 'string') {
+    const parsedArgv = tokenizeSimpleCommand(toolInput.command);
+    if (parsedArgv.length > 0) runnerArgv = parsedArgv;
+  }
+
+  let resultKind: RelayEventInput['resultKind'] = typeof raw.resultKind === 'string'
+    ? (raw.resultKind as RelayEventInput['resultKind'])
+    : undefined;
+  if (!resultKind && toolResponse) {
+    const exitCode = typeof toolResponse.exit_code === 'number' && Number.isInteger(toolResponse.exit_code)
+      ? toolResponse.exit_code
+      : typeof toolResponse.exitCode === 'number' && Number.isInteger(toolResponse.exitCode)
+        ? toolResponse.exitCode
+        : undefined;
+    if (exitCode !== undefined) {
+      resultKind = exitCode === 0 ? 'pass' : 'fail';
+    } else if (toolResponse.error) {
+      resultKind = 'fail';
+    }
+  }
+
+  let diagnosticCode: string | undefined = typeof raw.diagnosticCode === 'string' ? raw.diagnosticCode : undefined;
+  if (!diagnosticCode && resultKind === 'fail' && toolResponse) {
+    const exitCode = toolResponse.exit_code ?? toolResponse.exitCode;
+    if (typeof exitCode === 'number' && Number.isInteger(exitCode) && exitCode !== 0) {
+      diagnosticCode = `EXIT_${exitCode}`;
+    } else if (typeof toolResponse.error === 'string') {
+      diagnosticCode = redactDiagnosticCode(toolResponse.error);
+    }
+  }
+
+  // Always bind sessionId/actor to the authenticated SessionBinding (never let raw payloads spoof another identity!).
   return {
     eventId,
-    kind: (typeof raw.kind === 'string' ? raw.kind : fallbackKind) as EventKind,
-    sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : binding.sessionId,
-    actor: typeof raw.actor === 'string' ? raw.actor : binding.actor,
-    ...(typeof raw.parentActor === 'string' ? { parentActor: raw.parentActor } : binding.parentActor ? { parentActor: binding.parentActor } : {}),
+    kind: fallbackKind,
+    sessionId: binding.sessionId,
+    actor: binding.actor,
+    ...(binding.parentActor ? { parentActor: binding.parentActor } : {}),
     ...(typeof raw.toolCallId === 'string' ? { toolCallId: raw.toolCallId } : typeof raw.tool_use_id === 'string' ? { toolCallId: raw.tool_use_id } : {}),
     toolClass,
-    ...(Array.isArray(raw.paths) ? { paths: raw.paths.filter((p): p is string => typeof p === 'string') } : {}),
+    ...(paths ? { paths } : {}),
     ...(raw.preimageSha256ByPath && typeof raw.preimageSha256ByPath === 'object' ? { preimageSha256ByPath: raw.preimageSha256ByPath as Record<string, string> } : {}),
     ...(raw.candidatePostimageByPath && typeof raw.candidatePostimageByPath === 'object' ? { candidatePostimageByPath: raw.candidatePostimageByPath as Record<string, string> } : {}),
-    ...(Array.isArray(raw.runnerArgv) ? { runnerArgv: raw.runnerArgv.filter((a): a is string => typeof a === 'string') } : {}),
-    ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : {}),
+    ...(runnerArgv ? { runnerArgv } : {}),
+    ...(typeof raw.cwd === 'string' ? { cwd: raw.cwd } : typeof toolInput?.cwd === 'string' ? { cwd: toolInput.cwd } : {}),
     ...(raw.runtimeInputs && typeof raw.runtimeInputs === 'object' ? { runtimeInputs: raw.runtimeInputs as Record<string, string> } : {}),
     ...(typeof raw.checkId === 'string' ? { checkId: raw.checkId } : {}),
-    ...(typeof raw.resultKind === 'string' ? { resultKind: raw.resultKind as RelayEventInput['resultKind'] } : {}),
-    ...(typeof raw.diagnosticCode === 'string' ? { diagnosticCode: raw.diagnosticCode } : {}),
+    ...(resultKind ? { resultKind } : {}),
+    ...(diagnosticCode ? { diagnosticCode } : {}),
     ...(typeof raw.failingTestId === 'string' ? { failingTestId: raw.failingTestId } : {}),
     ...(raw.overrideApproved === true ? { overrideApproved: true } : {}),
     ...(typeof raw.compactionEpoch === 'number' && Number.isInteger(raw.compactionEpoch) ? { compactionEpoch: raw.compactionEpoch } : {}),
@@ -301,7 +490,7 @@ function safeReadBytes(root: string, rel: string): { bytes: Buffer | null; sha25
 function applyJsoncHooksGroupUpdate(
   originalText: string,
   eventNames: string[],
-  groupId: string,
+  groupMatcher: string,
   groupEntry: Record<string, unknown>
 ): string {
   const parsed = parseJsonc<unknown>(originalText);
@@ -313,11 +502,24 @@ function applyJsoncHooksGroupUpdate(
   const eol = body.includes('\r\n') ? '\r\n' : '\n';
   const rootOpen = skipWsAndComments(body, 0);
   const rootObj = scanObject(body, rootOpen);
+  const marker = 'hypersabmemory-lifecycle';
+
+  const isOwnedGroup = (g: unknown): boolean => {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+    const obj = g as { id?: unknown; hooks?: unknown };
+    if (obj.id === marker) return true;
+    if (Array.isArray(obj.hooks)) {
+      return obj.hooks.some((h) => h && typeof h === 'object' && typeof (h as { command?: unknown }).command === 'string' && String((h as { command: string }).command).includes('--hsm-hook-channel'));
+    }
+    return false;
+  };
+
+  const nestedGroup = { matcher: groupMatcher, hooks: [groupEntry] };
 
   const hooksSpan = rootObj.entries.find((e) => e.key === 'hooks');
   if (!hooksSpan) {
     const newHooks: Record<string, unknown> = {};
-    for (const ev of eventNames) newHooks[ev] = [groupEntry];
+    for (const ev of eventNames) newHooks[ev] = [nestedGroup];
     const baseIndent = lineIndentAt(body, rootObj.openBrace);
     const propIndent = rootObj.entries.length > 0
       ? lineIndentAt(body, rootObj.entries[rootObj.entries.length - 1].keyStart)
@@ -360,9 +562,9 @@ function applyJsoncHooksGroupUpdate(
     const hOpen = skipWsAndComments(currentBody, hSpan.valueStart);
     const hObj = scanObject(currentBody, hOpen);
     const priorArr = Array.isArray(existingHooksObj[ev])
-      ? (existingHooksObj[ev] as unknown[]).filter((g) => !g || typeof g !== 'object' || (g as Record<string, unknown>).id !== groupId)
+      ? (existingHooksObj[ev] as unknown[]).filter((g) => !isOwnedGroup(g))
       : [];
-    const nextArr = [...priorArr, groupEntry];
+    const nextArr = [...priorArr, nestedGroup];
     const evSpan = hObj.entries.find((e) => e.key === ev);
     if (evSpan) {
       const indent = lineIndentAt(currentBody, evSpan.keyStart);
@@ -398,26 +600,35 @@ function applyJsoncHooksGroupUpdate(
   return finalText;
 }
 
-function buildJsonConfigEdit(
-  root: string,
-  relPath: string,
-  locator: string,
-  eventNames: string[],
-  groupId: string,
-  groupEntry: Record<string, unknown>
-): ConfigEdit {
-  const existing = safeReadBytes(root, relPath);
-  const originalText = existing.bytes ? decodeStrictUtf8(existing.bytes) : '{}\n';
-  const out = applyJsoncHooksGroupUpdate(originalText, eventNames, groupId, groupEntry);
-  return {
-    relativePath: relPath,
-    locator,
-    expectedPreimageSha256: existing.sha256,
-    intendedBytes: Buffer.from(out, 'utf8')
-  };
+function eventNameForKind(host: Profile['host'], kind: EventKind): string {
+  if (host === 'gemini-cli') {
+    if (kind === 'before') return 'BeforeTool';
+    if (kind === 'after') return 'AfterTool';
+    if (kind === 'compact') return 'PreCompress';
+    if (kind === 'prompt') return 'BeforeAgent';
+    if (kind === 'end') return 'SessionEnd';
+    return 'SessionStart';
+  }
+  switch (kind) {
+    case 'before': return 'PreToolUse';
+    case 'after': return 'PostToolUse';
+    case 'compact': return 'PreCompact';
+    case 'resume': return 'PostCompact';
+    case 'prompt': return 'UserPromptSubmit';
+    case 'childStart': return 'SubagentStart';
+    case 'childStop': return 'SubagentStop';
+    case 'stop': return 'Stop';
+    case 'end': return 'SessionEnd';
+    case 'start':
+    default: return 'SessionStart';
+  }
 }
 
-/** Codex local adapter (.codex/hooks.json, synchronous compact SessionStart). */
+/**
+ * Codex local adapter (.codex/hooks.json).
+ * Emits the documented nested `{ matcher, hooks: [{ type: 'command', command }] }`
+ * schema bound to a pinned local executable and non-model-visible host channel ID.
+ */
 export function createCodexAdapter(): HarnessAdapter {
   const eventMap: Record<string, EventKind> = {
     SessionStart: 'start',
@@ -437,34 +648,39 @@ export function createCodexAdapter(): HarnessAdapter {
       return {
         host: 'codex',
         surface: 'codex-local',
-        transport: 'warm_mcp',
-        configPaths: ['.codex/hooks.json', '.codex/config.toml'],
+        transport: 'host_channel',
+        configPaths: ['.codex/hooks.json'],
         events: Object.keys(eventMap),
         compactionRecovery: 'synchronous',
         supportsDeny: true,
         requiresTrustReview: true,
+        status: 'supported',
         coldSpawnAllowed: false
       };
     },
     plan(profile, _installed, options): ConfigEdit[] {
       const bin = pinExecutableVersion(options?.localBinPath);
-      const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(
-        options?.workspaceDir ?? process.cwd(),
-        profile.configPaths[0],
-        'hypersabmemory.warm-lifecycle',
+      const channelId = options?.channelId ?? 'default';
+      if (!/^[a-zA-Z0-9._-]{1,80}$/.test(channelId)) {
+        throw new Error(`Invalid host channelId: ${channelId}`);
+      }
+      const root = options?.workspaceDir ?? process.cwd();
+      const existing = safeReadBytes(root, profile.configPaths[0]);
+      const originalText = existing.bytes ? decodeStrictUtf8(existing.bytes) : '{}\n';
+      const quotedBin = JSON.stringify(bin);
+      const command = `${quotedBin} hook-event --host codex --hsm-hook-channel ${channelId}`;
+      const out = applyJsoncHooksGroupUpdate(
+        originalText,
         ['PreToolUse', 'PostToolUse', 'PreCompact', 'SessionStart'],
-        'hypersabmemory-lifecycle',
-        {
-          id: 'hypersabmemory-lifecycle',
-          type: 'mcp_tool',
-          server: 'hypersabmemory',
-          tool: 'hypersabmemory_task_context',
-          pinnedExecutable: bin,
-          pluginVersion: version
-        }
+        'Bash|apply_patch|Edit|Write',
+        { type: 'command', command, timeout: 10 }
       );
-      return [edit];
+      return [{
+        relativePath: profile.configPaths[0],
+        locator: 'hypersabmemory.codex-lifecycle',
+        expectedPreimageSha256: existing.sha256,
+        intendedBytes: Buffer.from(out, 'utf8')
+      }];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
       if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -474,11 +690,20 @@ export function createCodexAdapter(): HarnessAdapter {
       if (!mapped) return undefined;
       return normalizeEventInput(raw, mapped, binding);
     },
-    encode(outcome: Outcome): HostReply {
+    encode(outcome: Outcome, event: EventKind): HostReply {
       if (outcome.kind === 'silent') return {};
-      if (outcome.kind === 'context') return { additionalContext: outcome.text };
+      const hookEventName = eventNameForKind('codex', event);
+      if (outcome.kind === 'context') {
+        return {
+          hookSpecificOutput: {
+            hookEventName,
+            additionalContext: outcome.text
+          }
+        };
+      }
       return {
         hookSpecificOutput: {
+          hookEventName,
           permissionDecision: 'deny',
           permissionDecisionReason: outcome.reason,
           receiptId: outcome.receiptId
@@ -488,7 +713,10 @@ export function createCodexAdapter(): HarnessAdapter {
   };
 }
 
-/** Claude Code adapter (.claude/settings.local.json, warm MCP / in-process). */
+/**
+ * Claude Code adapter — ADVISORY ONLY until a verified host channel is proven.
+ * Refuses to emit unproven hook plans.
+ */
 export function createClaudeCodeAdapter(): HarnessAdapter {
   const eventMap: Record<string, EventKind> = {
     SessionStart: 'start',
@@ -512,29 +740,17 @@ export function createClaudeCodeAdapter(): HarnessAdapter {
         configPaths: ['.claude/settings.local.json', '.mcp.json'],
         events: Object.keys(eventMap),
         compactionRecovery: 'synchronous',
-        supportsDeny: true,
+        supportsDeny: false,
         requiresTrustReview: true,
+        status: 'advisory_only',
         coldSpawnAllowed: false
       };
     },
-    plan(profile, _installed, options): ConfigEdit[] {
-      const bin = pinExecutableVersion(options?.localBinPath);
-      const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(
-        options?.workspaceDir ?? process.cwd(),
-        profile.configPaths[0],
-        'hypersabmemory.warm-lifecycle',
-        ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact', 'UserPromptSubmit'],
-        'hypersabmemory-lifecycle',
-        {
-          id: 'hypersabmemory-lifecycle',
-          type: 'mcp_tool',
-          server: 'hypersabmemory',
-          pinnedExecutable: bin,
-          pluginVersion: version
-        }
+    plan(): ConfigEdit[] {
+      throw new UnsupportedHostLifecycleError(
+        'claude',
+        'Claude Code lifecycle hook installation is advisory-only and disabled until verified end-to-end against a documented host contract.'
       );
-      return [edit];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
       if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -546,11 +762,20 @@ export function createClaudeCodeAdapter(): HarnessAdapter {
       if (ev && hookEvent === 'PostToolUseFailure' && !ev.resultKind) ev.resultKind = 'fail';
       return ev;
     },
-    encode(outcome: Outcome): HostReply {
+    encode(outcome: Outcome, event: EventKind): HostReply {
       if (outcome.kind === 'silent') return {};
-      if (outcome.kind === 'context') return { additionalContext: outcome.text };
+      const hookEventName = eventNameForKind('claude', event);
+      if (outcome.kind === 'context') {
+        return {
+          hookSpecificOutput: {
+            hookEventName,
+            additionalContext: outcome.text
+          }
+        };
+      }
       return {
         hookSpecificOutput: {
+          hookEventName,
           permissionDecision: 'deny',
           permissionDecisionReason: outcome.reason,
           receiptId: outcome.receiptId
@@ -561,9 +786,8 @@ export function createClaudeCodeAdapter(): HarnessAdapter {
 }
 
 /**
- * Gemini CLI adapter (.gemini/settings.json).
- * Explicitly labels compaction recovery as `deferred` because PreCompress is
- * asynchronous and Gemini CLI has no compact SessionStart hook.
+ * Gemini CLI adapter — ADVISORY ONLY (deferred compaction recovery).
+ * Refuses to emit unproven hook plans.
  */
 export function createGeminiCliAdapter(): HarnessAdapter {
   const eventMap: Record<string, EventKind> = {
@@ -585,29 +809,17 @@ export function createGeminiCliAdapter(): HarnessAdapter {
         configPaths: ['.gemini/settings.json'],
         events: Object.keys(eventMap),
         compactionRecovery: 'deferred',
-        supportsDeny: true,
+        supportsDeny: false,
         requiresTrustReview: true,
+        status: 'advisory_only',
         coldSpawnAllowed: false
       };
     },
-    plan(profile, _installed, options): ConfigEdit[] {
-      const bin = pinExecutableVersion(options?.localBinPath);
-      const version = options?.pluginVersion ?? '1.7.0';
-      const edit = buildJsonConfigEdit(
-        options?.workspaceDir ?? process.cwd(),
-        profile.configPaths[0],
-        'hypersabmemory.warm-lifecycle',
-        ['BeforeTool', 'AfterTool', 'PreCompress', 'BeforeAgent'],
-        'hypersabmemory-lifecycle',
-        {
-          id: 'hypersabmemory-lifecycle',
-          type: 'mcp_tool',
-          server: 'hypersabmemory',
-          pinnedExecutable: bin,
-          pluginVersion: version
-        }
+    plan(): ConfigEdit[] {
+      throw new UnsupportedHostLifecycleError(
+        'gemini-cli',
+        'Gemini CLI lifecycle hook installation is advisory-only (deferred compaction) and disabled until verified end-to-end.'
       );
-      return [edit];
     },
     decode(input: unknown, binding: SessionBinding): RelayEventInput | undefined {
       if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -642,7 +854,7 @@ export function buildHarnessAdapters(): HarnessAdapter[] {
   return [createCodexAdapter(), createClaudeCodeAdapter(), createGeminiCliAdapter()];
 }
 
-// --- Transactional reversible setup/remove with private local inverse preimages ---
+// --- Transactional reversible setup/remove with minimal authenticated inverses ---
 
 export interface TransactionalInstallResult {
   applied: OwnedEntry[];
@@ -775,7 +987,6 @@ export function applyTransactionalInstall(
 
       if (priorOwned) {
         if (priorOwned.postimageSha256 === currentSha) {
-          // Upgrading an untouched file we already own.
           originCreatedByInstall = priorOwned.createdByInstall;
           originPreimageSha256 = priorOwned.preimageSha256;
           originMode = priorOwned.mode ?? originMode;
@@ -803,7 +1014,6 @@ export function applyTransactionalInstall(
               oldInverseToDispose = priorOwned.inverseId;
             }
           } else {
-            // Originally absent file stays createdByInstall: true; removing v2 deletes it instead of restoring v1!
             oldInverseToDispose = priorOwned.inverseId;
           }
         } else if (priorOwned.status === 'pending' && priorOwned.preimageSha256 === currentSha) {
@@ -820,7 +1030,6 @@ export function applyTransactionalInstall(
             }
           }
         } else {
-          // User edited an owned file outside installer; refuse to silently overwrite ownership history.
           conflicts.push({
             relativePath: relPosix,
             reason: 'owned file was modified outside installer; resolve or remove first'
@@ -866,13 +1075,11 @@ export function applyTransactionalInstall(
         throw new Error(`Simulated setup interruption at step ${step} (before_replace)`);
       }
 
-      // Stage same-directory write preserving mode.
       fs.mkdirSync(path.dirname(check.absPath), { recursive: true });
       const tmp = `${check.absPath}.hsm-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const writeMode = mode ?? edit.mode;
       fs.writeFileSync(tmp, edit.intendedBytes, writeMode !== undefined ? { mode: writeMode } : undefined);
 
-      // Recheck preimage hash immediately before rename to prevent TOCTOU clobbering.
       const liveCheck = checkContainedWorkspacePath(workspaceDir, relPosix, 'file');
       let recheckSha: string | null = null;
       if (!liveCheck.ok) {
@@ -978,7 +1185,6 @@ export function applyTransactionalRemove(
       const liveBytes = fs.readFileSync(check.absPath);
       const liveSha = computeBytesSha256(liveBytes);
 
-      // Pending entry interrupted before replace OR removing entry interrupted during inverse disposal.
       if (entry.preimageSha256 !== null && liveSha === entry.preimageSha256) {
         if (entry.status === 'pending' || entry.status === 'removing') {
           if (entry.inverseId) removePrivateInversePatch(workspaceDir, entry.inverseId, options.privateStateRoot);
@@ -986,7 +1192,6 @@ export function applyTransactionalRemove(
         }
       }
 
-      // Exact postimage match -> byte-exact rollback via minimal inverse patch or deletion!
       if (liveSha === entry.postimageSha256) {
         if (entry.createdByInstall) {
           entry.status = 'removing';
@@ -1023,7 +1228,6 @@ export function applyTransactionalRemove(
 
           const tmp = `${check.absPath}.hsm-rm-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           fs.writeFileSync(tmp, restoredBytes, entry.mode !== undefined ? { mode: entry.mode } : undefined);
-          // Recheck live postimage immediately before restoring.
           const recheck = readCurrentFileSnapshot(check.absPath);
           if ('error' in recheck || recheck.sha256 !== entry.postimageSha256) {
             fs.rmSync(tmp, { force: true });
@@ -1048,7 +1252,6 @@ export function applyTransactionalRemove(
         continue;
       }
 
-      // User modified the file since install: NEVER clobber user edits; report conflict!
       conflicts.push({
         relativePath: entry.relativePath,
         reason: 'file modified after install; user edits preserved (manual review required)'
@@ -1073,56 +1276,171 @@ export class RelayLifecycleEngine {
   private readonly snapshots = new Map<string, CompactionSnapshot>();
   private readonly ledgerProvider?: (workspaceDir: string) => TaskLedger;
   private readonly reservationCheck?: (binding: SessionBinding, ev: RelayEventInput) => ReserveWriteCheck;
-  private readonly trustedTokens = new Map<string, string>(); // sessionId -> opaque token
+  private readonly trustedTokens = new Map<string, string>();
+  private readonly overrideTokens = new Map<string, string>();
+  private readonly privateStateRoot?: string;
 
   constructor(options: {
     ledgerProvider?: (workspaceDir: string) => TaskLedger;
     reservationCheck?: (binding: SessionBinding, ev: RelayEventInput) => ReserveWriteCheck;
+    privateStateRoot?: string;
   } = {}) {
     this.ledgerProvider = options.ledgerProvider;
     this.reservationCheck = options.reservationCheck;
+    this.privateStateRoot = options.privateStateRoot;
+  }
+
+  private snapshotStorePath(workspaceDir: string): string {
+    const wsHash = createHash('sha256').update(normRootKey(workspaceDir)).digest('hex').slice(0, 24);
+    return path.join(resolvePrivateStateRoot(this.privateStateRoot, workspaceDir), 'compaction', `${wsHash}.json`);
+  }
+
+  private persistSnapshot(workspaceDir: string, snap: CompactionSnapshot): void {
+    const filePath = this.snapshotStorePath(workspaceDir);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    let store: Record<string, CompactionSnapshot> = {};
+    if (fs.existsSync(filePath)) {
+      try {
+        const parsed = JSON.parse(decodeStrictUtf8(fs.readFileSync(filePath))) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          store = parsed as Record<string, CompactionSnapshot>;
+        }
+      } catch {
+        store = {};
+      }
+    }
+    store[`${snap.canonicalRoot}\0${snap.taskId}`] = snap;
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(filePath, 0o600); } catch {}
+    }
+  }
+
+  private loadVerifiedSnapshot(workspaceDir: string, taskId: string): { status: 'missing' } | { status: 'corrupt'; reason: string } | { status: 'ok'; snapshot: CompactionSnapshot } {
+    const rootKey = normRootKey(workspaceDir);
+    const mapKey = `${rootKey}\0${taskId}`;
+    let snap = this.snapshots.get(mapKey);
+    if (!snap) {
+      const filePath = this.snapshotStorePath(workspaceDir);
+      const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+      if (!stat) return { status: 'missing' };
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+        return { status: 'corrupt', reason: 'compaction snapshot store is not a regular single-link file' };
+      }
+      try {
+        const parsed = JSON.parse(decodeStrictUtf8(fs.readFileSync(filePath))) as Record<string, CompactionSnapshot>;
+        const candidate = parsed?.[mapKey];
+        if (!candidate) return { status: 'missing' };
+        snap = candidate;
+      } catch (err) {
+        return { status: 'corrupt', reason: `compaction snapshot JSON corrupt: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+    const { stateDigest, flushedAt: _flushedAt, reconcileRequired: _reconcileRequired, ...canonical } = snap;
+    const expected = computeSnapshotDigest(canonical);
+    if (expected !== stateDigest) {
+      return { status: 'corrupt', reason: 'compaction snapshot stateDigest mismatch' };
+    }
+    this.snapshots.set(mapKey, snap);
+    return { status: 'ok', snapshot: snap };
   }
 
   public bindSession(binding: SessionBinding): void {
     const normalized: SessionBinding = {
       ...binding,
-      canonicalRoot: canonicalPath(binding.workspaceDir)
+      canonicalRoot: normRootKey(binding.workspaceDir)
     };
     this.bindings.set(binding.sessionId, normalized);
     if (binding.trust !== 'untrusted' && binding.channelToken) {
       this.trustedTokens.set(binding.sessionId, binding.channelToken);
+    }
+    if (binding.overrideToken) {
+      this.overrideTokens.set(binding.sessionId, binding.overrideToken);
     }
   }
 
   public unbindSession(sessionId: string): void {
     this.bindings.delete(sessionId);
     this.trustedTokens.delete(sessionId);
+    this.overrideTokens.delete(sessionId);
   }
 
-  public getSnapshot(taskId: string): CompactionSnapshot | undefined {
-    return this.snapshots.get(taskId);
+  public getSnapshot(taskId: string, workspaceDir?: string): CompactionSnapshot | undefined {
+    if (workspaceDir) {
+      const loaded = this.loadVerifiedSnapshot(workspaceDir, taskId);
+      return loaded.status === 'ok' ? loaded.snapshot : undefined;
+    }
+    for (const [k, v] of this.snapshots) {
+      if (k.endsWith(`\0${taskId}`)) return v;
+    }
+    return undefined;
   }
 
   public getRejectionCount(): number {
     return this.rejections.size;
   }
 
-  private isAuthenticatedTrusted(binding: SessionBinding): boolean {
+  private isAuthenticatedTrusted(binding: SessionBinding, providedChannelToken?: string): boolean {
     if (binding.trust === 'untrusted') return false;
     const expected = this.trustedTokens.get(binding.sessionId);
-    if (!expected || !binding.channelToken) return false;
-    return expected === binding.channelToken;
+    return constantTimeTokenMatch(expected, providedChannelToken);
+  }
+
+  private isAuthorizedOverride(binding: SessionBinding, providedChannelToken?: string, providedOverrideToken?: string): boolean {
+    const expectedOverride = this.overrideTokens.get(binding.sessionId);
+    if (expectedOverride) {
+      return constantTimeTokenMatch(expectedOverride, providedOverrideToken);
+    }
+    return this.isAuthenticatedTrusted(binding, providedChannelToken);
+  }
+
+  private rejectionScopeKey(canonicalRoot: string, taskId: string, taskRevision: number, digest: string): string {
+    return `${canonicalRoot}\0${taskId}\0${taskRevision}\0${digest}`;
+  }
+
+  private resolveCurrentTaskRevision(binding: SessionBinding): { taskId: string; taskRevision: number } {
+    const taskId = binding.taskId ?? '';
+    if (!taskId) return { taskId: '', taskRevision: 0 };
+    if (this.ledgerProvider) {
+      try {
+        const live = this.ledgerProvider(binding.workspaceDir).get(taskId);
+        return { taskId, taskRevision: live.revision };
+      } catch {
+        // Fallback to binding revision if ledger unavailable
+      }
+    }
+    return { taskId, taskRevision: binding.taskRevision ?? 1 };
+  }
+
+  private hasCompleteRejectionEvidence(ev: RelayEventInput, paths: Array<{ path: string; sha256: string }>): boolean {
+    if (paths.length === 0) return false;
+    if (paths.some((p) => !SHA256_HEX_RE.test(p.sha256))) return false;
+    const post = ev.candidatePostimageByPath ?? {};
+    const postEntries = Object.entries(post);
+    if (postEntries.length === 0) return false;
+    if (postEntries.some(([, sha]) => !SHA256_HEX_RE.test(sha))) return false;
+    const hasRunner = Array.isArray(ev.runnerArgv) && ev.runnerArgv.length > 0;
+    const hasCheck = Boolean(ev.checkId && ev.checkId.trim());
+    return hasRunner || hasCheck;
+  }
+
+  private pruneExpiredRejections(nowMs: number): void {
+    for (const [k, r] of this.rejections) {
+      if (r.expiresAtMs <= nowMs) {
+        this.rejections.delete(k);
+        this.failureCounts.delete(k);
+      }
+    }
   }
 
   /**
    * Warm in-process event handler.
    * Idle fast-path returns `{ kind: 'silent' }` immediately with zero I/O or tokens.
    */
-  public handleEvent(
-    ev: RelayEventInput,
-    options: { recoveryMode?: CompactionRecoveryMode; expectedLedgerRevision?: number; simulateUncertainCommit?: boolean } = {}
-  ): Outcome {
-    // 1. ZERO-TAX IDLE GATE: check binding & tool class before touching anything!
+  public handleEvent(ev: RelayEventInput, options: HandleEventOptions = {}): Outcome {
+    // 1. ZERO-TAX IDLE GATE
     const binding = this.bindings.get(ev.sessionId);
     if (!binding) return { kind: 'silent' };
     if (ev.kind === 'prompt' && !binding.taskId) return { kind: 'silent' };
@@ -1130,7 +1448,9 @@ export class RelayLifecycleEngine {
       return { kind: 'silent' };
     }
 
-    // Deduplicate duplicate event deliveries cleanly.
+    const nowMs = options.nowMs ?? Date.now();
+    this.pruneExpiredRejections(nowMs);
+
     const dedupeKey = `${ev.sessionId}\0${ev.eventId}`;
     if (this.seenEvents.has(dedupeKey)) return { kind: 'silent' };
     this.seenEvents.add(dedupeKey);
@@ -1139,15 +1459,56 @@ export class RelayLifecycleEngine {
       if (oldest) this.seenEvents.delete(oldest);
     }
 
-    const trusted = this.isAuthenticatedTrusted(binding);
+    // Per-event authentication against non-model-visible channel secret!
+    const trusted = this.isAuthenticatedTrusted(binding, options.channelToken);
+    const { taskId, taskRevision } = this.resolveCurrentTaskRevision(binding);
 
-    // 2. Capture completed check outcomes (`after`).
+    // Derive missing preimage/postimage hashes locally for contained workspace paths when absent.
+    const derivePaths = (rawPaths: string[] | undefined, suppliedPre: Record<string, string> | undefined) =>
+      (rawPaths ?? []).map((p) => {
+        const norm = p.replace(/\\/g, '/');
+        const supplied = suppliedPre?.[p] ?? suppliedPre?.[norm];
+        const sha256 = supplied && SHA256_HEX_RE.test(supplied)
+          ? supplied
+          : (readLocalFileSha256(binding.workspaceDir, norm) ?? 'unknown');
+        return { path: norm, sha256 };
+      });
+
+    // 2. Capture completed check outcomes (`after`) — including immediate pass invalidation!
     if (ev.kind === 'after') {
+      if (ev.resultKind === 'pass' && trusted) {
+        const paths = derivePaths(ev.paths, ev.preimageSha256ByPath);
+        const exactDigest = computeExecutionQuarantineDigest({
+          paths,
+          postimageHashes: ev.candidatePostimageByPath,
+          runnerArgv: ev.runnerArgv,
+          cwd: ev.cwd ?? binding.canonicalRoot,
+          runtimeInputs: ev.runtimeInputs,
+          checkId: ev.checkId
+        });
+        const exactKey = this.rejectionScopeKey(binding.canonicalRoot, taskId, taskRevision, exactDigest);
+        this.rejections.delete(exactKey);
+        this.failureCounts.delete(exactKey);
+        // Also invalidate any prior rejection for the same (workspace, task, revision, checkId, paths).
+        const sortedPassPaths = paths.map((p) => p.path).sort().join('\0');
+        for (const [k, r] of this.rejections) {
+          if (r.canonicalRoot !== binding.canonicalRoot || r.taskId !== taskId || r.taskRevision !== taskRevision) continue;
+          const sameCheck = ev.checkId && r.checkId === ev.checkId;
+          const samePaths = sortedPassPaths.length > 0 && [...r.paths].sort().join('\0') === sortedPassPaths;
+          if (sameCheck || samePaths) {
+            this.rejections.delete(k);
+            this.failureCounts.delete(k);
+          }
+        }
+        return { kind: 'silent' };
+      }
+
       if (ev.resultKind !== 'fail') return { kind: 'silent' };
-      const paths = (ev.paths ?? []).map(p => ({
-        path: p.replace(/\\/g, '/'),
-        sha256: ev.preimageSha256ByPath?.[p] ?? 'unknown'
-      }));
+      const paths = derivePaths(ev.paths, ev.preimageSha256ByPath);
+      const completeEvidence = this.hasCompleteRejectionEvidence(ev, paths);
+      const preimageMap: Record<string, string> = {};
+      for (const p of paths) preimageMap[p.path] = p.sha256;
+
       const digest = computeExecutionQuarantineDigest({
         paths,
         postimageHashes: ev.candidatePostimageByPath,
@@ -1156,35 +1517,43 @@ export class RelayLifecycleEngine {
         runtimeInputs: ev.runtimeInputs,
         checkId: ev.checkId
       });
-      const count = (this.failureCounts.get(digest) ?? 0) + 1;
-      this.failureCounts.set(digest, count);
-      const basis: StoredRejectionReceipt['basis'] = !trusted
+      const scopeKey = this.rejectionScopeKey(binding.canonicalRoot, taskId, taskRevision, digest);
+      const count = (this.failureCounts.get(scopeKey) ?? 0) + 1;
+      this.failureCounts.set(scopeKey, count);
+
+      // Incomplete single failures remain advisory; enforcement requires trusted channel AND complete evidence!
+      const basis: StoredRejectionReceipt['basis'] = (!trusted || !completeEvidence || !taskId)
         ? 'advisory'
         : count >= 2
           ? 'repeated_deterministic'
           : 'verified_runtime';
-      // Require trusted channel AND deterministic/verified failure to enforce; untrusted stays advisory!
+
       const receipt: StoredRejectionReceipt = {
         receiptId: `rcpt_${digest.slice(0, 16)}`,
         executionDigest: digest,
+        canonicalRoot: binding.canonicalRoot,
+        taskId,
+        taskRevision,
         diagnosticCode: redactDiagnosticCode(ev.diagnosticCode),
         ...(ev.failingTestId ? { failingTestId: redactDiagnosticCode(ev.failingTestId) } : {}),
-        paths: paths.map(p => p.path),
-        preimageHashes: { ...(ev.preimageSha256ByPath ?? {}) },
+        paths: paths.map((p) => p.path),
+        preimageHashes: preimageMap,
         postimageHashes: { ...(ev.candidatePostimageByPath ?? {}) },
-        recordedAt: new Date().toISOString(),
-        basis,
-        ...(binding.taskId ? { taskId: binding.taskId } : {})
+        ...(ev.checkId ? { checkId: ev.checkId } : {}),
+        recordedAt: new Date(nowMs).toISOString(),
+        expiresAtMs: nowMs + (options.rejectionTtlMs ?? DEFAULT_REJECTION_TTL_MS),
+        basis
       };
-      this.rejections.set(digest, receipt);
+      this.rejections.set(scopeKey, receipt);
       return { kind: 'silent' };
     }
 
     // 3. Preflight quarantine & reservation interception (`before`).
     if (ev.kind === 'before') {
-      if (ev.overrideApproved === true) return { kind: 'silent' };
+      if (ev.overrideApproved === true && this.isAuthorizedOverride(binding, options.channelToken, options.overrideToken)) {
+        return { kind: 'silent' };
+      }
 
-      // Check optional Phase 3 coordinated write reservation first.
       if ((ev.toolClass === 'edit' || ev.toolClass === 'write') && this.reservationCheck) {
         const res = this.reservationCheck(binding, ev);
         if (!res.allowed) {
@@ -1196,10 +1565,9 @@ export class RelayLifecycleEngine {
         }
       }
 
-      // Check stale preimage on a covered write ONLY when demonstrably stale.
       if ((ev.toolClass === 'edit' || ev.toolClass === 'write') && ev.preimageSha256ByPath) {
         for (const [relPath, expectedHash] of Object.entries(ev.preimageSha256ByPath)) {
-          if (!/^[a-f0-9]{64}$/.test(expectedHash)) continue;
+          if (!SHA256_HEX_RE.test(expectedHash)) continue;
           const inspected = inspectTaskSources(binding.workspaceDir, [{ path: relPath, sha256: expectedHash }])[0];
           if (inspected && inspected.status === 'modified') {
             return {
@@ -1211,12 +1579,14 @@ export class RelayLifecycleEngine {
         }
       }
 
-      // Exact replay denial requires EXACT equality of canonical execution digest + trusted rejection basis.
-      if (ev.paths && ev.paths.length > 0 && ev.candidatePostimageByPath && Object.keys(ev.candidatePostimageByPath).length > 0) {
-        const paths = ev.paths.map(p => ({
-          path: p.replace(/\\/g, '/'),
-          sha256: ev.preimageSha256ByPath?.[p] ?? 'unknown'
-        }));
+      // Scoped exact replay denial: MUST match (canonicalRoot, taskId, taskRevision, executionDigest)
+      // AND trusted/complete basis AND unexpired TTL! Never leaks across tasks or untrusted bindings!
+      if (
+        taskId &&
+        ev.paths && ev.paths.length > 0 &&
+        ev.candidatePostimageByPath && Object.keys(ev.candidatePostimageByPath).length > 0
+      ) {
+        const paths = derivePaths(ev.paths, ev.preimageSha256ByPath);
         const digest = computeExecutionQuarantineDigest({
           paths,
           postimageHashes: ev.candidatePostimageByPath,
@@ -1225,8 +1595,9 @@ export class RelayLifecycleEngine {
           runtimeInputs: ev.runtimeInputs,
           checkId: ev.checkId
         });
-        const hit = this.rejections.get(digest);
-        if (hit && hit.basis !== 'advisory') {
+        const scopeKey = this.rejectionScopeKey(binding.canonicalRoot, taskId, taskRevision, digest);
+        const hit = this.rejections.get(scopeKey);
+        if (hit && hit.basis !== 'advisory' && hit.expiresAtMs > nowMs && hit.taskId === taskId && hit.taskRevision === taskRevision) {
           return {
             kind: 'deny',
             reason: `Exact replay of rejected candidate (${hit.diagnosticCode}) denied; change approach or pass authorized override.`,
@@ -1237,7 +1608,7 @@ export class RelayLifecycleEngine {
       return { kind: 'silent' };
     }
 
-    // 4. Compaction snapshot flush (`compact`) — retains lease ownership!
+    // 4. Compaction snapshot flush (`compact`) — persisted to private local state!
     if (ev.kind === 'compact') {
       if (!binding.taskId) return { kind: 'silent' };
       const recoveryMode = options.recoveryMode ?? 'synchronous';
@@ -1249,76 +1620,125 @@ export class RelayLifecycleEngine {
           return { kind: 'silent' };
         }
       }
-      const revision = task?.revision ?? options.expectedLedgerRevision ?? 1;
+      const revision = task?.revision ?? options.expectedLedgerRevision ?? binding.taskRevision ?? 1;
       const generation = task?.leaseGeneration ?? 1;
-      const sourcePins = (task?.sourceRefs ?? []).map(s => ({ path: s.path, sha256: s.sha256 })).sort((a, b) => a.path.localeCompare(b.path));
-      const activeRejectionIds = [...this.rejections.values()]
-        .filter(r => r.basis !== 'advisory')
-        .map(r => r.receiptId)
-        .sort();
+      const priorSnap = this.loadVerifiedSnapshot(binding.workspaceDir, binding.taskId);
+      const prevEpoch = priorSnap.status === 'ok' ? priorSnap.snapshot.compactionEpoch : 0;
+      const prevSeq = priorSnap.status === 'ok' ? priorSnap.snapshot.lastEventSeq : 0;
+      const sourcePins = (task?.sourceRefs ?? []).map((s) => ({ path: s.path, sha256: s.sha256 })).sort((a, b) => a.path.localeCompare(b.path));
+      const scopedRejections = [...this.rejections.values()].filter(
+        (r) => r.canonicalRoot === binding.canonicalRoot && r.taskId === binding.taskId && r.taskRevision === revision && r.expiresAtMs > nowMs
+      );
+      const activeRejectionIds = scopedRejections.filter((r) => r.basis !== 'advisory').map((r) => r.receiptId).sort();
       const canonical = {
-        schemaVersion: 1 as const,
+        schemaVersion: 2 as const,
+        canonicalRoot: binding.canonicalRoot,
         taskId: binding.taskId,
-        actor: ev.actor,
+        actor: binding.actor,
         revision,
         generation,
-        compactionEpoch: ev.compactionEpoch ?? ((this.snapshots.get(binding.taskId)?.compactionEpoch ?? 0) + 1),
-        lastEventSeq: ev.seq ?? ((this.snapshots.get(binding.taskId)?.lastEventSeq ?? 0) + 1),
+        compactionEpoch: ev.compactionEpoch ?? (prevEpoch + 1),
+        lastEventSeq: ev.seq ?? (prevSeq + 1),
         sourcePins,
         activeRejectionIds,
         ...(task?.openIssues?.[0] ? { unresolvedIssue: task.openIssues[0] } : {}),
-        checkReceiptIds: [...this.rejections.values()].map(r => r.receiptId).sort(),
+        checkReceiptIds: scopedRejections.map((r) => r.receiptId).sort(),
         ...(task?.nextAction ? { nextValidAction: task.nextAction } : {}),
         recoveryMode
       };
-      const stateDigest = createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
-      this.snapshots.set(binding.taskId, {
+      const stateDigest = computeSnapshotDigest(canonical);
+      const snap: CompactionSnapshot = {
         ...canonical,
         stateDigest,
-        flushedAt: new Date().toISOString(),
-        ...(options.simulateUncertainCommit ? { reconcileRequired: true } : {})
-      });
+        flushedAt: new Date(nowMs).toISOString(),
+        ...(options.reconcileUncertain ? { reconcileRequired: true } : {})
+      };
+      this.snapshots.set(`${binding.canonicalRoot}\0${binding.taskId}`, snap);
+      this.persistSnapshot(binding.workspaceDir, snap);
       return { kind: 'silent' };
     }
 
     // 5. Compaction recovery (`resume` / compact `start` / deferred `prompt`).
     if (ev.kind === 'resume' || ev.kind === 'start' || ev.kind === 'prompt') {
       if (!binding.taskId) return { kind: 'silent' };
-      const snap = this.snapshots.get(binding.taskId);
-      if (!snap) return { kind: 'silent' };
+      const loaded = this.loadVerifiedSnapshot(binding.workspaceDir, binding.taskId);
+      if (loaded.status === 'missing') return { kind: 'silent' };
+      if (loaded.status === 'corrupt') {
+        return {
+          kind: 'context',
+          text: `Recovery incomplete for ${binding.taskId}: ${loaded.reason}; reconcile before editing.`
+        };
+      }
+      const snap = loaded.snapshot;
 
-      // Prefer newer ledger facts and rehash pinned files on reload.
+      // Always rebuild restored fields from authoritative latest TaskLedger revision + generation!
       let liveRevision = snap.revision;
-      let driftedPaths: string[] = [];
+      let liveGeneration = snap.generation;
+      let liveNextAction = snap.nextValidAction;
+      let liveUnresolvedIssue = snap.unresolvedIssue;
       let livePins = snap.sourcePins;
+      let liveOwner: string | undefined;
+      let driftedPaths: string[] = [];
+      let livePinStates: Array<{ path: string; status: string; liveSha256: string }> = [];
+      let reconcileMessage: string | undefined;
+
       if (this.ledgerProvider) {
         try {
           const freshTask = this.ledgerProvider(binding.workspaceDir).get(binding.taskId);
-          liveRevision = Math.max(snap.revision, freshTask.revision);
-          if (freshTask.sourceRefs.length > 0) {
-            livePins = freshTask.sourceRefs.map(s => ({ path: s.path, sha256: s.sha256 }));
-          }
+          liveRevision = freshTask.revision;
+          liveGeneration = freshTask.leaseGeneration;
+          liveNextAction = freshTask.nextAction;
+          liveUnresolvedIssue = freshTask.openIssues?.[0];
+          liveOwner = freshTask.owner;
+          livePins = freshTask.sourceRefs.map((s) => ({ path: s.path, sha256: s.sha256 }));
           const inspected = inspectTaskSources(binding.workspaceDir, livePins);
-          driftedPaths = inspected.filter(s => s.status !== 'current').map(s => s.path);
+          driftedPaths = inspected.filter((s) => s.status !== 'current').map((s) => s.path);
+          livePinStates = inspected.map((s) => ({
+            path: s.path,
+            status: s.status,
+            liveSha256: s.currentSha256 ?? readLocalFileSha256(binding.workspaceDir, s.path) ?? 'missing'
+          })).sort((a, b) => a.path.localeCompare(b.path));
+
+          // Reconcile real TASK_COMMIT_UNCERTAIN against tasks.json!
+          if (snap.reconcileRequired) {
+            reconcileMessage = `WARN: TASK_COMMIT_UNCERTAIN — reread tasks.json (authoritative r${freshTask.revision} gen:${freshTask.leaseGeneration} owner:${freshTask.owner ?? 'none'}).`;
+          }
         } catch {
           return { kind: 'context', text: `Recovery incomplete for ${binding.taskId}: ledger unreadable; reconcile before editing.` };
         }
+      } else {
+        livePinStates = livePins.map((p) => {
+          const liveSha = readLocalFileSha256(binding.workspaceDir, p.path) ?? 'missing';
+          const status = liveSha === p.sha256 ? 'current' : 'modified';
+          if (status !== 'current') driftedPaths.push(p.path);
+          return { path: p.path, status, liveSha256: liveSha };
+        }).sort((a, b) => a.path.localeCompare(b.path));
+        if (snap.reconcileRequired) {
+          reconcileMessage = 'WARN: TASK_COMMIT_UNCERTAIN — reread tasks.json before retrying.';
+        }
       }
+
+      // Hash FULL live target file bytes (NOT just changed filenames!) so a 2nd edit to the same file triggers drift!
       const liveEvidenceDigest = createHash('sha256')
-        .update(JSON.stringify({ livePins, driftedPaths, rev: liveRevision }), 'utf8')
+        .update(JSON.stringify({ livePins, livePinStates, rev: liveRevision, gen: liveGeneration }), 'utf8')
         .digest('hex');
-      const deliveryKey = `${ev.actor}\0${liveRevision}\0${liveEvidenceDigest}\0${snap.compactionEpoch}`;
+      const deliveryKey = `${binding.canonicalRoot}\0${snap.taskId}\0${binding.actor}\0${liveRevision}\0${liveEvidenceDigest}\0${snap.compactionEpoch}`;
       if (this.deliveredCompactionKeys.has(deliveryKey)) return { kind: 'silent' };
       this.deliveredCompactionKeys.add(deliveryKey);
 
+      const scopedActiveRejections = [...this.rejections.values()]
+        .filter((r) => r.canonicalRoot === binding.canonicalRoot && r.taskId === snap.taskId && r.taskRevision === liveRevision && r.basis !== 'advisory' && r.expiresAtMs > nowMs)
+        .map((r) => r.receiptId)
+        .sort();
+
       const deferred = snap.recoveryMode === 'deferred' || ev.kind === 'prompt';
       const lines = [
-        `Resumed ${snap.taskId.slice(0, 12)} r${liveRevision} gen:${snap.generation} epoch:${snap.compactionEpoch}${deferred ? ' [deferred-recovery]' : ''}`,
-        ...(snap.reconcileRequired ? ['WARN: TASK_COMMIT_UNCERTAIN — reread tasks.json before retrying.'] : []),
+        `Resumed ${snap.taskId.slice(0, 12)} r${liveRevision} gen:${liveGeneration} epoch:${snap.compactionEpoch}${liveOwner ? ` owner:${liveOwner}` : ''}${deferred ? ' [deferred-recovery]' : ''}`,
+        ...(reconcileMessage ? [reconcileMessage] : []),
         ...(driftedPaths.length > 0 ? [`DRIFTED: ${driftedPaths.join(', ')} — recheck before editing.`] : []),
-        ...(snap.activeRejectionIds.length > 0 ? [`Active rejections: ${snap.activeRejectionIds.join(', ')}`] : []),
-        ...(snap.unresolvedIssue ? [`Unresolved: ${snap.unresolvedIssue}`] : []),
-        ...(driftedPaths.length === 0 && snap.nextValidAction ? [`Next: ${snap.nextValidAction}`] : [])
+        ...(scopedActiveRejections.length > 0 ? [`Active rejections: ${scopedActiveRejections.join(', ')}`] : []),
+        ...(liveUnresolvedIssue ? [`Unresolved: ${liveUnresolvedIssue}`] : []),
+        ...(driftedPaths.length === 0 && liveNextAction ? [`Next: ${liveNextAction}`] : [])
       ];
       return { kind: 'context', text: lines.join('\n'), deferred };
     }

@@ -25,6 +25,7 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { HybridSearchEngine, HybridSearchResult, tokenizeSearchQuery } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
+import { RelayLifecycleEngine, type HandleEventOptions, type Outcome, type RelayEventInput } from '../hooks/relayLifecycle.js';
 import { captureTaskSourceContents, createTaskSourceContentInspector, inspectTaskSourceContents, type TaskSource, type TaskSourceContentInspection } from '../harness/taskSources.js';
 import { evaluateMemoryEvidence } from '../harness/memoryEvidence.js';
 import { extractNonBoilerplateRationale } from '../harness/experiencePromotion.js';
@@ -210,6 +211,7 @@ export class HyperSABMemoryMcpServer {
   private hybridSearch: HybridSearchEngine;
   private swarm: SwarmMeshEngine;
   private tasks: TaskLedger;
+  public readonly lifecycle: RelayLifecycleEngine;
   private workspaceDir: string;
 
   constructor(workspaceDir: string = process.cwd()) {
@@ -224,6 +226,10 @@ export class HyperSABMemoryMcpServer {
     this.graph = new StructuralGraphEngine(workspaceDir);
     this.hybridSearch = new HybridSearchEngine(workspaceDir, this.memory, this.graph);
     this.swarm = new SwarmMeshEngine(workspaceDir);
+    // Warm in-process lifecycle engine (zero added model-visible MCP tool schema tokens).
+    this.lifecycle = new RelayLifecycleEngine({
+      ledgerProvider: (dir) => new TaskLedger(dir)
+    });
 
     this.server = new Server(
       {
@@ -845,6 +851,10 @@ export class HyperSABMemoryMcpServer {
 
       throw new Error(`Unknown resource: ${uri}`);
     });
+  }
+
+  public handleAuthenticatedHostEvent(ev: RelayEventInput, options: HandleEventOptions = {}): Outcome {
+    return this.lifecycle.handleEvent(ev, options);
   }
 
   public connect(transport: Transport): Promise<void> {

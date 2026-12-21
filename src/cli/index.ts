@@ -14,6 +14,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { FileWatcherHook } from '../hooks/fileWatcher.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
+import { createCodexAdapter, readHostChannelSecret, RelayLifecycleEngine } from '../hooks/relayLifecycle.js';
 import { HyperSABMemoryMcpServer } from '../mcp/server.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
@@ -539,6 +540,54 @@ program
     if (result.cleanedFiles.length === 0 && result.removedFiles.length === 0 && !result.storeRemoved) {
       console.log(picocolors.yellow('ℹ Nothing to remove — no HyperSABMemory artifacts found.'));
     }
+  });
+
+program
+  .command('hook-event')
+  .description('Authenticated non-model-visible local host lifecycle channel (Codex local hooks)')
+  .requiredOption('--host <host>', 'Host surface (codex)')
+  .option('--hsm-hook-channel <channel>', 'Session-bound private channel identifier', 'default')
+  .action(async (options) => {
+    if (options.host !== 'codex') {
+      console.error(picocolors.red(`Unsupported lifecycle host "${String(options.host)}": only "codex" is wired end-to-end; other hosts remain advisory-only.`));
+      process.exitCode = 1;
+      return;
+    }
+    const workspaceDir = process.cwd();
+    const channelId = String(options.hsmHookChannel);
+    const channelToken = readHostChannelSecret(workspaceDir, channelId);
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawText = Buffer.concat(chunks).toString('utf8').trim();
+    let payload: unknown = {};
+    if (rawText) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        process.stdout.write('{}\n');
+        return;
+      }
+    }
+    const adapter = createCodexAdapter();
+    const engine = new RelayLifecycleEngine();
+    const binding = {
+      workspaceDir,
+      canonicalRoot: workspaceDir,
+      sessionId: channelId,
+      actor: 'codex-host',
+      trust: channelToken ? ('host_isolated' as const) : ('untrusted' as const),
+      ...(channelToken ? { channelToken } : {})
+    };
+    engine.bindSession(binding);
+    const decoded = adapter.decode(payload, binding);
+    if (!decoded) {
+      process.stdout.write('{}\n');
+      return;
+    }
+    const outcome = engine.handleEvent(decoded, channelToken ? { channelToken } : {});
+    process.stdout.write(`${JSON.stringify(adapter.encode(outcome, decoded.kind))}\n`);
   });
 
 registerMemoryCommands(program);

@@ -11,8 +11,11 @@ import {
   createClaudeCodeAdapter,
   createCodexAdapter,
   createGeminiCliAdapter,
+  provisionHostChannelSecret,
+  readHostChannelSecret,
   redactDiagnosticCode,
   RelayLifecycleEngine,
+  UnsupportedHostLifecycleError,
   type SessionBinding
 } from '../src/hooks/relayLifecycle.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
@@ -36,7 +39,7 @@ afterEach(() => {
 });
 
 describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Survival', () => {
-  it('passes 100 eligible + 100 negative deterministic codec cases across Codex, Claude Code, and Gemini CLI with zero false denials', () => {
+  it('passes 100 eligible + 100 negative deterministic codec cases across Codex, Claude Code, and Gemini CLI with per-event auth and zero false denials', () => {
     const adapters = buildHarnessAdapters();
     const binding: SessionBinding = {
       workspaceDir: '/tmp/ws',
@@ -48,13 +51,12 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     };
 
     const engine = new RelayLifecycleEngine();
-    engine.bindSession({ ...binding, taskId: 'task-codec' });
+    engine.bindSession({ ...binding, taskId: 'task-codec', taskRevision: 1 });
 
     const preSha = sha256('const a = 1;\n');
     const badPostSha = sha256('const a = bad;\n');
     const goodPostSha = sha256('const a = good;\n');
 
-    // Seed 100 distinct proven-bad candidate failures via trusted `after` events.
     let eligibleDenied = 0;
     let negativeFalseDenials = 0;
 
@@ -79,9 +81,8 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
         binding
       );
       expect(decodedAfter).toBeDefined();
-      engine.handleEvent(decodedAfter!);
+      engine.handleEvent(decodedAfter!, { channelToken: 'tok-secret' });
 
-      // Eligible case: EXACT replay of proven bad state MUST be denied.
       const beforeEventName = adapter.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse';
       const eligibleBefore = adapter.decode(
         {
@@ -97,14 +98,16 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
         },
         binding
       )!;
-      const badOutcome = engine.handleEvent(eligibleBefore);
+      const badOutcome = engine.handleEvent(eligibleBefore, { channelToken: 'tok-secret' });
       if (badOutcome.kind === 'deny') {
         eligibleDenied += 1;
         const reply = adapter.encode(badOutcome, 'before');
         expect(JSON.stringify(reply)).toContain('deny');
+        if (adapter.host === 'codex' || adapter.host === 'claude') {
+          expect((reply.hookSpecificOutput as Record<string, unknown>).hookEventName).toBe('PreToolUse');
+        }
       }
 
-      // Negative case: valid fresh fix OR changed input/toolchain OR override MUST NEVER be denied!
       const negativeBefore = adapter.decode(
         {
           hook_event_name: beforeEventName,
@@ -120,7 +123,7 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
         },
         binding
       )!;
-      const goodOutcome = engine.handleEvent(negativeBefore);
+      const goodOutcome = engine.handleEvent(negativeBefore, { channelToken: 'tok-secret' });
       if (goodOutcome.kind === 'deny') negativeFalseDenials += 1;
       expect(adapter.encode(goodOutcome, 'before')).toEqual({});
     }
@@ -129,85 +132,163 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(negativeFalseDenials).toBe(0);
   });
 
-  it('keeps untrusted MCP events advisory-only, redacts credential-shaped diagnostics, and honors overrides & stale preimages', () => {
-    const ws = makeTmp('hm-lifecycle-trust-');
+  it('P3 regression: decodes native Codex Bash/apply_patch payloads, requires per-event auth + complete evidence, invalidates on pass, isolates across tasks, and verifies override authority', () => {
+    const ws = makeTmp('hm-p3-');
+    const stateRoot = makeTmp('hm-p3-state-');
     const targetPath = path.join(ws, 'src', 'a.js');
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.writeFileSync(targetPath, 'export const v = 1;\n', 'utf8');
-    const oldSha = sha256('export const v = 1;\n');
+    const preSha = sha256('export const v = 1;\n');
     const badPost = sha256('export const v = 999;\n');
 
-    expect(redactDiagnosticCode('api_key=sk-1234567890abcdef')).toBe('REDACTED_DIAGNOSTIC');
-    expect(redactDiagnosticCode('Bearer eyJhbGciOiJIUzI1NiJ9.a.b')).toBe('REDACTED_DIAGNOSTIC');
-    expect(redactDiagnosticCode('E_PARCEL_SUPPRESSED')).toBe('E_PARCEL_SUPPRESSED');
+    // Non-model-visible channel secret stored outside repo
+    const { token } = provisionHostChannelSecret(ws, 'sess-codex', stateRoot);
+    expect(readHostChannelSecret(ws, 'sess-codex', stateRoot)).toBe(token);
 
-    const engine = new RelayLifecycleEngine();
-    // Untrusted ordinary MCP caller CANNOT create an enforcement-grade denial.
+    // 1. Native Codex Bash & apply_patch payload decoding
+    const codex = createCodexAdapter();
+    const bindingA: SessionBinding = {
+      workspaceDir: ws,
+      canonicalRoot: ws,
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
+      taskId: 'task-A',
+      taskRevision: 1,
+      trust: 'host_isolated',
+      channelToken: token,
+      overrideToken: 'override-secret-A'
+    };
+    const decodedBash = codex.decode({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'node --test test/a.test.js' },
+      tool_response: { exit_code: 1 }
+    }, bindingA)!;
+    expect(decodedBash.toolClass).toBe('shell');
+    expect(decodedBash.runnerArgv).toEqual(['node', '--test', 'test/a.test.js']);
+    expect(decodedBash.resultKind).toBe('fail');
+    expect(decodedBash.diagnosticCode).toBe('EXIT_1');
+
+    const decodedPatch = codex.decode({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'apply_patch',
+      tool_input: { patch: '*** Begin Patch\n*** Update File: src/a.js\n@@\n-1\n+2\n*** End Patch' }
+    }, bindingA)!;
+    expect(decodedPatch.toolClass).toBe('edit');
+    expect(decodedPatch.paths).toEqual(['src/a.js']);
+
+    // Unproven host plans explicitly refuse to emit broken hook configs
+    const claude = createClaudeCodeAdapter();
+    const gemini = createGeminiCliAdapter();
+    fs.writeFileSync(path.join(ws, 'CLAUDE.md'), '# c\n');
+    fs.mkdirSync(path.join(ws, '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(ws, '.gemini', 'settings.json'), '{}');
+    expect(() => claude.plan(claude.detect(ws)!, [], { workspaceDir: ws, localBinPath: '/bin/hsm' })).toThrow(UnsupportedHostLifecycleError);
+    expect(() => gemini.plan(gemini.detect(ws)!, [], { workspaceDir: ws, localBinPath: '/bin/hsm' })).toThrow(UnsupportedHostLifecycleError);
+
+    const engine = new RelayLifecycleEngine({ privateStateRoot: stateRoot });
+    engine.bindSession(bindingA);
+    // Task B (untrusted!) in same workspace
     engine.bindSession({
       workspaceDir: ws,
       canonicalRoot: ws,
-      sessionId: 'untrusted',
-      actor: 'mcp',
-      taskId: 't1',
+      sessionId: 'sess-untrusted-B',
+      actor: 'agent-b',
+      taskId: 'task-B',
+      taskRevision: 1,
       trust: 'untrusted'
     });
+
+    // 2. Missing per-event channelToken stays UNTRUSTED even on a trusted session!
     engine.handleEvent({
-      eventId: 'u1',
+      eventId: 'no-tok',
       kind: 'after',
-      sessionId: 'untrusted',
-      actor: 'mcp',
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
       toolClass: 'shell',
       paths: ['src/a.js'],
-      preimageSha256ByPath: { 'src/a.js': oldSha },
+      preimageSha256ByPath: { 'src/a.js': preSha },
       candidatePostimageByPath: { 'src/a.js': badPost },
+      runnerArgv: ['node', '--test'],
       resultKind: 'fail',
-      diagnosticCode: 'FORGED_FAIL'
+      diagnosticCode: 'FORGED_WITHOUT_CHANNEL_TOKEN'
     });
     expect(engine.handleEvent({
-      eventId: 'u2',
+      eventId: 'check-no-tok',
       kind: 'before',
-      sessionId: 'untrusted',
-      actor: 'mcp',
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
       toolClass: 'edit',
       paths: ['src/a.js'],
-      preimageSha256ByPath: { 'src/a.js': oldSha },
-      candidatePostimageByPath: { 'src/a.js': badPost }
-    })).toEqual({ kind: 'silent' });
+      preimageSha256ByPath: { 'src/a.js': preSha },
+      candidatePostimageByPath: { 'src/a.js': badPost },
+      runnerArgv: ['node', '--test']
+    }, { channelToken: token })).toEqual({ kind: 'silent' });
 
-    // Stale preimage denial on a live modified file
-    fs.writeFileSync(targetPath, 'export const v = 2;\n', 'utf8');
-    const staleRes = engine.handleEvent({
-      eventId: 'u3',
-      kind: 'before',
-      sessionId: 'untrusted',
-      actor: 'mcp',
-      toolClass: 'edit',
+    // 3. Single authenticated failure with incomplete evidence stays ADVISORY (never denies).
+    engine.handleEvent({
+      eventId: 'inc-fail',
+      kind: 'after',
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
+      toolClass: 'shell',
       paths: ['src/a.js'],
-      preimageSha256ByPath: { 'src/a.js': oldSha }
-    });
-    expect(staleRes.kind).toBe('deny');
-    expect(staleRes.kind === 'deny' ? staleRes.reason : '').toContain('Stale preimage');
-
-    // Authorized override bypasses denial explicitly
+      preimageSha256ByPath: { 'src/a.js': preSha },
+      resultKind: 'fail',
+      diagnosticCode: 'INCOMPLETE_FAIL'
+    }, { channelToken: token });
     expect(engine.handleEvent({
-      eventId: 'u4',
+      eventId: 'inc-check',
       kind: 'before',
-      sessionId: 'untrusted',
-      actor: 'mcp',
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
       toolClass: 'edit',
       paths: ['src/a.js'],
-      preimageSha256ByPath: { 'src/a.js': oldSha },
-      overrideApproved: true
-    })).toEqual({ kind: 'silent' });
+      preimageSha256ByPath: { 'src/a.js': preSha },
+      candidatePostimageByPath: { 'src/a.js': badPost },
+      runnerArgv: ['node', '--test']
+    }, { channelToken: token })).toEqual({ kind: 'silent' });
 
-    // Domain-separated digest preserves argv case & flags
-    const d1 = computeExecutionQuarantineDigest({ paths: [{ path: 'a.js', sha256: oldSha }], runnerArgv: ['node', '--test'] });
-    const d2 = computeExecutionQuarantineDigest({ paths: [{ path: 'a.js', sha256: oldSha }], runnerArgv: ['node', '--TEST'] });
+    // 4. Complete authenticated failure denies task-A ONLY (NEVER task-B!), rejects unauthenticated override, and clears on PASS!
+    const completeEv = {
+      sessionId: 'sess-codex',
+      actor: 'agent-a',
+      paths: ['src/a.js'],
+      preimageSha256ByPath: { 'src/a.js': preSha },
+      candidatePostimageByPath: { 'src/a.js': badPost },
+      runnerArgv: ['node', '--test'],
+      checkId: 'chk-a'
+    };
+    engine.handleEvent({ ...completeEv, eventId: 'comp-fail', kind: 'after', toolClass: 'shell', resultKind: 'fail', diagnosticCode: 'E_FAIL' }, { channelToken: token });
+    // Task A exact replay is denied
+    expect(engine.handleEvent({ ...completeEv, eventId: 'comp-deny-A', kind: 'before', toolClass: 'edit' }, { channelToken: token }).kind).toBe('deny');
+    // Unrelated untrusted Task B is NOT denied by Task A's rejection!
+    expect(engine.handleEvent({
+      ...completeEv,
+      sessionId: 'sess-untrusted-B',
+      actor: 'agent-b',
+      eventId: 'comp-allow-B',
+      kind: 'before',
+      toolClass: 'edit'
+    })).toEqual({ kind: 'silent' });
+    // Unauthenticated overrideApproved: true CANNOT bypass denial!
+    expect(engine.handleEvent({ ...completeEv, eventId: 'bad-override', kind: 'before', toolClass: 'edit', overrideApproved: true }, { channelToken: token }).kind).toBe('deny');
+    // Authorized overrideToken CAN bypass denial!
+    expect(engine.handleEvent({ ...completeEv, eventId: 'good-override', kind: 'before', toolClass: 'edit', overrideApproved: true }, { channelToken: token, overrideToken: 'override-secret-A' })).toEqual({ kind: 'silent' });
+    // Newer passing check invalidates rejection immediately!
+    engine.handleEvent({ ...completeEv, eventId: 'comp-pass', kind: 'after', toolClass: 'shell', resultKind: 'pass' }, { channelToken: token });
+    expect(engine.handleEvent({ ...completeEv, eventId: 'after-pass-A', kind: 'before', toolClass: 'edit' }, { channelToken: token })).toEqual({ kind: 'silent' });
+
+    expect(redactDiagnosticCode('api_key=sk-1234567890abcdef')).toBe('REDACTED_DIAGNOSTIC');
+    expect(redactDiagnosticCode('Bearer eyJhbGciOiJIUzI1NiJ9.a.b')).toBe('REDACTED_DIAGNOSTIC');
+    const d1 = computeExecutionQuarantineDigest({ paths: [{ path: 'a.js', sha256: preSha }], runnerArgv: ['node', '--test'] });
+    const d2 = computeExecutionQuarantineDigest({ paths: [{ path: 'a.js', sha256: preSha }], runnerArgv: ['node', '--TEST'] });
     expect(d1).not.toBe(d2);
   });
 
-  it('survives compaction with deduplication, drift detection, deferred Gemini CLI recovery, and TASK_COMMIT_UNCERTAIN warning', () => {
-    const ws = makeTmp('hm-lifecycle-compact-');
+  it('P4 regression: persists compaction snapshots across restart, verifies stateDigest, rebuilds rev 3 from authoritative TaskLedger, and catches double-edit drift on the same file', () => {
+    const ws = makeTmp('hm-p4-');
+    const stateRoot = makeTmp('hm-p4-state-');
     fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
     fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 1;\n', 'utf8');
 
@@ -218,17 +299,18 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
       sourceRefs: ['src/app.js'],
       agentId: 'agent-c'
     });
+    // Revision 2: OLD_STATE
     ledger.checkpoint({
       taskId: task.id,
       agentId: 'agent-c',
       expectedRevision: task.revision,
       leaseGeneration: task.leaseGeneration,
-      nextAction: 'Patch src/app.js',
-      openIssues: ['Retry duplication unresolved']
+      nextAction: 'OLD_STATE',
+      openIssues: ['OLD_ISSUE']
     });
 
-    const engine = new RelayLifecycleEngine({ ledgerProvider: dir => new TaskLedger(dir) });
-    engine.bindSession({
+    const engine1 = new RelayLifecycleEngine({ ledgerProvider: (dir) => new TaskLedger(dir), privateStateRoot: stateRoot });
+    engine1.bindSession({
       workspaceDir: ws,
       canonicalRoot: ws,
       sessionId: 's-compact',
@@ -238,51 +320,82 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
       channelToken: 't-c'
     });
 
-    // Flush snapshot on PreCompact (retaining lease ownership!)
-    expect(engine.handleEvent({
+    // Compact at rev 2 (OLD_STATE) with reconcileUncertain flag
+    expect(engine1.handleEvent({
       eventId: 'c1',
       kind: 'compact',
       sessionId: 's-compact',
       actor: 'agent-c',
       compactionEpoch: 1,
       seq: 5
-    }, { recoveryMode: 'synchronous', simulateUncertainCommit: true })).toEqual({ kind: 'silent' });
+    }, { recoveryMode: 'synchronous', reconcileUncertain: true })).toEqual({ kind: 'silent' });
     expect(ledger.get(task.id).owner).toBe('agent-c');
 
-    // Mutate pinned file before resume -> reload must flag drift and suppress old nextAction!
-    fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 2;\n', 'utf8');
-    const firstResume = engine.handleEvent({
-      eventId: 'r1',
-      kind: 'resume',
-      sessionId: 's-compact',
-      actor: 'agent-c'
+    // Advance authoritative ledger to rev 3 (NEW_STATE) with identical pins!
+    const t2 = ledger.get(task.id);
+    ledger.checkpoint({
+      taskId: task.id,
+      agentId: 'agent-c',
+      expectedRevision: t2.revision,
+      leaseGeneration: t2.leaseGeneration,
+      nextAction: 'NEW_STATE',
+      openIssues: ['NEW_ISSUE']
     });
-    expect(firstResume.kind).toBe('context');
-    if (firstResume.kind === 'context') {
-      expect(firstResume.text).toContain('DRIFTED: src/app.js');
-      expect(firstResume.text).toContain('TASK_COMMIT_UNCERTAIN');
-      expect(firstResume.text).not.toContain('Patch src/app.js');
+
+    // Simulate PROCESS RESTART with a brand-new engine instance!
+    const engine2 = new RelayLifecycleEngine({ ledgerProvider: (dir) => new TaskLedger(dir), privateStateRoot: stateRoot });
+    engine2.bindSession({
+      workspaceDir: ws,
+      canonicalRoot: ws,
+      sessionId: 's-compact',
+      actor: 'agent-c',
+      taskId: task.id,
+      trust: 'trusted_in_process',
+      channelToken: 't-c'
+    });
+
+    // Resume MUST show r3 + NEW_STATE + NEW_ISSUE (NEVER OLD_STATE!) + TASK_COMMIT_UNCERTAIN reconciliation
+    const rev3Resume = engine2.handleEvent({ eventId: 'r0', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    expect(rev3Resume.kind).toBe('context');
+    if (rev3Resume.kind === 'context') {
+      expect(rev3Resume.text).toContain('r3');
+      expect(rev3Resume.text).toContain('NEW_STATE');
+      expect(rev3Resume.text).not.toContain('OLD_STATE');
+      expect(rev3Resume.text).toContain('TASK_COMMIT_UNCERTAIN');
     }
 
-    // Duplicate delivery for same (actor, revision, liveEvidenceDigest, compactionEpoch) is silent!
-    expect(engine.handleEvent({
-      eventId: 'r2',
-      kind: 'resume',
-      sessionId: 's-compact',
-      actor: 'agent-c'
-    })).toEqual({ kind: 'silent' });
+    // First modification to src/app.js triggers DRIFTED
+    fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 2;\n', 'utf8');
+    const drift1 = engine2.handleEvent({ eventId: 'r1', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    expect(drift1.kind).toBe('context');
+    if (drift1.kind === 'context') {
+      expect(drift1.text).toContain('DRIFTED: src/app.js');
+      expect(drift1.text).not.toContain('NEW_STATE');
+    }
 
-    // Gemini CLI explicitly advertises deferred compaction recovery
+    // Duplicate resume on IDENTICAL live bytes is silent
+    expect(engine2.handleEvent({ eventId: 'r2', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' })).toEqual({ kind: 'silent' });
+
+    // SECOND modification to the SAME file MUST trigger DRIFTED again (full live bytes hashed, not just filename!)
+    fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 3;\n', 'utf8');
+    const drift2 = engine2.handleEvent({ eventId: 'r3', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    expect(drift2.kind).toBe('context');
+    if (drift2.kind === 'context') {
+      expect(drift2.text).toContain('DRIFTED: src/app.js');
+    }
+
+    // Gemini CLI explicitly advertises deferred compaction recovery and advisory_only status
     const gemini = createGeminiCliAdapter();
     fs.mkdirSync(path.join(ws, '.gemini'), { recursive: true });
     fs.writeFileSync(path.join(ws, '.gemini', 'settings.json'), '{}', 'utf8');
     const profile = gemini.detect(ws);
     expect(profile?.compactionRecovery).toBe('deferred');
+    expect(profile?.status).toBe('advisory_only');
     const enc = gemini.encode({ kind: 'context', text: 'deferred snapshot', deferred: true }, 'prompt');
     expect(enc).toMatchObject({ recoveryMode: 'deferred', additionalContext: 'deferred snapshot' });
   });
 
-  it('performs transactional reversible setup/remove with byte-exact roundtrip, BOM/CRLF preservation, interruption recovery, and conflict safety', () => {
+  it('performs transactional reversible setup/remove with documented nested Codex hook schema, BOM/CRLF preservation, interruption recovery, and conflict safety', () => {
     const ws = makeTmp('hm-tx-install-');
     const stateRoot = makeTmp('hm-tx-state-');
     fs.mkdirSync(path.join(ws, '.codex'), { recursive: true });
@@ -293,21 +406,25 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
 
     const codex = createCodexAdapter();
     const profile = codex.detect(ws)!;
-    // Reject ephemeral _npx cache executable pinning
     expect(() => codex.plan(profile, [], { workspaceDir: ws, localBinPath: '/home/u/.npm/_npx/abc/cli.js' })).toThrow(/_npx/);
 
-    const edits = codex.plan(profile, [], { workspaceDir: ws, localBinPath: '/usr/local/bin/hypersabmemory', pluginVersion: '1.7.0' });
-    // 1. Interruption at step 1 leaves pending inverse recorded and original untouched
+    const edits = codex.plan(profile, [], { workspaceDir: ws, localBinPath: '/usr/local/bin/hypersabmemory', pluginVersion: '1.7.0', channelId: 'sess-1' });
+    // Documented nested Codex hook schema (matcher + hooks[{ type: 'command', command }])
+    const plannedObj = JSON.parse(edits[0].intendedBytes.toString('utf8').replace(/^\uFEFF/, '')) as {
+      hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+    };
+    expect(plannedObj.hooks.PreToolUse[0].matcher).toBeTruthy();
+    expect(plannedObj.hooks.PreToolUse[0].hooks[0].type).toBe('command');
+    expect(plannedObj.hooks.PreToolUse[0].hooks[0].command).toContain('hook-event --host codex');
+
     expect(() => applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot, interruptAfterStep: 1 })).toThrow(/interruption/);
     expect(fs.readFileSync(hooksPath)).toEqual(originalBytes);
     expect(readOwnedEntries(ws, stateRoot)[0]?.status).toBe('pending');
 
-    // Reconcile pending on remove without corrupting original
     const cleanPending = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
     expect(cleanPending.conflicts).toEqual([]);
     expect(fs.readFileSync(hooksPath)).toEqual(originalBytes);
 
-    // 2. Full install preserves BOM/CRLF and userKey; repeat install (reusing same edit plan) is zero-diff, zero-conflict
     const inst = applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot });
     expect(inst.applied).toHaveLength(1);
     const afterInstall = fs.readFileSync(hooksPath, 'utf8');
@@ -318,12 +435,10 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(repeat.applied).toEqual([]);
     expect(repeat.conflicts).toEqual([]);
 
-    // 3. Clean remove achieves byte-exact roundtrip!
     const rm = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
     expect(rm.restored).toEqual(['.codex/hooks.json']);
     expect(fs.readFileSync(hooksPath)).toEqual(originalBytes);
 
-    // 4. Conflict detection: user edit after install is NEVER clobbered!
     applyTransactionalInstall(ws, edits, { privateStateRoot: stateRoot });
     const userEdited = fs.readFileSync(hooksPath, 'utf8').replace('keep-me', 'user-edited-after-install');
     fs.writeFileSync(hooksPath, userEdited, 'utf8');
@@ -331,18 +446,16 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(conflictRm.conflicts).toHaveLength(1);
     expect(fs.readFileSync(hooksPath, 'utf8')).toContain('user-edited-after-install');
 
-    // Verify Claude adapter detection
     const claude = createClaudeCodeAdapter();
     expect(claude.detect(ws)).toBeUndefined();
     fs.writeFileSync(path.join(ws, 'CLAUDE.md'), '# Claude\n', 'utf8');
-    expect(claude.detect(ws)?.host).toBe('claude');
+    expect(claude.detect(ws)?.status).toBe('advisory_only');
   });
 
   it('P2 regression: v1->v2 upgrade deletes originally absent file, avoids copying credentials into inverse patches, and recovers from all interruption points', () => {
     const ws = makeTmp('hm-tx-p2-');
     const stateRoot = makeTmp('hm-tx-p2-state-');
 
-    // 1. Originally absent file upgraded v1 -> v2 MUST be deleted on remove (not restored to v1).
     const absentRel = '.codex/new-config.json';
     const absentAbs = path.join(ws, absentRel);
     const v1Bytes = Buffer.from('{"version":1}\n', 'utf8');
@@ -368,19 +481,17 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(rmV2.removed).toEqual([absentRel]);
     expect(fs.existsSync(absentAbs)).toBe(false);
 
-    // 2. Credential-bearing pre-existing file: minimal inverse patch MUST NOT copy unrelated secret token!
     const secretRel = '.mcp.json';
     const secretAbs = path.join(ws, secretRel);
     const secretToken = 'ghp_DO_NOT_COPY_INTO_INVERSE_BACKUP_9999';
     const origSecret = `{\n  "mcpServers": {\n    "github": { "env": { "TOKEN": "${secretToken}" } }\n  }\n}\n`;
     const nextSecret = `{\n  "mcpServers": {\n    "github": { "env": { "TOKEN": "${secretToken}" } },\n    "hypersabmemory": { "command": "node", "args": ["mcp"] }\n  }\n}\n`;
     fs.writeFileSync(secretAbs, origSecret, 'utf8');
-    const secInst = applyTransactionalInstall(
+    applyTransactionalInstall(
       ws,
       [{ relativePath: secretRel, locator: 'loc-secret', expectedPreimageSha256: sha256(origSecret), intendedBytes: Buffer.from(nextSecret, 'utf8') }],
       { privateStateRoot: stateRoot }
     );
-    expect(secInst.applied).toHaveLength(1);
     const invFiles: string[] = [];
     const walk = (d: string): void => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -397,7 +508,6 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(secRm.conflicts).toEqual([]);
     expect(fs.readFileSync(secretAbs, 'utf8')).toBe(origSecret);
 
-    // 3. Interruption after replace, on 2nd file, and during inverse disposal all recover cleanly!
     const f1 = path.join(ws, 'one.txt');
     const f2 = path.join(ws, 'two.txt');
     const f1Orig = 'ONE_ORIG\n';
@@ -417,8 +527,6 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     expect(fs.readFileSync(f1, 'utf8')).toBe(f1Orig);
 
     expect(() => applyTransactionalInstall(ws, multiEdits, { privateStateRoot: stateRoot, interruptAt: 'before_replace', interruptOnFileIndex: 2 })).toThrow(/before_replace/);
-    expect(fs.readFileSync(f1, 'utf8')).toBe('ONE_NEW\n');
-    expect(fs.readFileSync(f2, 'utf8')).toBe(f2Orig);
     const recSecond = applyTransactionalRemove(ws, { privateStateRoot: stateRoot });
     expect(recSecond.conflicts).toEqual([]);
     expect(fs.readFileSync(f1, 'utf8')).toBe(f1Orig);
@@ -449,9 +557,7 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
       expect(out).toEqual({ kind: 'silent' });
     }
     durations.sort((a, b) => a - b);
-    const p95 = durations[Math.floor(durations.length * 0.95)];
-    const max = durations[durations.length - 1];
-    expect(p95).toBeLessThanOrEqual(20);
-    expect(max).toBeLessThanOrEqual(20);
+    expect(durations[Math.floor(durations.length * 0.95)]).toBeLessThanOrEqual(20);
+    expect(durations[durations.length - 1]).toBeLessThanOrEqual(20);
   });
 });

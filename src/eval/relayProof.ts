@@ -832,7 +832,7 @@ function measureCodecGate() {
       checkId: `c-${i}`,
       resultKind: 'fail',
       diagnosticCode: `E_${i}`
-    }, binding)!);
+    }, binding)!, { channelToken: 'tok-proof' });
     if (engine.handleEvent(ad.decode({
       hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
       eventId: `b-${i}`,
@@ -843,7 +843,7 @@ function measureCodecGate() {
       runnerArgv: ['node', '--test'],
       cwd: '/tmp/proof',
       checkId: `c-${i}`
-    }, binding)!).kind === 'deny') eligibleDenied += 1;
+    }, binding)!, { channelToken: 'tok-proof' }).kind === 'deny') eligibleDenied += 1;
     if (engine.handleEvent(ad.decode({
       hook_event_name: ad.host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse',
       eventId: `g-${i}`,
@@ -854,7 +854,7 @@ function measureCodecGate() {
       runnerArgv: ['node', '--test'],
       cwd: '/tmp/proof',
       checkId: `c-${i}`
-    }, binding)!).kind === 'deny') falseDenials += 1;
+    }, binding)!, { channelToken: 'tok-proof' }).kind === 'deny') falseDenials += 1;
   }
   return { eligibleCases: 100, eligibleDenied, negativeCases: 100, falseDenials, passed: eligibleDenied === 100 && falseDenials === 0 };
 }
