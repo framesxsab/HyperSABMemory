@@ -334,6 +334,42 @@ export class DashboardServer {
           return;
         }
 
+        // Endpoint: /api/tasks/traces (bounded read-only task -> child -> attempt -> outcome view; zero idle polling)
+        if (url.pathname === '/api/tasks/traces') {
+          if (!this.isAllowedLocalHost(req.headers.host)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Forbidden host' }));
+            return;
+          }
+          if (req.method !== 'GET') {
+            res.writeHead(405, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+            return;
+          }
+          const snap = this.getTaskWorkflowSnapshot();
+          const traces = snap.tasks.map(t => ({
+            shortId: t.shortId,
+            state: t.state,
+            owner: t.owner,
+            revision: t.revision,
+            attempts: t.relay.slice(-16).map(ev => ({
+              actor: ev.agent,
+              parent: null,
+              action: ev.action,
+              revision: ev.revision,
+              at: ev.at,
+              outcome: t.state === 'reported_complete' ? 'reported' : 'observed'
+            })),
+            gaps: t.relay.length === 0 ? ['no_lifecycle_events_recorded'] : [],
+            estimatedTokens: t.receipt.capsuleTokens,
+            estimatedColdReadTokensAvoided: t.receipt.estimatedColdReadTokensAvoided,
+            recoveryMs: t.receipt.recoveryMs
+          }));
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ schemaVersion: 1, traces, truncated: snap.truncated }));
+          return;
+        }
+
         // Endpoint: /api/swarm (read-only snapshot; sync() persists nothing)
         if (url.pathname === '/api/swarm') {
           const snapshot = this.swarm.sync();

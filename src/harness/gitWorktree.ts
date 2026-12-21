@@ -4,6 +4,7 @@
  * while rejecting symlinks, malformed pointers, and forged escaping `gitdir:` links.
  */
 
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as fs from 'node:fs';
@@ -321,4 +322,41 @@ export async function resolveVerifiedGitWorktree(workspaceDir: string): Promise<
   } catch {
     return { status: 'invalid', reason: 'not a git repository' };
   }
+}
+
+export interface MissionRepoIdentity {
+  repoId: string;
+  commonDir: string;
+  worktreeRoot: string;
+  isLinkedWorktree: boolean;
+}
+
+/**
+ * Resolves a verified local Git repository identity (never from untrusted `.git` pointers,
+ * remotes, basenames, or branch names).
+ */
+export function resolveMissionRepoKey(workspaceDir: string): MissionRepoIdentity | null {
+  const resolved = resolveLocalGitWorktree(workspaceDir);
+  if (resolved.status !== 'valid') return null;
+  const commonCanonical = canonicalPath(resolved.worktree.commonDir);
+  const worktreeCanonical = canonicalPath(resolved.worktree.rootDir);
+  const repoId = createHash('sha256')
+    .update(process.platform === 'win32' ? commonCanonical.toLowerCase() : commonCanonical, 'utf8')
+    .digest('hex')
+    .slice(0, 24);
+  return {
+    repoId,
+    commonDir: commonCanonical,
+    worktreeRoot: worktreeCanonical,
+    isLinkedWorktree: resolved.worktree.isLinkedWorktree
+  };
+}
+
+/**
+ * Normalizes a workspace-relative file path using local filesystem case semantics
+ * so aliases (slashes, `./`, Windows casing) map to one physical path key.
+ */
+export function normalizePathKey(relativePath: string): string {
+  const posix = path.posix.normalize(relativePath.replace(/\\/g, '/')).replace(/^\.\//, '');
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
 }

@@ -210,3 +210,52 @@ export function receipt(capsule: string, coldTokens: number, pins: { classificat
     driftedPinsCaught: pins.filter(p => p.classification === 'DRIFTED').length,
     deadEndsQuarantined: active, recoveryMs: Math.round(elapsed * 100) / 100 };
 }
+
+export type ProofProvenance = 'observed' | 'reported' | 'inferred' | 'replayed';
+
+export interface ProofReceiptV1 {
+  schemaVersion: 1;
+  taskId: string;
+  revision: number;
+  actor: string;
+  parentActor?: string;
+  host: string;
+  surface: string;
+  provenance: ProofProvenance;
+  eventIds: string[];
+  sourceDigests: Record<string, string>;
+  checkType?: string;
+  terminalStatus: 'pass' | 'fail' | 'blocked' | 'deferred' | 'unknown';
+  candidateHash?: string;
+  coverage: 'complete' | 'partial' | 'advisory_only' | 'unavailable';
+  measured: {
+    wallMs: number | null;
+    inputTokens: number | null;
+    cachedInputTokens: number | null;
+    outputTokens: number | null;
+  };
+  estimated: {
+    capsuleTokens: number;
+    coldReadTokensAvoided: number;
+  };
+  createdAt: string;
+}
+
+export function buildProofReceipt(
+  input: Omit<ProofReceiptV1, 'schemaVersion' | 'createdAt' | 'measured'> & {
+    measured?: Partial<ProofReceiptV1['measured']>;
+  }
+): ProofReceiptV1 {
+  return {
+    schemaVersion: 1,
+    ...input,
+    // Never fabricate 0 for unmeasured provider metrics — keep null when absent.
+    measured: {
+      wallMs: input.measured?.wallMs ?? null,
+      inputTokens: input.measured?.inputTokens ?? null,
+      cachedInputTokens: input.measured?.cachedInputTokens ?? null,
+      outputTokens: input.measured?.outputTokens ?? null
+    },
+    createdAt: new Date().toISOString()
+  };
+}
