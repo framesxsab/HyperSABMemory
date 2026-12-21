@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-21
+
+Patch release fixing three issues found in the `1.6.0` post-release audit.
+
+### Fixed
+
+- Preserved leading status whitespace when parsing `git status --porcelain` in `hypersabmemory handoff` so the first modified file (e.g. ` M calc.ts`) is no longer clipped to `alc.ts`.
+- Updated `verifyFix` in `src/eval/relayFixture.ts` to use `realpathSync(dir)` (fixing macOS `/var` → `/private/var` permission checks) and `--permission` when supported with `--experimental-permission` fallback (fixing Node 24 CI across all OSes).
+- Switched `README.md` image links (`docs/agent-teleportation.gif`, `docs/agent-relay.png`) to raw GitHub URLs so both visuals render on npmjs.com as well as GitHub.
+
 ## [1.6.0] - 2026-12-21
 
 Promotes the verified `1.6.0-preview.3` relay engine (`3136363`, byte-identical `src/`) to stable `latest`.

@@ -37,20 +37,31 @@ function isActive(record: MemoryRecord): boolean {
   return (record.status ?? 'active') === 'active';
 }
 
-async function gitLines(workspaceDir: string, args: string[]): Promise<string[]> {
+async function gitLines(
+  workspaceDir: string,
+  args: string[],
+  options: { preserveLeadingWhitespace?: boolean } = {}
+): Promise<string[]> {
   try {
     const { stdout } = await execFileAsync('git', args, { cwd: workspaceDir });
-    return stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+    return stdout
+      .split('\n')
+      .map((line) => (options.preserveLeadingWhitespace ? line.replace(/\r$/, '').trimEnd() : line.trim()))
+      .filter(Boolean);
   } catch {
     return [];
   }
 }
 
+export function parsePorcelainPaths(statusLines: string[]): string[] {
+  return statusLines.map((line) => line.slice(3).trim()).filter(Boolean);
+}
+
 async function focusLines(workspaceDir: string): Promise<string[]> {
   const branchLines = await gitLines(workspaceDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (branchLines.length === 0) return [];
-  const statusLines = await gitLines(workspaceDir, ['status', '--porcelain']);
-  const files = statusLines.map((line) => line.slice(3).trim()).filter(Boolean);
+  const statusLines = await gitLines(workspaceDir, ['status', '--porcelain'], { preserveLeadingWhitespace: true });
+  const files = parsePorcelainPaths(statusLines);
   const detail = files.length
     ? `${files.length} uncommitted file(s): ${files.slice(0, 5).join(', ')}`
     : 'working tree clean';

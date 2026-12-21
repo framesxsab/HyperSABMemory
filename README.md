@@ -8,11 +8,11 @@ Agents lose project context across chat resets and spend tokens re-reading files
 [![CI](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/framesxsab/HyperSABMemory/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/hypersabmemory.svg)](https://www.npmjs.com/package/hypersabmemory)
 
-![Codex to Gemini on Research Radar](docs/agent-teleportation.gif)
+![Codex to Gemini on Research Radar](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/agent-teleportation.gif)
 
 **45-second edited replay** from an isolated Research Radar checkout. The CLI showed the changed pytest setting. Gemini received a drift warning, checked the file and fixed three missed deadline checks. Seven tests passed on its first pytest run.
 
-![Agent Relay Timeline after the patch](docs/agent-relay.png)
+![Agent Relay Timeline after the patch](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/agent-relay.png)
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
