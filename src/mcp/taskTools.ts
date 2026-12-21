@@ -1302,30 +1302,47 @@ export function executeTaskTool(
       }
       if (surgical === true) {
         const task = resolveContextTask(ledger, requestedTaskId);
-        // Reserve wrapper budget for compact MCP content + structuredContent delivery.
-        const mcpWrapperOverheadChars = 220;
-        const resolvedMode = sliceMode === 'full' ? 'full' : 'framing-only';
-        const slice = buildSurgicalEditSlice(workspaceDir, task, {
+        const resolvedMode: 'full' | 'framing-only' = sliceMode === 'full' ? 'full' : 'framing-only';
+        const baseOpts = {
           sliceMode: resolvedMode,
-          ...(experimentalAst === true ? { experimentalAst: true } : {}),
-          extraWrapperChars: mcpWrapperOverheadChars
+          ...(experimentalAst === true ? { experimentalAst: true } : {})
+        };
+        const buildStructured = (s: ReturnType<typeof buildSurgicalEditSlice>, estTokens: number) => ({
+          taskId: task.id,
+          revision: task.revision,
+          sliceMode: s.sliceMode,
+          incomplete: s.incomplete,
+          drifted: s.drifted,
+          estimatedTokens: estTokens,
+          edgeCount: s.edges.length,
+          unresolvedCount: s.unresolved.length,
+          dirtyStatus: s.dirtyStatus.status,
+          ...(s.readTarget ? { readTarget: s.readTarget } : {}),
+          ...(s.checkPlan.scriptCommand ? { checkScript: s.checkPlan.scriptCommand } : {})
         });
+        // First build with CLI-identical options so slices that fit <=600 combined tokens stay byte-identical to CLI.
+        let slice = buildSurgicalEditSlice(workspaceDir, task, baseOpts);
+        let structuredContent = buildStructured(slice, slice.estimatedTokens);
+        let combinedJson = JSON.stringify({ content: [{ type: 'text', text: slice.text }], structuredContent });
+        let combinedTokens = TokenCompressor.estimateTokens(combinedJson);
+
+        // If actual dynamic {content, structuredContent} serialization pushes past 600 est. tokens,
+        // rebuild with the real measured wrapper overhead (never a hardcoded underestimate).
+        let wrapperChars = 0;
+        for (let attempt = 0; attempt < 3 && combinedTokens > TASK_CAPSULE_TOKEN_BUDGET; attempt += 1) {
+          const measuredOverhead = Math.max(0, combinedJson.length - slice.text.length);
+          wrapperChars = Math.max(wrapperChars + 16, measuredOverhead);
+          slice = buildSurgicalEditSlice(workspaceDir, task, { ...baseOpts, extraWrapperChars: wrapperChars });
+          structuredContent = buildStructured(slice, slice.estimatedTokens);
+          combinedJson = JSON.stringify({ content: [{ type: 'text', text: slice.text }], structuredContent });
+          combinedTokens = TokenCompressor.estimateTokens(combinedJson);
+        }
+        structuredContent = buildStructured(slice, combinedTokens);
+
         // Keep model-visible structuredContent tiny: do NOT duplicate slice text or dump unbounded edge arrays!
         return {
           content: [{ type: 'text', text: slice.text }],
-          structuredContent: {
-            taskId: task.id,
-            revision: task.revision,
-            sliceMode: slice.sliceMode,
-            incomplete: slice.incomplete,
-            drifted: slice.drifted,
-            estimatedTokens: slice.estimatedTokens,
-            edgeCount: slice.edges.length,
-            unresolvedCount: slice.unresolved.length,
-            dirtyStatus: slice.dirtyStatus.status,
-            ...(slice.readTarget ? { readTarget: slice.readTarget } : {}),
-            ...(slice.checkPlan.scriptCommand ? { checkScript: slice.checkPlan.scriptCommand } : {})
-          },
+          structuredContent,
           _meta: {
             receipt: slice.receipt,
             edges: slice.edges,

@@ -401,6 +401,20 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       expect(overflowSlice.text).toContain('INCOMPLETE:');
       expect(overflowSlice.text).toContain('Read target:');
       expect(overflowSlice.text).not.toMatch(/patch directly/i);
+
+      // Extreme wrapper overhead (2350 and 2400 chars) MUST stay strictly <= 600 estimated tokens!
+      const wrap2350 = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2350 });
+      expect(wrap2350.incomplete).toBe(true);
+      expect(wrap2350.estimatedTokens).toBeLessThanOrEqual(600);
+      expect(wrap2350.text).toContain('INCOMPLETE');
+
+      const wrap2400 = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2400 });
+      expect(wrap2400.incomplete).toBe(true);
+      expect(wrap2400.estimatedTokens).toBeLessThanOrEqual(600);
+      expect(wrap2400.text).toBe('');
+
+      // Verified target excerpt is RETAINED when only a dependency drifted (non-ASCII helper is current).
+      expect(driftedSlice.text).toContain(`Excerpt ${JSON.stringify(nonAsciiFile)}:`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

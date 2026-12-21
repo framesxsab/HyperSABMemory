@@ -283,5 +283,40 @@ describe('MCP-first atomic lifecycle and CLI --adaptive access', () => {
 
     const gated = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: prefix, surgical: true, sliceMode: 'full' });
     expect(gated?.isError).toBe(true);
+
+    // Near-budget task: dynamic wrapper measurement MUST keep combined {content, structuredContent} <= 600 est. tokens!
+    const nearFiles = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    for (const f of nearFiles) {
+      fs.writeFileSync(path.join(ws, 'src', `${f}.js`), `exports.${f} = () => 1;\n`, 'utf8');
+    }
+    const nearCreated = ledger.createAndClaim({
+      goal: 'Near budget combined MCP cap',
+      acceptanceCriteria: ['Combined payload <= 600 est tokens'],
+      constraints: [
+        'Constraint one: keep exact wire format and retry idempotency across accounts and batches',
+        'Constraint two: do not change public exports or outbox signatures in dispatch module',
+        'Constraint three: preserve zero runtime dependencies in package.json manifest file',
+        'Constraint four: preserve deterministic ordering of notifications across sibling parcels',
+        'Constraint five: preserve tracking reference body text format on every emitted notice'
+      ],
+      sourceRefs: nearFiles.map((f) => `src/${f}.js`),
+      agentId: 'a'
+    });
+    ledger.checkpointAndRelease({
+      taskId: nearCreated.id,
+      agentId: 'a',
+      expectedRevision: nearCreated.revision,
+      leaseGeneration: nearCreated.leaseGeneration,
+      nextAction: 'Use parcelRef helper for stable deduplication key across accounts',
+      checks: ['node --test'],
+      rejectedApproaches: [
+        { hypothesis: 'orderId alone as key', targetFiles: ['src/a.js'], failureSignature: 'E_PARCEL_SUPPRESSED' },
+        { hypothesis: 'deliveryId plus timestamp key', targetFiles: ['src/b.js'], failureSignature: 'E_DUP_RETRY' }
+      ]
+    });
+    const nearMcp = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: nearCreated.id, surgical: true })!;
+    const combined = JSON.stringify({ content: nearMcp.content, structuredContent: nearMcp.structuredContent });
+    expect(Math.ceil(combined.length / 4)).toBeLessThanOrEqual(600);
+    expect(Number(nearMcp.structuredContent.estimatedTokens)).toBeLessThanOrEqual(600);
   }, 30_000);
 });

@@ -768,9 +768,21 @@ export function buildSurgicalEditSlice(
 
   // If mandatory hazards/constraints/drift overflow <=600 tokens (including wrappers), emit guaranteed bounded INCOMPLETE fallback!
   if (tokenCount(mandatoryText, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET) {
+    const wrapperTokens = Math.ceil(Math.max(0, extraWrapperChars) / 4);
+    const maxTextChars = Math.max(0, TASK_CAPSULE_TOKEN_BUDGET - wrapperTokens) * 4;
     const readTarget = primaryTarget ?? task.sourceRefs[0]?.path ?? 'task-context';
-    const baseLine = `INCOMPLETE: mandatory context exceeds 600-token budget. Read target: ${JSON.stringify(readTarget)}`;
-    const fallbackLines = [baseLine];
+    let baseLine = `INCOMPLETE: mandatory context exceeds 600-token budget. Read target: ${JSON.stringify(readTarget)}`;
+    if (baseLine.length > maxTextChars) {
+      if (maxTextChars === 0) {
+        baseLine = '';
+      } else if (maxTextChars <= 10) {
+        baseLine = 'INCOMPLETE'.slice(0, maxTextChars);
+      } else {
+        const prefix = 'INCOMPLETE: budget exceeded';
+        baseLine = maxTextChars >= prefix.length ? prefix : `${'INCOMPLETE'.slice(0, Math.max(0, maxTextChars - 3))}...`;
+      }
+    }
+    const fallbackLines = baseLine ? [baseLine] : [];
     const extras = [
       headerLine,
       ...(drifted ? [`DRIFTED(${driftedPins.length}): ${driftedPins.map((p) => JSON.stringify(p.path)).join(', ')}`] : []),
@@ -808,8 +820,15 @@ export function buildSurgicalEditSlice(
 
   // Optional blocks ordered by diagnostic value (never splicing mid-line or mid-evidence!).
   const optionalLines: string[] = [];
-  // Include short verified target excerpt in the bounded framing renderer!
-  if (primaryTarget && !drifted) {
+  // Include short verified target excerpt whenever primaryTarget ITSELF is current
+  // (never suppress an unchanged target's excerpt just because a different dependency drifted).
+  const primaryIsCurrent = Boolean(
+    primaryTarget &&
+    !hashContradiction &&
+    allPins.some((p) => p.path === primaryTarget && p.status === 'current' && p.classification !== 'SUPERSEDED') &&
+    !driftedPins.some((p) => p.path === primaryTarget)
+  );
+  if (primaryTarget && primaryIsCurrent) {
     const excerpt = extractVerifiedTargetExcerpt(currentContents.get(primaryTarget));
     if (excerpt.length > 0) {
       optionalLines.push(`Excerpt ${JSON.stringify(primaryTarget)}: ${JSON.stringify(excerpt.join(' | '))}`);
