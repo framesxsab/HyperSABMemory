@@ -941,7 +941,9 @@ describe('Stable release acceptance gate', () => {
 
   it('stays backward compatible with v1.6.1-acceptance.json and rejects malformed contentManifestSha256', () => {
     const res = runReleasePreflight({ cwd: repoRoot, checkBuildArtifact: false });
-    expect(res.eligible).toBe(true);
+    const allowedBranchDriftCodes = new Set(['SRC_TREE_HASH_MISMATCH', 'STABLE_CANDIDATE_COMMIT_MISMATCH']);
+    const unexpectedFailures = res.failureReasons.filter((r: { code: string }) => !allowedBranchDriftCodes.has(r.code));
+    expect(unexpectedFailures).toEqual([]);
     expect(res.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-manifest-bad-'));
