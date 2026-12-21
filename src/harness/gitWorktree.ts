@@ -360,3 +360,83 @@ export function normalizePathKey(relativePath: string): string {
   const posix = path.posix.normalize(relativePath.replace(/\\/g, '/')).replace(/^\.\//, '');
   return process.platform === 'win32' ? posix.toLowerCase() : posix;
 }
+
+export type PhysicalTargetKeyResult =
+  | {
+      ok: true;
+      canonicalWorktree: string;
+      canonicalPathKey: string;
+      logicalPathKey: string;
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Resolves a physical target key strictly contained inside `worktreeRoot`.
+ * Resolves realpaths for existing targets and walks up to the nearest existing
+ * ancestor for new files (blocking symlinks/junctions that escape the worktree).
+ */
+export function resolvePhysicalTargetKey(
+  worktreeRoot: string,
+  relativePath: string
+): PhysicalTargetKeyResult {
+  if (!relativePath || relativePath.includes('\0') || path.isAbsolute(relativePath)) {
+    return { ok: false, reason: `unsafe target path: ${relativePath}` };
+  }
+  let rootReal: string;
+  try {
+    const stat = fs.statSync(worktreeRoot);
+    if (!stat.isDirectory()) {
+      return { ok: false, reason: 'worktreeRoot must be a directory' };
+    }
+    rootReal = canonicalPath(worktreeRoot);
+  } catch (err) {
+    return { ok: false, reason: `invalid worktreeRoot: ${err instanceof Error ? err.message : String(err)}` };
+  }
+
+  const rootCmp = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+  const lexicalTarget = path.resolve(rootReal, relativePath);
+  const lexicalCmp = process.platform === 'win32' ? lexicalTarget.toLowerCase() : lexicalTarget;
+  if (!isPathContained(rootCmp, lexicalCmp) || lexicalCmp === rootCmp) {
+    return { ok: false, reason: `target path escapes worktreeRoot: ${relativePath}` };
+  }
+
+  // Walk upward to nearest existing ancestor to resolve symlinks/junctions even for new files.
+  const tailSegments: string[] = [];
+  let probe = lexicalTarget;
+  let ancestorReal: string | undefined;
+  while (true) {
+    const lstat = fs.lstatSync(probe, { throwIfNoEntry: false });
+    if (lstat) {
+      try {
+        ancestorReal = canonicalPath(probe);
+      } catch (err) {
+        return { ok: false, reason: `cannot resolve realpath for ${probe}: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      const ancCmp = process.platform === 'win32' ? ancestorReal.toLowerCase() : ancestorReal;
+      if (!isPathContained(rootCmp, ancCmp)) {
+        return { ok: false, reason: `target path resolves outside worktreeRoot: ${relativePath}` };
+      }
+      break;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    tailSegments.unshift(path.basename(probe));
+    probe = parent;
+  }
+
+  if (!ancestorReal) {
+    return { ok: false, reason: `cannot resolve any existing ancestor for ${relativePath}` };
+  }
+  const physicalTarget = tailSegments.length > 0 ? path.join(ancestorReal, ...tailSegments) : ancestorReal;
+  const physRel = path.relative(rootReal, physicalTarget).replace(/\\/g, '/');
+  if (!physRel || physRel.startsWith('..') || path.isAbsolute(physRel)) {
+    return { ok: false, reason: `physical target escapes worktreeRoot: ${relativePath}` };
+  }
+  const logicalPathKey = normalizePathKey(physRel);
+  return {
+    ok: true,
+    canonicalWorktree: process.platform === 'win32' ? rootReal.toLowerCase() : rootReal,
+    canonicalPathKey: logicalPathKey,
+    logicalPathKey
+  };
+}

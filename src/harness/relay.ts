@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { checkContainedWorkspacePath, gitStatusExecutable, resolveLocalGitWorktree } from './gitWorktree.js';
@@ -258,4 +258,82 @@ export function buildProofReceipt(
     },
     createdAt: new Date().toISOString()
   };
+}
+
+export interface PersistedTaskTraceEvent {
+  schemaVersion: 1;
+  taskId: string;
+  revision: number;
+  actor: string;
+  parentActor: string | null;
+  action: string;
+  outcome: 'observed' | 'reported' | 'pass' | 'fail' | 'blocked' | 'deferred' | 'unknown';
+  at: string;
+  eventId?: string;
+  proofReceipt?: ProofReceiptV1;
+}
+
+const TRACE_FILE_NAME = 'task_traces.jsonl';
+const MAX_TRACE_FILE_BYTES = 2 * 1024 * 1024;
+const VALID_TRACE_OUTCOMES = new Set(['observed', 'reported', 'pass', 'fail', 'blocked', 'deferred', 'unknown']);
+
+export function appendPersistedTaskTrace(root: string, event: PersistedTaskTraceEvent): void {
+  const dirCheck = checkContainedWorkspacePath(root, '.hypersabmemory', 'dir');
+  if (!dirCheck.ok) throw new Error(`Unsafe store dir: ${dirCheck.reason}`);
+  if (!dirCheck.exists) mkdirSync(dirCheck.absPath, { recursive: true });
+  const fileCheck = checkContainedWorkspacePath(root, join('.hypersabmemory', TRACE_FILE_NAME), 'file');
+  if (!fileCheck.ok) throw new Error(`Unsafe trace path: ${fileCheck.reason}`);
+  appendFileSync(fileCheck.absPath, `${JSON.stringify(event)}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+export function readPersistedTaskTraces(root: string):
+  | { status: 'ok'; byTaskId: Map<string, PersistedTaskTraceEvent[]> }
+  | { status: 'unavailable'; reason: string } {
+  const fileCheck = checkContainedWorkspacePath(root, join('.hypersabmemory', TRACE_FILE_NAME), 'file');
+  if (!fileCheck.ok) return { status: 'unavailable', reason: fileCheck.reason };
+  if (!fileCheck.exists) return { status: 'ok', byTaskId: new Map() };
+  try {
+    const stat = lstatSync(fileCheck.absPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > MAX_TRACE_FILE_BYTES) {
+      return { status: 'unavailable', reason: 'trace history file failed safety checks' };
+    }
+    const raw = readFileSync(fileCheck.absPath, 'utf8');
+    const byTaskId = new Map<string, PersistedTaskTraceEvent[]>();
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line) as Partial<PersistedTaskTraceEvent>;
+      if (
+        parsed.schemaVersion !== 1 ||
+        typeof parsed.taskId !== 'string' || !parsed.taskId ||
+        typeof parsed.actor !== 'string' || !parsed.actor ||
+        typeof parsed.action !== 'string' ||
+        typeof parsed.revision !== 'number' || !Number.isInteger(parsed.revision) ||
+        typeof parsed.at !== 'string' ||
+        typeof parsed.outcome !== 'string' || !VALID_TRACE_OUTCOMES.has(parsed.outcome)
+      ) {
+        return { status: 'unavailable', reason: 'malformed persisted trace record' };
+      }
+      const normalized: PersistedTaskTraceEvent = {
+        schemaVersion: 1,
+        taskId: parsed.taskId,
+        revision: parsed.revision,
+        actor: parsed.actor,
+        parentActor: typeof parsed.parentActor === 'string' ? parsed.parentActor : null,
+        action: parsed.action,
+        outcome: parsed.outcome as PersistedTaskTraceEvent['outcome'],
+        at: parsed.at,
+        ...(typeof parsed.eventId === 'string' ? { eventId: parsed.eventId } : {}),
+        ...(parsed.proofReceipt && typeof parsed.proofReceipt === 'object' && parsed.proofReceipt.schemaVersion === 1
+          ? { proofReceipt: parsed.proofReceipt }
+          : {})
+      };
+      const list = byTaskId.get(normalized.taskId) ?? [];
+      list.push(normalized);
+      if (list.length > 64) list.shift();
+      byTaskId.set(normalized.taskId, list);
+    }
+    return { status: 'ok', byTaskId };
+  } catch (err) {
+    return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
+  }
 }

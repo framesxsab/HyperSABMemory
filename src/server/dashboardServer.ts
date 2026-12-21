@@ -16,6 +16,7 @@ import { AutoCommitEngine } from '../hooks/autoCommit.js';
 import { HybridSearchEngine } from '../memory/hybridSearch.js';
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
+import { readPersistedTaskTraces, type PersistedTaskTraceEvent } from '../harness/relay.js';
 import { restoreTaskContext } from '../harness/taskContext.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
@@ -347,26 +348,66 @@ export class DashboardServer {
             return;
           }
           const snap = this.getTaskWorkflowSnapshot();
-          const traces = snap.tasks.map(t => ({
-            shortId: t.shortId,
-            state: t.state,
-            owner: t.owner,
-            revision: t.revision,
-            attempts: t.relay.slice(-16).map(ev => ({
-              actor: ev.agent,
-              parent: null,
-              action: ev.action,
-              revision: ev.revision,
-              at: ev.at,
-              outcome: t.state === 'reported_complete' ? 'reported' : 'observed'
-            })),
-            gaps: t.relay.length === 0 ? ['no_lifecycle_events_recorded'] : [],
-            estimatedTokens: t.receipt.capsuleTokens,
-            estimatedColdReadTokensAvoided: t.receipt.estimatedColdReadTokensAvoided,
-            recoveryMs: t.receipt.recoveryMs
-          }));
+          const persisted = readPersistedTaskTraces(this.workspaceDir);
+          const traces = snap.tasks.map((t) => {
+            const matchedEvents: PersistedTaskTraceEvent[] = [];
+            if (persisted.status === 'ok') {
+              for (const [taskId, list] of persisted.byTaskId) {
+                if (taskId === t.shortId || taskId.startsWith(t.shortId)) {
+                  matchedEvents.push(...list);
+                }
+              }
+            }
+            const events = matchedEvents.slice(-16);
+            const proofReceipts = events
+              .map((ev) => ev.proofReceipt)
+              .filter((r): r is NonNullable<typeof r> => Boolean(r));
+            const gaps: string[] = [];
+            if (persisted.status === 'unavailable') {
+              gaps.push('trace_history_unavailable');
+            } else if (events.length === 0) {
+              gaps.push('no_lifecycle_events_recorded');
+            }
+            if (proofReceipts.length === 0) {
+              gaps.push('no_proof_receipts_recorded');
+            }
+            return {
+              shortId: t.shortId,
+              state: t.state,
+              owner: t.owner,
+              revision: t.revision,
+              attempts: events.length > 0
+                ? events.map((ev) => ({
+                    actor: ev.actor,
+                    parent: ev.parentActor,
+                    action: ev.action,
+                    revision: ev.revision,
+                    at: ev.at,
+                    outcome: ev.outcome
+                  }))
+                : t.relay.slice(-16).map((ev) => ({
+                    actor: ev.agent,
+                    parent: null,
+                    action: ev.action,
+                    revision: ev.revision,
+                    at: ev.at,
+                    outcome: 'unknown' as const
+                  })),
+              proofReceipts,
+              gaps,
+              estimatedTokens: t.receipt.capsuleTokens,
+              estimatedColdReadTokensAvoided: t.receipt.estimatedColdReadTokensAvoided,
+              recoveryMs: t.receipt.recoveryMs
+            };
+          });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ schemaVersion: 1, traces, truncated: snap.truncated }));
+          res.end(JSON.stringify({
+            schemaVersion: 2,
+            historyStatus: persisted.status,
+            ...(persisted.status === 'unavailable' ? { historyReason: persisted.reason } : {}),
+            traces,
+            truncated: snap.truncated
+          }));
           return;
         }
 

@@ -169,6 +169,8 @@ export interface DeterministicProofReport {
   walClaims: {
     allOrNonePartialConflict: boolean;
     crossWorktreeWarned: boolean;
+    bothCrossWorktreeOwnersSurvived: boolean;
+    doubleGrantRejected: boolean;
     staleReleaseRejected: boolean;
     corruptFailSafe: boolean;
     passed: boolean;
@@ -967,21 +969,27 @@ export async function runDeterministicProofSuite(
     };
     compaction.passed = compaction.leaseRetained && compaction.driftDetected && compaction.staleActionSuppressed && compaction.duplicateSuppressed && compaction.geminiDeferredLabeled;
 
-    // WAL claims check (Commit 6 hardens cross-worktree survival assertions).
+    // WAL claims check (P5: both cross-worktree owners survive AND C cannot double-grant wt1!)
     const wState = path.join(base, 'wal-state');
     const w1 = path.join(base, 'wt1');
     const w2 = path.join(base, 'wt2');
-    fs.mkdirSync(w1, { recursive: true });
-    fs.mkdirSync(w2, { recursive: true });
+    fs.mkdirSync(path.join(w1, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(w2, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(w1, 'src', 'a.js'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(w1, 'src', 'b.js'), 'export const b = 1;\n');
+    fs.writeFileSync(path.join(w2, 'src', 'a.js'), 'export const a = 2;\n');
     let nowMs = 10_000;
-    const claims = new RelayClaimsStore({ repoId: 'proof_repo', missionId: 'proof_miss', members: ['a', 'b'], stateRootOverride: wState }, { now: () => nowMs });
+    const claims = new RelayClaimsStore({ repoId: 'proof_repo', missionId: 'proof_miss', members: ['a', 'b', 'c'], stateRootOverride: wState }, { now: () => nowMs });
+    claims.prewarm();
     const a1 = claims.acquire({ paths: ['src/a.js'], owner: 'a', worktreeRoot: w1 });
     const bPartial = claims.acquire({ paths: ['src/b.js', 'src/a.js'], owner: 'b', worktreeRoot: w1 });
     const bCross = claims.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: w2 });
+    const cDouble = claims.acquire({ paths: ['src/a.js'], owner: 'c', worktreeRoot: w1 });
+    const activeBoth = claims.listActiveClaims('default');
     const genA = a1.status === 'acquired' ? a1.claims[0].generation : 0;
     nowMs += 70_000;
     claims.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: w1 });
-    const staleRel = claims.release('default', 'src/a.js', 'a', genA);
+    const staleRel = claims.release('default', 'src/a.js', 'a', genA, { worktreeRoot: w1 });
     claims.close();
     const corruptState = path.join(base, 'wal-corrupt');
     const cClaims = new RelayClaimsStore({ repoId: 'bad_repo', missionId: 'bad_miss', members: ['a'], stateRootOverride: corruptState });
@@ -992,11 +1000,19 @@ export async function runDeterministicProofSuite(
     const walClaims = {
       allOrNonePartialConflict: bPartial.status === 'conflict',
       crossWorktreeWarned: bCross.status === 'acquired' && bCross.warnings.some((w) => w.includes('CROSS_WORKTREE_OVERLAP')),
+      bothCrossWorktreeOwnersSurvived: activeBoth.some((cl) => cl.owner === 'a') && activeBoth.some((cl) => cl.owner === 'b'),
+      doubleGrantRejected: cDouble.status === 'conflict',
       staleReleaseRejected: staleRel.status === 'stale_generation',
       corruptFailSafe: corruptRes.status === 'unavailable',
       passed: false
     };
-    walClaims.passed = walClaims.allOrNonePartialConflict && walClaims.crossWorktreeWarned && walClaims.staleReleaseRejected && walClaims.corruptFailSafe;
+    walClaims.passed =
+      walClaims.allOrNonePartialConflict &&
+      walClaims.crossWorktreeWarned &&
+      walClaims.bothCrossWorktreeOwnersSurvived &&
+      walClaims.doubleGrantRejected &&
+      walClaims.staleReleaseRejected &&
+      walClaims.corruptFailSafe;
 
     // Setup/remove roundtrip check (asserts zero diff AND zero conflicts on repeat install!)
     const sWs = path.join(base, 'setup-ws');
