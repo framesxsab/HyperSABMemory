@@ -238,19 +238,20 @@ describe('HyperSABMemory — handoff command (F2)', () => {
       sourceRefs: ['src/calc.js']
     });
 
-    const framing = await buildHandoffBrief(dir, { surgical: true, taskId: task.id });
-    const full = await buildHandoffBrief(dir, { surgical: true, taskId: task.id, sliceMode: 'full', experimentalAst: true });
-    expect(framing).toContain('Slice |');
-    expect(framing).toContain('mode:framing-only');
+    const full = await buildHandoffBrief(dir, { surgical: true, taskId: task.id });
+    const framing = await buildHandoffBrief(dir, { surgical: true, taskId: task.id, sliceMode: 'framing-only' });
+    const compat = await buildHandoffBrief(dir, { surgical: true, taskId: task.id, sliceMode: 'full', experimentalAst: true });
+    expect(full).toContain('Slice |');
     expect(full).toContain('mode:full');
+    expect(compat).toBe(full);
+    expect(framing).toContain('mode:framing-only');
     expect(TokenCompressor.estimateTokens(full)).toBeLessThanOrEqual(600);
 
     // P7 parity: unique task prefix (>= 8 chars) works identically in CLI handoffCommand!
     const prefix = task.id.slice(0, 14);
     const byPrefix = await buildHandoffBrief(dir, { surgical: true, taskId: prefix });
-    expect(byPrefix).toBe(framing);
+    expect(byPrefix).toBe(full);
 
-    await expect(buildHandoffBrief(dir, { surgical: true, taskId: task.id, sliceMode: 'full' })).rejects.toThrow(/--experimental-ast/);
     await expect(buildHandoffBrief(dir, { surgical: true, story: true, taskId: task.id })).rejects.toThrow(/cannot be combined/);
     await expect(buildHandoffBrief(dir, { surgical: true })).rejects.toThrow(/requires --task/);
     await expect(buildHandoffBrief(dir, { taskId: task.id })).rejects.toThrow(/requires --surgical/);

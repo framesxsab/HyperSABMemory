@@ -16,6 +16,17 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
+## What's new in 1.7.0-preview.1
+
+Opt-in developer preview (`--tag preview`). Legacy default `handoff` and default MCP `task_context` remain unchanged.
+
+- **Opt-in verified AST edit slice** (`hypersabmemory handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`): Now defaults to `full` (verified AST slice, `<= 600` est. tokens, dynamic MCP wrapper parity, current-target excerpt retention on Drift). Pass `--slice-mode framing-only` / `sliceMode: "framing-only"` for ablation and comparison. On `dev-blocks-r3` (2 counterbalanced development blocks, 16 trials on `gpt-6.3-astra`), AST slices measured **+33.3% fewer tools**, **+27.3% fewer responses**, **+24.7% fewer tokens**, and **+17.3% faster** vs v1.6.1 capsules (**+40.0% tools / +30.0% tokens** vs cold, **16/16 oracle pass**). Held-out multi-repo validation is scheduled before stable `v1.7.0`.
+- **Reversible setup & `--zero-tax`**: Transactional `setup`/`remove` preserves user-edited configs and `.hypersabmemory/` task/memory data by default (pass `remove --purge-data` for destructive store deletion) and removes legacy cold Codex Node->npx hooks. `setup --zero-tax` skips static `AGENTS.md`. **Zero-tax boundary**: warm MCP dispatch is `<= 20 ms` / `0` idle text, while cold MCP startup (~1.2-1.3s) and `3,286` est. tool-schema tokens require a persistent connection + host-deferred schema discovery.
+- **Experimental / opt-in preview surfaces**:
+  - `--native-hooks`: warm Codex `mcp_tool` lifecycle hook contract (`hypersabmemory_lifecycle_event` is advisory/no-op without an authenticated `channelToken`; `recordObservedCheckpoint` is library-only).
+  - Experimental SQLite WAL edit claims (`HSM_EXPERIMENTAL_WRITE_FENCING=1`, off by default).
+  - Persisted `/api/tasks/traces` dashboard endpoint.
+
 ## What's new in 1.6.0
 
 Resume work across coding agents with a compact handoff that identifies the edit target, failed approaches, and changes since the previous checkpoint.
@@ -113,7 +124,7 @@ Requires **Node 20+**.
    ```bash
    npx hypersabmemory remove
    ```
-   Strips HyperSABMemory markers (preserving custom user text), removes `hypersabmemory` from JSON/JSONC MCP files (preserving other servers and comments), deletes empty generated rule files, and removes `.hypersabmemory/`.
+   Strips HyperSABMemory markers (preserving custom user text), removes `hypersabmemory` from JSON/JSONC MCP files (preserving other servers and comments), deletes unmodified empty generated rule files, and **preserves `.hypersabmemory/` task and memory data by default**. Pass `--purge-data` to explicitly delete `.hypersabmemory/`.
 
 ## Agent tools (17 MCP tools + 2 MCP resources)
 
@@ -160,7 +171,9 @@ npx hypersabmemory checkpoint "reason"     # manual local git snapshot
 npx hypersabmemory history -n 10           # list recent checkpoints
 npx hypersabmemory diff <hash>             # preview what a rollback would change (read-only)
 npx hypersabmemory rollback <hash>         # safety-checkpointed reset to a checkpoint hash
-npx hypersabmemory remove                  # clean uninstall: markers, MCP entries, empty adapters, store
+npx hypersabmemory remove                  # clean uninstall: markers, MCP entries, generated adapters (preserves .hypersabmemory/; add --purge-data to delete)
+npx hypersabmemory handoff --task <id> --surgical # opt-in <=600-token verified AST slice (add --slice-mode framing-only for ablation)
+npx hypersabmemory setup --zero-tax        # skip static AGENTS.md and report schema/rule token overhead
 npx hypersabmemory mcp                     # stdio MCP server (launched by your IDE)
 ```
 

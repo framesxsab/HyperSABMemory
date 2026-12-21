@@ -164,4 +164,4 @@ Back up any memory and task history you want to keep before removing the workspa
 node $cli remove
 ```
 
-Removes `hypersabmemory` entries from `.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json` (preserving JSONC comments and user-owned MCP servers), deletes `.hypersabmemory/`, and restores `.git/info/exclude`.
+Removes `hypersabmemory` entries from `.cursor/mcp.json`, `.mcp.json`, `.vscode/mcp.json` (preserving JSONC comments and user-owned MCP servers), deletes `.hypersabmemory/` (historical `1.6.0-preview.1` behavior; in `1.7.0-preview.1+`, `remove` preserves `.hypersabmemory/` unless `--purge-data` is passed), and restores `.git/info/exclude`.

@@ -34,6 +34,11 @@ Setup for supported clients (non-destructive, workspace-local):
 
 ## 1. Six Daily Task Commands (Terminal CLI Fallback)
 
+> **v1.7.0-preview.1 opt-in preview capabilities (legacy defaults unchanged)**:
+> - **Verified AST edit slice** (`hypersabmemory handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`): Defaults to `full` (verified AST slice, `<= 600` est. tokens, dynamic MCP wrapper parity, current-target excerpt retention on Drift). Use `--slice-mode framing-only` / `sliceMode: "framing-only"` for ablation and comparison. In `dev-blocks-r3` (2 counterbalanced development blocks, 16 trials on `gpt-6.3-astra`), `full` measured +33.3% fewer tools, +27.3% fewer responses, +24.7% fewer tokens, and +17.3% faster vs v1.6.1 capsules (+40.0% tools / +30.0% tokens vs cold, 16/16 oracle pass); held-out multi-repo validation is scheduled before stable `v1.7.0`.
+> - **Reversible setup & `--zero-tax`**: Transactional `setup` / `remove` preserves user-edited configs and `.hypersabmemory/` task/memory data by default (requiring `remove --purge-data` for destructive deletion) and removes legacy cold Codex Node->npx hooks. `setup --zero-tax` skips static `AGENTS.md`; warm MCP dispatch is `<= 20 ms` / `0` idle text, while cold MCP startup (~1.2-1.3s) and `3,286` est. tool-schema tokens require a persistent connection plus host-deferred schema discovery.
+> - **Experimental preview surfaces**: `--native-hooks` (warm Codex `mcp_tool` contract; `hypersabmemory_lifecycle_event` is advisory/no-op without an authenticated `channelToken`; `recordObservedCheckpoint` is library-only), experimental SQLite WAL edit claims (`HSM_EXPERIMENTAL_WRITE_FENCING=1`, off by default), and persisted `/api/tasks/traces`.
+
 Every `task` command operates directly on `.hypersabmemory/tasks.json` via `TaskLedger` and `restoreTaskContext` — never creating a second ledger and never bypassing lease ownership or revision checks.
 
 | Command | Purpose | Repetitive bookkeeping avoided |

@@ -61,7 +61,16 @@ const program = new Command();
 program
   .name('hypersabmemory')
   .description('Open-source IDE context harness & persistent memory engine')
-  .version(getPackageVersion());
+  .version(getPackageVersion())
+  .addHelpText(
+    'after',
+    '\nPreview flags:\n' +
+      '  setup --zero-tax            Skip static rule files (AGENTS.md) and report schema/rule token overhead\n' +
+      '  setup --native-hooks        Opt-in experimental warm Codex mcp_tool lifecycle hooks\n' +
+      '  handoff --task <id> --surgical [--slice-mode full|framing-only]\n' +
+      '                              Opt-in <=600-token verified AST edit slice (default: full)\n' +
+      '  remove --purge-data         Explicitly delete .hypersabmemory/ task and memory data (preserved by default)\n'
+  );
 
 // Command: dashboard
 program
@@ -196,9 +205,9 @@ program
   .description('Print a paste-ready forward handoff brief (--story for a ledger-only retrospective, --task <id> --surgical for a verified edit slice)')
   .option('--story', 'Deterministic captain\'s-log retrospective built purely from local ledgers', false)
   .option('--task <id>', 'Task ID (or unique prefix >= 8 chars) for --surgical mode')
-  .option('--surgical', 'Opt-in bounded framing slice (<=600 tokens) shared identically with MCP', false)
-  .option('--slice-mode <mode>', 'Ablation toggle for --surgical: framing-only (default) or full (requires --experimental-ast)')
-  .option('--experimental-ast', 'Enable gated experimental AST graph discovery for --surgical --slice-mode full', false)
+  .option('--surgical', 'Opt-in bounded verified AST edit slice (<=600 tokens, default mode: full) shared identically with MCP', false)
+  .option('--slice-mode <mode>', 'Slice mode for --surgical: full (default, verified AST) or framing-only (ablation)')
+  .option('--experimental-ast', 'Deprecated compatibility flag (verified AST discovery is now enabled by default in --surgical)', false)
   .action(async (options) => {
     try {
       const brief = await buildHandoffBrief(process.cwd(), {

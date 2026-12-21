@@ -301,10 +301,12 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       });
 
       const task = ledger.get(created.id);
-      const framingOnly = buildSurgicalEditSlice(dir, task); // default is framing-only!
-      const fullSlice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
+      const fullSlice = buildSurgicalEditSlice(dir, task); // default is full (verified AST slice)
+      const framingOnly = buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' });
+      const compatSlice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
 
-      expect(() => buildSurgicalEditSlice(dir, task, { sliceMode: 'full' })).toThrow(/experimentalAst/);
+      expect(fullSlice.sliceMode).toBe('full');
+      expect(compatSlice.text).toBe(fullSlice.text);
       expect(fullSlice.estimatedTokens).toBeLessThanOrEqual(600);
       expect(TokenCompressor.estimateTokens(fullSlice.text)).toBeLessThanOrEqual(600);
       expect(fullSlice.edges.every(e => /^[a-f0-9]{64}$/.test(e.fromSha256) && /^[a-f0-9]{64}$/.test(e.toSha256))).toBe(true);
@@ -316,7 +318,7 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       expect(fullSlice.readmeConstraints.some(line => line.includes('npm test'))).toBe(true);
       expect(fullSlice.dirtyStatus.status).toBe('clean');
 
-      // Default framing-only slice omits AST edges while preserving excerpt + check plan + framing
+      // Explicit framing-only ablation omits AST edges while preserving excerpt + check plan + framing
       expect(framingOnly.sliceMode).toBe('framing-only');
       expect(framingOnly.edges).toEqual([]);
       expect(framingOnly.checkPlan.scriptCommand).toBe('node --test test/*.test.js');
@@ -324,16 +326,18 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       expect(framingOnly.text).toContain('Excerpt ');
       expect(fullSlice.text).toContain('Caller "src/jobs/ship.js"');
 
-      // MCP surgical: true defaults to framing-only, does NOT duplicate slice text or dump edges into structuredContent!
+      // MCP surgical: true defaults to full (verified AST slice), does NOT duplicate slice text or dump edges into structuredContent!
       const mcpRes = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true });
       expect(mcpRes?.isError).not.toBe(true);
-      expect(mcpRes?.content[0].text).toContain('mode:framing-only');
+      expect(mcpRes?.content[0].text).toContain('mode:full');
       expect(mcpRes?.structuredContent?.slice).toBeUndefined();
       expect(mcpRes?.structuredContent?.edges).toBeUndefined();
-      expect(mcpRes?.structuredContent?.edgeCount).toBe(0);
+      expect((mcpRes?.structuredContent?.edgeCount as number)).toBeGreaterThan(0);
 
-      const mcpGated = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'full' });
-      expect(mcpGated?.isError).toBe(true);
+      const mcpFraming = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'framing-only' });
+      expect(mcpFraming?.isError).not.toBe(true);
+      expect(mcpFraming?.content[0].text).toContain('mode:framing-only');
+      expect(mcpFraming?.structuredContent?.edgeCount).toBe(0);
 
       const mcpFull = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'full', experimentalAst: true });
       expect(mcpFull?.isError).not.toBe(true);

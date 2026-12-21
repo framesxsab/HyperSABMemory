@@ -250,13 +250,10 @@ export async function buildHandoffBrief(
     if (options.sliceMode && options.sliceMode !== 'full' && options.sliceMode !== 'framing-only') {
       throw new Error(`Invalid --slice-mode "${options.sliceMode}". Expected "full" or "framing-only".`);
     }
-    if (options.sliceMode === 'full' && options.experimentalAst !== true) {
-      throw new Error('--slice-mode full requires --experimental-ast.');
-    }
     const ledger = new TaskLedger(workspaceDir);
     const task = resolveTaskReference(ledger, options.taskId.trim());
     return buildSurgicalEditSlice(workspaceDir, task, {
-      sliceMode: options.sliceMode ?? 'framing-only',
+      sliceMode: options.sliceMode ?? 'full',
       ...(options.experimentalAst === true ? { experimentalAst: true } : {})
     }).text;
   }

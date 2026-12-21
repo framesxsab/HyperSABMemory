@@ -1291,9 +1291,6 @@ export function executeTaskTool(
       if (sliceMode !== undefined && (surgical !== true || (sliceMode !== 'full' && sliceMode !== 'framing-only'))) {
         throw new TaskError('INVALID_ARGUMENT', 'sliceMode must be full or framing-only and requires surgical: true');
       }
-      if (sliceMode === 'full' && experimentalAst !== true) {
-        throw new TaskError('INVALID_ARGUMENT', 'sliceMode "full" requires experimentalAst: true');
-      }
       if (surgical === true && (compact === true || brief === true || adaptive === true)) {
         throw new TaskError('INVALID_ARGUMENT', 'surgical cannot be combined with compact, brief, or adaptive');
       }
@@ -1302,7 +1299,7 @@ export function executeTaskTool(
       }
       if (surgical === true) {
         const task = resolveContextTask(ledger, requestedTaskId);
-        const resolvedMode: 'full' | 'framing-only' = sliceMode === 'full' ? 'full' : 'framing-only';
+        const resolvedMode: 'full' | 'framing-only' = sliceMode === 'framing-only' ? 'framing-only' : 'full';
         const baseOpts = {
           sliceMode: resolvedMode,
           ...(experimentalAst === true ? { experimentalAst: true } : {})

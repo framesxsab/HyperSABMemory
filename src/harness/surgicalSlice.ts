@@ -1,14 +1,15 @@
 /**
  * HyperSABMemory — Bounded Verified Edit Slice (Phase 1 / Pillar 1, hardened)
  *
- * Default `--surgical` / `surgical: true` output is the bounded framing renderer:
+ * Default `--surgical` / `surgical: true` output is the bounded verified AST edit slice (`full`):
  *   - Current verified target excerpt (safe, data-quoted, never spliced mid-line)
  *   - ALL active hazards/quarantines, constraints, and drift hunks (never silently dropped)
+ *   - Bounded verified AST call/import/reexport/assertion edges (SHA-256 pinned, `execution: "unverified"`)
  *   - Allowlisted `package.json` check plan (subject to full ignore/secret/boundary checks)
  *   - Scoped dirty status
  *
- * Broad AST graph discovery is explicitly gated behind `experimentalAst: true`
- * (`--experimental-ast`) until new development blocks demonstrate real gains.
+ * Pass `sliceMode: 'framing-only'` (`--slice-mode framing-only`) to omit AST graph discovery
+ * for ablation and comparison. `experimentalAst` is kept only as a deprecated compatibility flag.
  * All synchronous reads, discovery, and wall time are charged against caps/deadlines.
  */
 
@@ -81,9 +82,9 @@ export interface SurgicalEditSliceResult {
 }
 
 export interface SurgicalEditSliceOptions {
-  /** Default is 'framing-only'. 'full' requires `experimentalAst: true`. */
+  /** Default is 'full' (verified AST slice). Pass 'framing-only' for ablation/comparison. */
   sliceMode?: SurgicalSliceMode;
-  /** Explicit opt-in gate for broad AST graph discovery. */
+  /** Deprecated compatibility option; AST discovery is now enabled by default for 'full'. */
   experimentalAst?: boolean;
   /** Account for host-visible wrapper bytes when enforcing the <=600 token ceiling. */
   extraWrapperChars?: number;
@@ -392,9 +393,9 @@ function tokenCount(text: string, extraWrapperChars: number): number {
 
 /**
  * Builds the bounded verified edit slice for a task without mutating the ledger.
- * Default mode is `framing-only` (verified target excerpt + ALL hazards/constraints/drift hunks
- * + allowlisted check plan + scoped dirty status). Broad AST discovery requires
- * `sliceMode: 'full'` AND `experimentalAst: true`.
+ * Default mode is `full` (verified target excerpt + ALL hazards/constraints/drift hunks
+ * + bounded AST edges + allowlisted check plan + scoped dirty status).
+ * Pass `sliceMode: 'framing-only'` for ablation and comparison without AST discovery.
  */
 export function buildSurgicalEditSlice(
   workspaceDir: string,
@@ -403,11 +404,7 @@ export function buildSurgicalEditSlice(
 ): SurgicalEditSliceResult {
   const started = performance.now();
   const deadlineMs = Math.min(options.deadlineMs ?? SURGICAL_SLICE_LIMITS.deadlineMs, SURGICAL_SLICE_LIMITS.deadlineMs);
-  const requestedMode: SurgicalSliceMode = options.sliceMode ?? 'framing-only';
-  if (requestedMode === 'full' && options.experimentalAst !== true) {
-    throw new Error('Broad AST slice mode ("full") is gated behind experimentalAst: true (--experimental-ast). Use default "framing-only".');
-  }
-  const sliceMode: SurgicalSliceMode = requestedMode;
+  const sliceMode: SurgicalSliceMode = options.sliceMode ?? 'full';
   const extraWrapperChars = options.extraWrapperChars ?? 0;
 
   const coverage: SurgicalSliceCoverage = {
@@ -469,7 +466,7 @@ export function buildSurgicalEditSlice(
   const unresolved: SurgicalUnresolved[] = [];
   const dirtyTargetSet = new Set<string>(seedPaths);
 
-  if (sliceMode === 'full' && options.experimentalAst === true) {
+  if (sliceMode === 'full') {
     // Separate git discovery subprocess timeout from the synchronous AST read/parse deadline.
     const discoveryDeadlineMs = Math.max(deadlineMs, 800);
     const candidates = collectCandidatePaths(workspaceDir, seedPaths, performance.now(), discoveryDeadlineMs, coverage);
@@ -834,7 +831,7 @@ export function buildSurgicalEditSlice(
       optionalLines.push(`Excerpt ${JSON.stringify(primaryTarget)}: ${JSON.stringify(excerpt.join(' | '))}`);
     }
   }
-  if (sliceMode === 'full' && options.experimentalAst === true) {
+  if (sliceMode === 'full') {
     for (const c of edges.filter((e) => e.kind === 'call').slice(0, 2)) {
       optionalLines.push(`Caller ${JSON.stringify(c.fromPath)}:${c.fromStartLine} -> ${c.symbol} (${JSON.stringify(c.toPath)})`);
     }

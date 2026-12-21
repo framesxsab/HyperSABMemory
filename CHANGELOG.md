@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.7.0-preview.1] - 2026-12-21
+
+> **Developer Preview (`--tag preview`)**: Promotes verified AST edit slicing (`full`) to the default inside opt-in `--surgical` / `surgical: true`, hardens reversible setup/remove, and adds opt-in experimental preview surfaces. Legacy default `handoff` and default MCP `task_context` remain unchanged.
+
+### Changed
+
+- **Opt-in verified AST edit slice (`handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`)**: Default mode inside opt-in surgical slices is now `full` (verified AST slice with SHA-256 pinned edges, `execution: "unverified"`). Explicit `--slice-mode framing-only` / `sliceMode: "framing-only"` remains available for ablation and comparison. Strict `<= 600` estimated token caps, dynamic MCP wrapper parity, current-target excerpt retention on Drift, and safety/ignore guards are preserved. `experimentalAst` / `--experimental-ast` is retained as a deprecated compatibility flag.
+  - **Development benchmark (`dev-blocks-r3`)**: 2 counterbalanced development blocks (16 trials on `gpt-6.3-astra`): **+33.3% fewer tools**, **+27.3% fewer responses**, **+24.7% fewer tokens**, and **+17.3% faster** vs v1.6.1 capsules (**+40.0% fewer tools / +30.0% fewer tokens** vs cold, **16/16 oracle pass**). Held-out multi-repo validation is scheduled before stable `v1.7.0`.
+- **Reversible `setup` / `remove`**: Transactional setup and uninstall preserve user-edited configs and `.hypersabmemory/` task/memory data by default. Destructive store deletion now requires explicit `hypersabmemory remove --purge-data`. Legacy cold Codex Node->npx hooks are removed.
+- **CLI `--help` surfacing**: Added top-level and subcommand help entries for `--zero-tax`, `--native-hooks`, `--surgical`, `--slice-mode`, and `--purge-data`.
+
+### Added
+
+- **`setup --zero-tax`**: Skips static rule files (`AGENTS.md`) and transparently reports overhead. Zero-tax boundary: warm MCP dispatch is `<= 20 ms` / `0` idle text, while cold MCP startup (~1.2-1.3s) and `3,286` est. tool-schema tokens require a persistent connection plus host-deferred schema discovery.
+- **Experimental / opt-in preview surfaces** (explicitly preview-only):
+  - `--native-hooks`: Opt-in warm Codex `mcp_tool` lifecycle hook contract (no plaintext `channelToken` in `.codex/hooks.json`; `hypersabmemory_lifecycle_event` is strictly advisory/no-op without an authenticated `channelToken`; `recordObservedCheckpoint` is library-only).
+  - Experimental SQLite WAL edit claims (`HSM_EXPERIMENTAL_WRITE_FENCING=1`, disabled by default).
+  - Persisted `/api/tasks/traces` dashboard endpoint for bounded read-only task-trace inspection.
+
 ## [1.6.1] - 2026-12-21
 
 Patch release fixing three issues found in the `1.6.0` post-release audit.
