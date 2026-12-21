@@ -236,14 +236,16 @@ describe('fail-closed release preflight guard', () => {
     expect(releaseWorkflow).toContain('windows-latest');
     expect(releaseWorkflow).toContain('macos-latest');
     expect(releaseWorkflow).toContain('needs: gates');
+    expect(releaseWorkflow).toContain('actions: read');
+    expect(releaseWorkflow).toContain('run_id: ${{ steps.artifact.outputs.run_id }}');
     expect(releaseWorkflow).toContain('qualifiedArtifactRunId');
     expect(releaseWorkflow).toContain('prepare-from-artifact');
     expect(releaseWorkflow).toContain('publish-preview:');
     expect(releaseWorkflow).toContain('publish-stable:');
     expect(releaseWorkflow).toContain('environment: npm-preview');
     expect(releaseWorkflow).toContain('environment: npm-stable');
-    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')");
-    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')");
+    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.gates.outputs.run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')");
+    expect(releaseWorkflow).toContain("if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.gates.outputs.run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')");
     expect(releaseWorkflow).toContain('id-token: write');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = preview');
     expect(releaseWorkflow).toContain('test "$RELEASE_TAG" = latest');

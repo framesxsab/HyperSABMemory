@@ -127,8 +127,8 @@ export interface ExecuteSetupOptions {
   privateStateRoot?: string;
 }
 
-// Conservative baseline estimate matching live tools/list measurement (17 tools / ~12,800 B / ~3,200 est. tokens).
-export const ESTIMATED_MCP_SCHEMA_TOKENS = 3200;
+// Baseline estimate matching live 18-tool tools/list measurement (~13,143 B / 3,286 est. tokens).
+export const ESTIMATED_MCP_SCHEMA_TOKENS = 3286;
 
 export class OneShotSetupEngine {
   private targetDir: string;
@@ -289,7 +289,7 @@ export class OneShotSetupEngine {
         coldHooksInstalled: 0,
         zeroTaxMode: zeroTax,
         notes: hasMcp
-          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${mcpToolCount} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).${nativeHooksWired ? ' Warm mcp_tool Codex lifecycle hooks wired.' : ''}`
+          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${mcpToolCount} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).${nativeHooksWired ? ' Warm mcp_tool Codex lifecycle hooks wired (no plaintext channelToken in .codex/hooks.json; private 0o600 secret stored outside the repo — hypersabmemory_lifecycle_event is advisory/no-op when channelToken is absent; no automatic hook ledger mutation).' : ''}`
           : `0 cold hooks; ${staticRuleTokens} est. static rule tokens; 0 MCP tools wired.`
       };
 

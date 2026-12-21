@@ -26,6 +26,7 @@ import { HybridSearchEngine, HybridSearchResult, tokenizeSearchQuery } from '../
 import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
 import {
+  constantTimeTokenMatch,
   createCodexAdapter,
   LIFECYCLE_MCP_TOOL_NAME,
   readHostChannelSecret,
@@ -504,6 +505,17 @@ export class HyperSABMemoryMcpServer {
           const providedToken = typeof args?.channelToken === 'string' ? args.channelToken.trim() : undefined;
           const providedOverride = typeof args?.overrideToken === 'string' ? args.overrideToken.trim() : undefined;
           const storedSecret = readHostChannelSecret(this.workspaceDir, channelId, this.privateStateRoot);
+          // Gate ALL lifecycle state mutations (bindSession, dedup, rejections, snapshots, traces)
+          // on constant-time verification of the non-model-visible channel secret.
+          // Without a valid channelToken, this tool is strictly an advisory no-op.
+          if (!constantTimeTokenMatch(storedSecret ?? undefined, providedToken)) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({ advisory: true, trusted: false, outcome: 'no-op' })
+              }]
+            };
+          }
           const payload = args?.event && typeof args.event === 'object' && !Array.isArray(args.event)
             ? (args.event as Record<string, unknown>)
             : {};
@@ -525,8 +537,8 @@ export class HyperSABMemoryMcpServer {
             sessionId: channelId,
             actor: 'codex-host',
             ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
-            trust: storedSecret ? 'host_isolated' : 'untrusted',
-            ...(storedSecret ? { channelToken: storedSecret } : {})
+            trust: 'host_isolated',
+            channelToken: storedSecret!
           };
           this.lifecycle.bindSession(binding);
           const adapter = createCodexAdapter();
@@ -535,7 +547,7 @@ export class HyperSABMemoryMcpServer {
             return { content: [{ type: 'text', text: '{}' }] };
           }
           const outcome = this.handleAuthenticatedHostEvent(decoded, {
-            ...(providedToken ? { channelToken: providedToken } : {}),
+            channelToken: providedToken!,
             ...(providedOverride ? { overrideToken: providedOverride } : {})
           });
           const encoded = adapter.encode(outcome, decoded.kind);

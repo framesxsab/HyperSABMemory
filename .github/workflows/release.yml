@@ -28,6 +28,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_id: ${{ steps.artifact.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +57,7 @@ jobs:
       - run: npm run release:preflight
       - name: Resolve canonical artifact source (never repack on tags)
         id: artifact
-        if: runner.os == 'Linux'
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
@@ -123,7 +128,7 @@ jobs:
 
   publish-preview:
     needs: gates
-    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.gates.outputs.run_id != '')) && github.ref_type == 'tag' && contains(github.ref_name, '-preview.')
     runs-on: ubuntu-latest
     environment: npm-preview
     permissions:
@@ -170,7 +175,7 @@ jobs:
 
   publish-stable:
     needs: gates
-    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.qualified_artifact_run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.gates.outputs.run_id != '')) && github.ref_type == 'tag' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     environment: npm-stable
     permissions:

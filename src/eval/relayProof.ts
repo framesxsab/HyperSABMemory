@@ -1011,11 +1011,11 @@ export async function runDeterministicProofSuite(
     cLedger.checkpoint({ taskId: cTask.id, agentId: 'a', expectedRevision: cTask.revision, leaseGeneration: cTask.leaseGeneration, nextAction: 'OLD_ACTION' });
     const cEngine = new RelayLifecycleEngine({ ledgerProvider: (d) => new TaskLedger(d) });
     cEngine.bindSession({ workspaceDir: cWs, canonicalRoot: cWs, sessionId: 'sc', actor: 'a', taskId: cTask.id, trust: 'trusted_in_process', channelToken: 't' });
-    cEngine.handleEvent({ eventId: 'e1', kind: 'compact', sessionId: 'sc', actor: 'a', compactionEpoch: 1, seq: 1 });
+    cEngine.handleEvent({ eventId: 'e1', kind: 'compact', sessionId: 'sc', actor: 'a', compactionEpoch: 1, seq: 1 }, { channelToken: 't' });
     const leaseRetained = cLedger.get(cTask.id).owner === 'a';
     fs.writeFileSync(path.join(cWs, 'src', 'x.js'), 'exports.x = 2;\n');
-    const resumed = cEngine.handleEvent({ eventId: 'e2', kind: 'resume', sessionId: 'sc', actor: 'a' });
-    const dup = cEngine.handleEvent({ eventId: 'e3', kind: 'resume', sessionId: 'sc', actor: 'a' });
+    const resumed = cEngine.handleEvent({ eventId: 'e2', kind: 'resume', sessionId: 'sc', actor: 'a' }, { channelToken: 't' });
+    const dup = cEngine.handleEvent({ eventId: 'e3', kind: 'resume', sessionId: 'sc', actor: 'a' }, { channelToken: 't' });
     const gWs = path.join(base, 'gemini');
     fs.mkdirSync(path.join(gWs, '.gemini'), { recursive: true });
     fs.writeFileSync(path.join(gWs, '.gemini', 'settings.json'), '{}');

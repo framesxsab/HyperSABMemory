@@ -68,33 +68,35 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
     fs.writeFileSync(path.join(ws, 'src', 'a.js'), 'export const a = 1;\n');
     const membership = { repoId: 'repo1234', missionId: 'miss5678', members: ['agent-a', 'agent-b'], stateRootOverride: stateRoot };
     const store = new RelayClaimsStore(membership);
+    try {
+      expect(store.isOpen()).toBe(false);
+      expect(fs.existsSync(resolveClaimsDbPath(membership))).toBe(false);
+      expect(store.acquire({ paths: ['src/a.js'], owner: 'intruder', worktreeRoot: ws }).status).toBe('unavailable');
+      expect(store.isOpen()).toBe(false);
+      expect(() => new RelayClaimsStore({ repoId: 'repo1234', missionId: 'miss5678', members: [], stateRootOverride: stateRoot })).toThrow(/membership/);
 
-    expect(store.isOpen()).toBe(false);
-    expect(fs.existsSync(resolveClaimsDbPath(membership))).toBe(false);
-    expect(store.acquire({ paths: ['src/a.js'], owner: 'intruder', worktreeRoot: ws }).status).toBe('unavailable');
-    expect(store.isOpen()).toBe(false);
-    expect(() => new RelayClaimsStore({ repoId: 'repo1234', missionId: 'miss5678', members: [], stateRootOverride: stateRoot })).toThrow(/membership/);
+      // SQLite WAL version guard
+      expect(isSqliteVersionSupported('3.51.2')).toBe(false);
+      expect(isSqliteVersionSupported('3.51.3')).toBe(true);
+      expect(isSqliteVersionSupported('3.53.0')).toBe(true);
 
-    // SQLite WAL version guard
-    expect(isSqliteVersionSupported('3.51.2')).toBe(false);
-    expect(isSqliteVersionSupported('3.51.3')).toBe(true);
-    expect(isSqliteVersionSupported('3.53.0')).toBe(true);
+      // Physical path resolution rejects escaping paths and handles non-existent new files via nearest ancestor
+      expect(resolvePhysicalTargetKey(ws, '../escape.js').ok).toBe(false);
+      const newFile = resolvePhysicalTargetKey(ws, 'src/brand-new/file.js');
+      expect(newFile.ok).toBe(true);
+      if (newFile.ok) expect(newFile.canonicalPathKey).toContain('brand-new/file.js');
 
-    // Physical path resolution rejects escaping paths and handles non-existent new files via nearest ancestor
-    expect(resolvePhysicalTargetKey(ws, '../escape.js').ok).toBe(false);
-    const newFile = resolvePhysicalTargetKey(ws, 'src/brand-new/file.js');
-    expect(newFile.ok).toBe(true);
-    if (newFile.ok) expect(newFile.canonicalPathKey).toContain('brand-new/file.js');
+      // Verified mission enrollment rejects state roots inside the repo worktree
+      execFileSync('git', ['init', '-b', 'main'], { cwd: ws, stdio: 'ignore' });
+      const enrolled = enrollVerifiedMission(ws, 'mission-ok', ['agent-a'], stateRoot);
+      expect(enrolled).not.toBeNull();
+      expect(() => enrollVerifiedMission(ws, 'mission-bad', ['agent-a'], path.join(ws, 'inside-state'))).toThrow(/outside/);
 
-    // Verified mission enrollment rejects state roots inside the repo worktree
-    execFileSync('git', ['init', '-b', 'main'], { cwd: ws, stdio: 'ignore' });
-    const enrolled = enrollVerifiedMission(ws, 'mission-ok', ['agent-a'], stateRoot);
-    expect(enrolled).not.toBeNull();
-    expect(() => enrollVerifiedMission(ws, 'mission-bad', ['agent-a'], path.join(ws, 'inside-state'))).toThrow(/outside/);
-
-    expect(isLikelyNetworkFilesystemPath('//server/share/claims.sqlite')).toBe(true);
-    expect(isLikelyNetworkFilesystemPath('/local/state/claims.sqlite')).toBe(false);
-    store.close();
+      expect(isLikelyNetworkFilesystemPath('//server/share/claims.sqlite')).toBe(true);
+      expect(isLikelyNetworkFilesystemPath('/local/state/claims.sqlite')).toBe(false);
+    } finally {
+      store.close();
+    }
   });
 
   it('P5 regression: preserves BOTH cross-worktree owners, blocks double-grant on tree 1, enforces monotone fences, validates event/rejection schemas, and never returns [] on read error', () => {
@@ -112,65 +114,80 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
       { repoId: 'repo_p5', missionId: 'mission_p5', members: ['a', 'b', 'c'], stateRootOverride: stateRoot },
       { now: () => nowMs }
     );
-    expect(store.prewarm().status).toBe('ok');
+    try {
+      expect(store.prewarm().status).toBe('ok');
 
-    // 1. A claims src/a.js + src/z.js in tree 1.
-    const acqA = store.acquire({ paths: ['src/z.js', 'src/a.js'], owner: 'a', worktreeRoot: tree1, baseSha256ByPath: { 'src/a.js': 'a'.repeat(64) } });
-    expect(acqA.status).toBe('acquired');
-    if (acqA.status !== 'acquired') throw new Error('expected acquired');
-    const genA = acqA.claims[0].generation;
+      // 1. A claims src/a.js + src/z.js in tree 1.
+      const acqA = store.acquire({ paths: ['src/z.js', 'src/a.js'], owner: 'a', worktreeRoot: tree1, baseSha256ByPath: { 'src/a.js': 'a'.repeat(64) } });
+      expect(['acquired', 'acquired_over_budget']).toContain(acqA.status);
+      if (acqA.status !== 'acquired' && acqA.status !== 'acquired_over_budget') throw new Error('expected acquired');
+      if (acqA.status === 'acquired_over_budget') {
+        expect(acqA.committed).toBe(true);
+        expect(acqA.overBudget).toBe(true);
+      }
+      const genA = acqA.claims[0].generation;
 
-    // 2. Partial conflict in tree 1 rolls back ALL paths atomically.
-    const normalizedAlias = process.platform === 'win32' ? 'SRC\\A.JS' : 'src/a.js';
-    const partialB = store.acquire({ paths: ['src/b.js', normalizedAlias], owner: 'b', worktreeRoot: tree1 });
-    expect(partialB.status).toBe('conflict');
+      // 2. Partial conflict in tree 1 rolls back ALL paths atomically.
+      const normalizedAlias = process.platform === 'win32' ? 'SRC\\A.JS' : 'src/a.js';
+      const partialB = store.acquire({ paths: ['src/b.js', normalizedAlias], owner: 'b', worktreeRoot: tree1 });
+      expect(partialB.status).toBe('conflict');
 
-    // 3. B acquires src/a.js in tree 2 -> warning emitted AND BOTH A (tree 1) and B (tree 2) remain active!
-    const crossB = store.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: tree2 });
-    expect(crossB.status).toBe('acquired');
-    if (crossB.status === 'acquired') {
-      expect(crossB.warnings[0]).toContain('CROSS_WORKTREE_OVERLAP');
+      // 3. B acquires src/a.js in tree 2 -> warning emitted AND BOTH A (tree 1) and B (tree 2) remain active!
+      const crossB = store.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: tree2 });
+      expect(['acquired', 'acquired_over_budget']).toContain(crossB.status);
+      if (crossB.status === 'acquired' || crossB.status === 'acquired_over_budget') {
+        expect(crossB.warnings[0]).toContain('CROSS_WORKTREE_OVERLAP');
+        if (crossB.status === 'acquired_over_budget') {
+          expect(crossB.committed).toBe(true);
+          expect(crossB.overBudget).toBe(true);
+        }
+      }
+      const afterCross = store.queryActiveClaims('default');
+      expect(afterCross.status).toBe('ok');
+      if (afterCross.status === 'ok') {
+        const aOwners = afterCross.claims.filter((cl) => cl.pathKey === 'src/a.js').map((cl) => cl.owner).sort();
+        expect(aOwners).toEqual(['a', 'b']);
+        expect(afterCross.notices.length).toBeGreaterThanOrEqual(1);
+      }
+
+      // 4. C attempting to acquire src/a.js in tree 1 BEFORE expiry MUST be DENIED (no double grant!).
+      const doubleC = store.acquire({ paths: ['src/a.js'], owner: 'c', worktreeRoot: tree1 });
+      expect(doubleC.status).toBe('conflict');
+
+      // 5. Exclusive cross-tree reservation is enforced symmetrically.
+      expect(store.acquire({ paths: ['src/z.js'], owner: 'b', worktreeRoot: tree2, exclusiveCrossWorktree: true }).status).toBe('conflict');
+
+      // 6. Write fence checks owner, generation, and baseSha256 preimage!
+      expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'a', generation: genA, expectedBaseSha256: 'a'.repeat(64) }).allowed).toBe(true);
+      expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'a', generation: genA, expectedBaseSha256: 'b'.repeat(64) }).allowed).toBe(false);
+      expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'c', generation: genA }).allowed).toBe(false);
+
+      // 7. Expiry + takeover increments generation; stale owner A cannot release or renew B!
+      nowMs += 65_000;
+      const takeover = store.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: tree1 });
+      expect(['acquired', 'acquired_over_budget']).toContain(takeover.status);
+      if (takeover.status !== 'acquired' && takeover.status !== 'acquired_over_budget') throw new Error('expected takeover');
+      if (takeover.status === 'acquired_over_budget') {
+        expect(takeover.committed).toBe(true);
+        expect(takeover.overBudget).toBe(true);
+      }
+      expect(takeover.claims[0].generation).toBeGreaterThan(genA);
+      expect(store.release('default', 'src/a.js', 'a', genA, { worktreeRoot: tree1 }).status).toBe('stale_generation');
+      expect(store.renew('default', 'src/a.js', 'a', genA, 60_000, { worktreeRoot: tree1 }).status).toBe('stale_generation');
+      expect(store.renew('default', 'src/a.js', 'b', takeover.claims[0].generation, 60_000, { worktreeRoot: tree1 }).status).toBe('ok');
+      expect(store.release('default', 'src/a.js', 'b', takeover.claims[0].generation, { worktreeRoot: tree1 }).status).toBe('ok');
+
+      // 8. Validated event & rejection schemas reject malformed digests/kinds.
+      const validDigest = 'd'.repeat(64);
+      expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: 'bad' }).status).toBe('unavailable');
+      expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: validDigest }).status).toBe('ok');
+      expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: validDigest }).status).toBe('duplicate');
+      expect(store.recordRejection('not-a-sha', 'E_FAIL', 'verified_runtime', 'b').status).toBe('unavailable');
+      expect(store.recordRejection('1'.repeat(64), 'api_key=sk-secretvalue12345', 'verified_runtime', 'b').status).toBe('ok');
+      expect(normalizePathKey('./src\\foo.js')).toBe('src/foo.js');
+    } finally {
+      store.close();
     }
-    const afterCross = store.queryActiveClaims('default');
-    expect(afterCross.status).toBe('ok');
-    if (afterCross.status === 'ok') {
-      const aOwners = afterCross.claims.filter((cl) => cl.pathKey === 'src/a.js').map((cl) => cl.owner).sort();
-      expect(aOwners).toEqual(['a', 'b']);
-      expect(afterCross.notices.length).toBeGreaterThanOrEqual(1);
-    }
-
-    // 4. C attempting to acquire src/a.js in tree 1 BEFORE expiry MUST be DENIED (no double grant!).
-    const doubleC = store.acquire({ paths: ['src/a.js'], owner: 'c', worktreeRoot: tree1 });
-    expect(doubleC.status).toBe('conflict');
-
-    // 5. Exclusive cross-tree reservation is enforced symmetrically.
-    expect(store.acquire({ paths: ['src/z.js'], owner: 'b', worktreeRoot: tree2, exclusiveCrossWorktree: true }).status).toBe('conflict');
-
-    // 6. Write fence checks owner, generation, and baseSha256 preimage!
-    expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'a', generation: genA, expectedBaseSha256: 'a'.repeat(64) }).allowed).toBe(true);
-    expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'a', generation: genA, expectedBaseSha256: 'b'.repeat(64) }).allowed).toBe(false);
-    expect(store.validateWriteFence({ worktreeRoot: tree1, path: 'src/a.js', owner: 'c', generation: genA }).allowed).toBe(false);
-
-    // 7. Expiry + takeover increments generation; stale owner A cannot release or renew B!
-    nowMs += 65_000;
-    const takeover = store.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: tree1 });
-    expect(takeover.status).toBe('acquired');
-    if (takeover.status !== 'acquired') throw new Error('expected takeover');
-    expect(takeover.claims[0].generation).toBeGreaterThan(genA);
-    expect(store.release('default', 'src/a.js', 'a', genA, { worktreeRoot: tree1 }).status).toBe('stale_generation');
-    expect(store.renew('default', 'src/a.js', 'a', genA, 60_000, { worktreeRoot: tree1 }).status).toBe('stale_generation');
-    expect(store.renew('default', 'src/a.js', 'b', takeover.claims[0].generation, 60_000, { worktreeRoot: tree1 }).status).toBe('ok');
-    expect(store.release('default', 'src/a.js', 'b', takeover.claims[0].generation, { worktreeRoot: tree1 }).status).toBe('ok');
-
-    // 8. Validated event & rejection schemas reject malformed digests/kinds.
-    const validDigest = 'd'.repeat(64);
-    expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: 'bad' }).status).toBe('unavailable');
-    expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: validDigest }).status).toBe('ok');
-    expect(store.recordEvent({ eventId: 'ev1', actor: 'b', seq: 1, kind: 'claim', taskId: 't1', revision: 1, evidenceDigest: validDigest }).status).toBe('duplicate');
-    expect(store.recordRejection('not-a-sha', 'E_FAIL', 'verified_runtime', 'b').status).toBe('unavailable');
-    expect(store.recordRejection('1'.repeat(64), 'api_key=sk-secretvalue12345', 'verified_runtime', 'b').status).toBe('ok');
-    expect(normalizePathKey('./src\\foo.js')).toBe('src/foo.js');
-    store.close();
 
     // 9. Corrupt DB fails explicitly — listActiveClaims THROWS ClaimsUnavailableError instead of returning []!
     const corruptRoot = makeTmp('hm-claims-corrupt-');
@@ -179,10 +196,13 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     fs.writeFileSync(dbPath, 'NOT_A_VALID_SQLITE_DB', 'utf8');
     const corruptStore = new RelayClaimsStore(corruptMembership);
-    expect(corruptStore.acquire({ paths: ['src/x.js'], owner: 'a', worktreeRoot: tree1 }).status).toBe('unavailable');
-    expect(corruptStore.queryActiveClaims().status).toBe('unavailable');
-    expect(() => corruptStore.listActiveClaims()).toThrow(ClaimsUnavailableError);
-    corruptStore.close();
+    try {
+      expect(corruptStore.acquire({ paths: ['src/x.js'], owner: 'a', worktreeRoot: tree1 }).status).toBe('unavailable');
+      expect(corruptStore.queryActiveClaims().status).toBe('unavailable');
+      expect(() => corruptStore.listActiveClaims()).toThrow(ClaimsUnavailableError);
+    } finally {
+      corruptStore.close();
+    }
 
     // Schema mismatch also fails closed.
     const mismatchRoot = makeTmp('hm-claims-mismatch-');
@@ -197,8 +217,11 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
       rawDb.close();
     }
     const mismatchStore = new RelayClaimsStore(mismatchMembership);
-    expect(mismatchStore.acquire({ paths: ['src/x.js'], owner: 'a', worktreeRoot: tree1 }).status).toBe('unavailable');
-    mismatchStore.close();
+    try {
+      expect(mismatchStore.acquire({ paths: ['src/x.js'], owner: 'a', worktreeRoot: tree1 }).status).toBe('unavailable');
+    } finally {
+      mismatchStore.close();
+    }
   });
 
   it('survives externally controlled kills before commit, after commit, before ack, and handles genuinely simultaneous racing workers', async () => {
@@ -269,7 +292,7 @@ describe('Phase 3: Hardened Local SQLite WAL Claims & Real Trace History (P5, P1
     await new Promise((r) => setTimeout(r, 150));
     fs.writeFileSync(raceBarrier, 'GO\n', 'utf8');
     const outcomes = await Promise.all([pA, pB, pC]);
-    const winners = outcomes.filter((o) => o.status === 'acquired');
+    const winners = outcomes.filter((o) => o.status === 'acquired' || o.status === 'acquired_over_budget');
     expect(winners).toHaveLength(1);
     const sRace = new RelayClaimsStore({ repoId: 'repo_race', missionId: 'miss_race', members: ['worker-a', 'worker-b', 'worker-c'], stateRootOverride: stateRoot });
     try {

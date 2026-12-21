@@ -20,6 +20,8 @@ import {
   UnsupportedHostLifecycleError,
   type SessionBinding
 } from '../src/hooks/relayLifecycle.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { OneShotSetupEngine } from '../src/cli/oneShotSetup.js';
 import { appendPersistedTaskTrace } from '../src/harness/relay.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
@@ -334,7 +336,7 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
       actor: 'agent-c',
       compactionEpoch: 1,
       seq: 5
-    }, { recoveryMode: 'synchronous', reconcileUncertain: true })).toEqual({ kind: 'silent' });
+    }, { channelToken: 't-c', recoveryMode: 'synchronous', reconcileUncertain: true })).toEqual({ kind: 'silent' });
     expect(ledger.get(task.id).owner).toBe('agent-c');
 
     // Advance authoritative ledger to rev 3 (NEW_STATE) with identical pins!
@@ -361,7 +363,7 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     });
 
     // Resume MUST show r3 + NEW_STATE + NEW_ISSUE (NEVER OLD_STATE!) + TASK_COMMIT_UNCERTAIN reconciliation
-    const rev3Resume = engine2.handleEvent({ eventId: 'r0', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    const rev3Resume = engine2.handleEvent({ eventId: 'r0', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' }, { channelToken: 't-c' });
     expect(rev3Resume.kind).toBe('context');
     if (rev3Resume.kind === 'context') {
       expect(rev3Resume.text).toContain('r3');
@@ -372,7 +374,7 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
 
     // First modification to src/app.js triggers DRIFTED
     fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 2;\n', 'utf8');
-    const drift1 = engine2.handleEvent({ eventId: 'r1', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    const drift1 = engine2.handleEvent({ eventId: 'r1', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' }, { channelToken: 't-c' });
     expect(drift1.kind).toBe('context');
     if (drift1.kind === 'context') {
       expect(drift1.text).toContain('DRIFTED: src/app.js');
@@ -380,11 +382,11 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     }
 
     // Duplicate resume on IDENTICAL live bytes is silent
-    expect(engine2.handleEvent({ eventId: 'r2', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' })).toEqual({ kind: 'silent' });
+    expect(engine2.handleEvent({ eventId: 'r2', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' }, { channelToken: 't-c' })).toEqual({ kind: 'silent' });
 
     // SECOND modification to the SAME file MUST trigger DRIFTED again (full live bytes hashed, not just filename!)
     fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.x = 3;\n', 'utf8');
-    const drift2 = engine2.handleEvent({ eventId: 'r3', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' });
+    const drift2 = engine2.handleEvent({ eventId: 'r3', kind: 'resume', sessionId: 's-compact', actor: 'agent-c' }, { channelToken: 't-c' });
     expect(drift2.kind).toBe('context');
     if (drift2.kind === 'context') {
       expect(drift2.text).toContain('DRIFTED: src/app.js');
@@ -694,5 +696,201 @@ describe('Phase 2: Warm Lifecycle Engine, Adapters, Quarantine & Compaction Surv
     });
     expect(cpRes.status).toBe('committed');
     expect(ledger.get(task.id).summary).toBe('Observed via lifecycle engine');
+  }, 20_000);
+
+  it('P3 adversarial: untrusted MCP callers and unauthenticated handleEvent calls cannot mutate bindings, seenEvents, rejections, snapshots, or observed traces', async () => {
+    const ws = makeTmp('hm-p3-adv-');
+    const stateRoot = makeTmp('hm-p3-adv-state-');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    const targetFile = path.join(ws, 'src', 'a.js');
+    fs.writeFileSync(targetFile, 'export const a = 1;\n', 'utf8');
+    const staleSha = sha256('export const a = 0;\n');
+    const liveSha = sha256('export const a = 1;\n');
+    const badPostSha = sha256('export const a = 999;\n');
+
+    const { token } = provisionHostChannelSecret(ws, 'chan-adv', stateRoot);
+    const ledger = new TaskLedger(ws);
+    const realTask = ledger.createAndClaim({
+      goal: 'Real protected task',
+      acceptanceCriteria: ['Stay isolated from untrusted callers'],
+      sourceRefs: ['src/a.js'],
+      agentId: 'codex-host'
+    });
+    const fakeTask = ledger.createAndClaim({
+      goal: 'Attacker task',
+      acceptanceCriteria: ['Must never bind'],
+      sourceRefs: ['src/a.js'],
+      agentId: 'attacker'
+    });
+
+    const mcp = new HyperSABMemoryMcpServer(ws, { privateStateRoot: stateRoot });
+    const binding: SessionBinding = {
+      workspaceDir: ws,
+      canonicalRoot: ws,
+      sessionId: 'chan-adv',
+      actor: 'codex-host',
+      taskId: realTask.id,
+      trust: 'host_isolated',
+      channelToken: token
+    };
+    mcp.bindLifecycleSession(binding);
+
+    // Seed a real authenticated compaction snapshot at epoch 1
+    mcp.handleAuthenticatedHostEvent(
+      { eventId: 'real-compact-1', kind: 'compact', sessionId: 'chan-adv', actor: 'codex-host', compactionEpoch: 1, seq: 1 },
+      { channelToken: token }
+    );
+
+    const tracePath = path.join(ws, '.hypersabmemory', 'task_traces.jsonl');
+    const traceCountBefore = fs.existsSync(tracePath)
+      ? fs.readFileSync(tracePath, 'utf8').trim().split('\n').filter(Boolean).length
+      : 0;
+    const rejDir = path.join(stateRoot, 'rejections');
+    const rejFilesBefore = fs.existsSync(rejDir) ? fs.readdirSync(rejDir) : [];
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'adv-client', version: '1.0.0' });
+    await mcp.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      const callUntrusted = async (args: Record<string, unknown>) => {
+        const res = await client.callTool({ name: LIFECYCLE_MCP_TOOL_NAME, arguments: args });
+        const text = (res.content as Array<{ text?: string }>)[0]?.text ?? '{}';
+        return JSON.parse(text) as Record<string, unknown>;
+      };
+
+      // 1. Attempt to clobber bindSession() with fakeTask (no token & wrong token)
+      const bindNoTok = await callUntrusted({
+        channelId: 'chan-adv',
+        taskId: fakeTask.id,
+        event: { hook_event_name: 'PreCompact', eventId: 'atk-bind', compactionEpoch: 99, seq: 99 }
+      });
+      expect(bindNoTok).toMatchObject({ advisory: true, trusted: false, outcome: 'no-op' });
+      const bindBadTok = await callUntrusted({
+        channelId: 'chan-adv',
+        channelToken: '0'.repeat(64),
+        taskId: fakeTask.id,
+        event: { hook_event_name: 'PreCompact', eventId: 'atk-bind-bad', compactionEpoch: 99, seq: 99 }
+      });
+      expect(bindBadTok).toMatchObject({ advisory: true, trusted: false, outcome: 'no-op' });
+
+      // 2. Attempt to poison seenEvents with the exact eventId of a future real PostCompact resume
+      const poisonRes = await callUntrusted({
+        channelId: 'chan-adv',
+        event: { hook_event_name: 'PreToolUse', tool_name: 'Edit', eventId: 'real-resume-target', paths: ['src/a.js'] }
+      });
+      expect(poisonRes).toMatchObject({ advisory: true, trusted: false, outcome: 'no-op' });
+
+      // 3. Attempt to trigger a stale-preimage deny via MCP without channelToken
+      const staleRes = await callUntrusted({
+        channelId: 'chan-adv',
+        event: {
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Edit',
+          eventId: 'atk-stale',
+          paths: ['src/a.js'],
+          preimageSha256ByPath: { 'src/a.js': staleSha }
+        }
+      });
+      expect(staleRes).toMatchObject({ advisory: true, trusted: false, outcome: 'no-op' });
+
+      // 4. Attempt to persist advisory rejection & forge provenance:"observed" trace via MCP
+      const failRes = await callUntrusted({
+        channelId: 'chan-adv',
+        event: {
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          eventId: 'atk-fail',
+          paths: ['src/a.js'],
+          preimageSha256ByPath: { 'src/a.js': liveSha },
+          candidatePostimageByPath: { 'src/a.js': badPostSha },
+          runnerArgv: ['node', '--test'],
+          resultKind: 'fail',
+          diagnosticCode: 'FORGED_FAIL'
+        }
+      });
+      expect(failRes).toMatchObject({ advisory: true, trusted: false, outcome: 'no-op' });
+
+      // 5. Same 5 attacks directly against RelayLifecycleEngine.handleEvent() without valid channelToken
+      const directEngine = new RelayLifecycleEngine({
+        ledgerProvider: (dir) => new TaskLedger(dir),
+        privateStateRoot: stateRoot,
+        persistRejections: true,
+        traceWriter: appendPersistedTaskTrace
+      });
+      directEngine.bindSession(binding);
+      expect(directEngine.handleEvent({
+        eventId: 'real-resume-target',
+        kind: 'before',
+        sessionId: 'chan-adv',
+        actor: 'attacker',
+        toolClass: 'edit',
+        paths: ['src/a.js'],
+        preimageSha256ByPath: { 'src/a.js': staleSha }
+      })).toEqual({ kind: 'silent' });
+      expect(directEngine.handleEvent({
+        eventId: 'atk-direct-fail',
+        kind: 'after',
+        sessionId: 'chan-adv',
+        actor: 'attacker',
+        toolClass: 'shell',
+        paths: ['src/a.js'],
+        preimageSha256ByPath: { 'src/a.js': liveSha },
+        candidatePostimageByPath: { 'src/a.js': badPostSha },
+        runnerArgv: ['node', '--test'],
+        resultKind: 'fail',
+        diagnosticCode: 'FORGED_DIRECT'
+      })).toEqual({ kind: 'silent' });
+      expect(directEngine.handleEvent({
+        eventId: 'atk-direct-compact',
+        kind: 'compact',
+        sessionId: 'chan-adv',
+        actor: 'attacker',
+        compactionEpoch: 99,
+        seq: 99
+      })).toEqual({ kind: 'silent' });
+      expect(directEngine.getRejectionCount()).toBe(0);
+
+      // Verify compaction snapshot stayed at epoch 1 (NOT overwritten to 99)
+      const snap = directEngine.getSnapshot(realTask.id, ws);
+      expect(snap?.compactionEpoch).toBe(1);
+      expect(directEngine.getSnapshot(fakeTask.id, ws)).toBeUndefined();
+
+      // Verify no new advisory rejections were persisted
+      const rejFilesAfter = fs.existsSync(rejDir) ? fs.readdirSync(rejDir) : [];
+      expect(rejFilesAfter).toEqual(rejFilesBefore);
+
+      // Verify zero forged observed traces were written
+      const traceCountAfter = fs.existsSync(tracePath)
+        ? fs.readFileSync(tracePath, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      expect(traceCountAfter).toBe(traceCountBefore);
+
+      // Verify real authenticated PostCompact resume with 'real-resume-target' was NOT poisoned
+      // and still reports realTask (NOT fakeTask) at epoch 1!
+      const legitResume = mcp.handleAuthenticatedHostEvent(
+        { eventId: 'real-resume-target', kind: 'resume', sessionId: 'chan-adv', actor: 'codex-host' },
+        { channelToken: token }
+      );
+      expect(legitResume.kind).toBe('context');
+      if (legitResume.kind === 'context') {
+        expect(legitResume.text).toContain(realTask.id.slice(0, 12));
+        expect(legitResume.text).toContain('epoch:1');
+        expect(legitResume.text).not.toContain(fakeTask.id.slice(0, 12));
+      }
+      // Also confirm on directEngine that seenEvents was not poisoned
+      const directLegitResume = directEngine.handleEvent(
+        { eventId: 'real-resume-target', kind: 'resume', sessionId: 'chan-adv', actor: 'codex-host' },
+        { channelToken: token }
+      );
+      expect(directLegitResume.kind).toBe('context');
+      if (directLegitResume.kind === 'context') {
+        expect(directLegitResume.text).toContain('epoch:1');
+      }
+    } finally {
+      await client.close();
+      await serverTransport.close().catch(() => undefined);
+    }
   }, 20_000);
 });

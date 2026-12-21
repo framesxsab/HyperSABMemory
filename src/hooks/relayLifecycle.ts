@@ -243,7 +243,7 @@ export function redactDiagnosticCode(raw: string | undefined): string {
   return cleaned.slice(0, 80);
 }
 
-function constantTimeTokenMatch(expected: string | undefined, provided: string | undefined): boolean {
+export function constantTimeTokenMatch(expected: string | undefined, provided: string | undefined): boolean {
   if (!expected || !provided) return false;
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(provided, 'utf8');
@@ -825,6 +825,10 @@ export function createCodexAdapter(): HarnessAdapter {
       const originalText = existing.bytes ? decodeStrictUtf8(existing.bytes) : '{}\n';
       // Emit documented nested warm mcp_tool contract (NEVER a cold CLI command hook!).
       // Apply tool matcher ONLY to PreToolUse / PostToolUse (never to SessionStart / PreCompact / PostCompact).
+      // Security: NEVER embed plaintext channelToken secrets inside tracked/model-visible .codex/hooks.json;
+      // only channelId is emitted here. The private 0o600 token is stored outside the repo via
+      // provisionHostChannelSecret() and must be supplied by an authenticated non-model-visible host channel.
+      // When channelToken is absent or invalid, hypersabmemory_lifecycle_event is strictly advisory/no-op.
       const out = applyJsoncHooksGroupUpdate(
         originalText,
         [
@@ -1581,6 +1585,7 @@ export class RelayLifecycleEngine {
   }
 
   /**
+   * Library-only helper (not automatically invoked by MCP or CLI lifecycle hooks).
    * Performs a real TaskLedger checkpoint with genuine TASK_COMMIT_UNCERTAIN reconciliation
    * by rereading tasks.json rather than toggling a synthetic flag.
    */
@@ -1843,6 +1848,15 @@ export class RelayLifecycleEngine {
       return { kind: 'silent' };
     }
 
+    // Per-event authentication against non-model-visible channel secret!
+    // Untrusted callers MUST NOT poison seenEvents, hydrate/persist rejections,
+    // trigger stale-preimage/reservation denials, overwrite compaction snapshots,
+    // or emit provenance:"observed" traces.
+    const trusted = this.isAuthenticatedTrusted(binding, options.channelToken);
+    if (!trusted) {
+      return { kind: 'silent' };
+    }
+
     const nowMs = options.nowMs ?? Date.now();
     this.pruneExpiredRejections(nowMs);
 
@@ -1854,8 +1868,6 @@ export class RelayLifecycleEngine {
       if (oldest) this.seenEvents.delete(oldest);
     }
 
-    // Per-event authentication against non-model-visible channel secret!
-    const trusted = this.isAuthenticatedTrusted(binding, options.channelToken);
     const { taskId, taskRevision } = this.resolveCurrentTaskRevision(binding);
     if (this.persistRejectionsEnabled) {
       this.hydrateState(binding.workspaceDir);
@@ -1963,6 +1975,7 @@ export class RelayLifecycleEngine {
         action: 'after:check',
         outcome: 'fail',
         eventId: ev.eventId,
+        provenance: completeEvidence && trusted ? 'observed' : 'reported',
         sourceDigests: preimageMap,
         coverage: completeEvidence && trusted ? 'complete' : 'advisory_only'
       });
