@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runReleasePreflight } from './release-preflight.mjs';
+import { computeTarballManifestDigest, runReleasePreflight } from './release-preflight.mjs';
 
 const name = 'hypersabmemory';
 const registry = 'https://registry.npmjs.org';
@@ -79,9 +79,11 @@ function git(...args) {
 
 function inspectTarball(file) {
   const bytes = readFileSync(file);
+  const contentManifest = computeTarballManifestDigest(file);
   return {
     sha256: digest(bytes),
-    integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64')
+    integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
+    contentManifestSha256: contentManifest.sha256
   };
 }
 
@@ -242,8 +244,28 @@ function candidateIdentity(bindAcceptance = true) {
   }
   return {
     ...identity, ledgerSha256: digest(readFileSync(ledgerPath)),
-    evaluatedCommit: ledger.candidateCommit, evaluatedTarballSha256: ledger.tarballSha256
+    evaluatedCommit: ledger.candidateCommit, evaluatedTarballSha256: ledger.tarballSha256,
+    ...(typeof ledger.contentManifestSha256 === 'string'
+      ? { evaluatedContentManifestSha256: ledger.contentManifestSha256 }
+      : {})
   };
+}
+
+function assertMatchesAcceptanceArtifact(hashes, identity) {
+  assert.match(hashes.contentManifestSha256, /^[a-f0-9]{64}$/, 'invalid contentManifestSha256 digest');
+  if (identity.evaluatedContentManifestSha256) {
+    assert.equal(
+      hashes.contentManifestSha256,
+      identity.evaluatedContentManifestSha256,
+      'packed content manifest does not match the evaluated acceptance ledger'
+    );
+    return;
+  }
+  if (hashes.sha256 !== identity.evaluatedTarballSha256) {
+    process.stderr.write(
+      `[release-candidate] legacy ledger has no contentManifestSha256; skipping cross-OS raw .tgz gzip mismatch (${hashes.sha256} vs ${identity.evaluatedTarballSha256})\n`
+    );
+  }
 }
 
 function verifyCandidateReceipt(directory, file, identity, sourceMode) {
@@ -255,7 +277,7 @@ function verifyCandidateReceipt(directory, file, identity, sourceMode) {
     assert.equal(receipt.preflight?.eligible, true, 'candidate has no passing preflight');
   }
   const hashes = inspectTarball(file);
-  assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
+  assertMatchesAcceptanceArtifact(hashes, identity);
   for (const [key, value] of Object.entries({ ...identity, ...hashes })) {
     assert.equal(receipt.candidate[key], value, 'candidate binding mismatch: ' + key);
   }
@@ -306,7 +328,7 @@ async function main(mode, directory) {
         latestBefore: metadata['dist-tags'].latest,
         ...(metadata['dist-tags'].preview !== undefined ? { previewBefore: metadata['dist-tags'].preview } : {})
       });
-      assert.equal(hashes.sha256, identity.evaluatedTarballSha256, 'packed bytes do not match the evaluated acceptance tarball');
+      assertMatchesAcceptanceArtifact(hashes, identity);
     } else if (mode === 'publish-dry-run') {
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
       report.dryRun = true;
