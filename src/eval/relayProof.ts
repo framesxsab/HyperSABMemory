@@ -888,7 +888,7 @@ function measureAblationPrep(baseDir: string) {
     }
     const task = ledger.get(created.id);
     const framingOnly = buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' });
-    const full = buildSurgicalEditSlice(dir, task, { sliceMode: 'full' });
+    const full = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
     return { framingOnly, full };
   };
 
@@ -1257,7 +1257,8 @@ export async function runLiveTrialSuite(
       const sliceText = options.buildContext
         ? options.buildContext(dir, task, spec.arm)
         : buildSurgicalEditSlice(dir, task, {
-            sliceMode: spec.arm === 'full' ? 'full' : 'framing-only'
+            sliceMode: spec.arm === 'full' ? 'full' : 'framing-only',
+            ...(spec.arm === 'full' ? { experimentalAst: true } : {})
           }).text;
       const promptText = prompts[spec.scenario];
       const startingFingerprints = fingerprintWorkspace(dir);

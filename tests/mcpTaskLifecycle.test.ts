@@ -255,4 +255,33 @@ describe('MCP-first atomic lifecycle and CLI --adaptive access', () => {
     expect(cliResumed.task.owner).toBe('cli-s2');
     expect(cliResumed.adaptive?.adaptive).toBe(true);
   }, 30_000);
+
+  it('P7 regression: CLI and MCP surgical slices share prefix resolution, default to framing-only, gate experimentalAst, and avoid structuredContent duplication', async () => {
+    const ws = makeGitWorkspace();
+    fs.writeFileSync(path.join(ws, 'src', 'app.js'), 'exports.run = () => 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'p7', scripts: { test: 'node --test' } }), 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add app'], { cwd: ws, stdio: 'ignore' });
+    const ledger = new TaskLedger(ws);
+    const task = ledger.create({
+      goal: 'P7 prefix parity',
+      acceptanceCriteria: ['CLI equals MCP'],
+      sourceRefs: ['src/app.js']
+    });
+    const prefix = task.id.slice(0, 14);
+    const cliText = execFileSync(process.execPath, [cliEntry, 'handoff', '--task', prefix, '--surgical'], {
+      cwd: ws,
+      encoding: 'utf8'
+    }).trim();
+    const mcpRes = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: prefix, surgical: true });
+    expect(mcpRes?.isError).not.toBe(true);
+    expect(mcpRes?.content[0].text).toBe(cliText);
+    expect(mcpRes?.content[0].text).toContain('mode:framing-only');
+    expect(mcpRes?.structuredContent?.slice).toBeUndefined();
+    expect(mcpRes?.structuredContent?.edges).toBeUndefined();
+    expect(mcpRes?.structuredContent?.unresolved).toBeUndefined();
+
+    const gated = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: prefix, surgical: true, sliceMode: 'full' });
+    expect(gated?.isError).toBe(true);
+  }, 30_000);
 });

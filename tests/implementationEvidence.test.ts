@@ -301,9 +301,10 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       });
 
       const task = ledger.get(created.id);
-      const fullSlice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full' });
-      const framingOnly = buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' });
+      const framingOnly = buildSurgicalEditSlice(dir, task); // default is framing-only!
+      const fullSlice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
 
+      expect(() => buildSurgicalEditSlice(dir, task, { sliceMode: 'full' })).toThrow(/experimentalAst/);
       expect(fullSlice.estimatedTokens).toBeLessThanOrEqual(600);
       expect(TokenCompressor.estimateTokens(fullSlice.text)).toBeLessThanOrEqual(600);
       expect(fullSlice.edges.every(e => /^[a-f0-9]{64}$/.test(e.fromSha256) && /^[a-f0-9]{64}$/.test(e.toSha256))).toBe(true);
@@ -315,16 +316,31 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       expect(fullSlice.readmeConstraints.some(line => line.includes('npm test'))).toBe(true);
       expect(fullSlice.dirtyStatus.status).toBe('clean');
 
-      // Framing-only ablation omits AST edges while preserving check plan + framing
+      // Default framing-only slice omits AST edges while preserving excerpt + check plan + framing
+      expect(framingOnly.sliceMode).toBe('framing-only');
       expect(framingOnly.edges).toEqual([]);
       expect(framingOnly.checkPlan.scriptCommand).toBe('node --test test/*.test.js');
       expect(framingOnly.text).not.toContain('Caller ');
-      expect(fullSlice.text).toContain('Caller src/jobs/ship.js');
+      expect(framingOnly.text).toContain('Excerpt ');
+      expect(fullSlice.text).toContain('Caller "src/jobs/ship.js"');
 
-      // MCP surgical: true returns byte-identical text and rejects conflicting flags
+      // MCP surgical: true defaults to framing-only, does NOT duplicate slice text or dump edges into structuredContent!
       const mcpRes = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true });
       expect(mcpRes?.isError).not.toBe(true);
-      expect(mcpRes?.content[0].text).toBe(fullSlice.text);
+      expect(mcpRes?.content[0].text).toContain('mode:framing-only');
+      expect(mcpRes?.structuredContent?.slice).toBeUndefined();
+      expect(mcpRes?.structuredContent?.edges).toBeUndefined();
+      expect(mcpRes?.structuredContent?.edgeCount).toBe(0);
+
+      const mcpGated = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'full' });
+      expect(mcpGated?.isError).toBe(true);
+
+      const mcpFull = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'full', experimentalAst: true });
+      expect(mcpFull?.isError).not.toBe(true);
+      expect(mcpFull?.content[0].text).toContain('mode:full');
+      expect(mcpFull?.structuredContent?.slice).toBeUndefined();
+      expect(mcpFull?.structuredContent?.edges).toBeUndefined();
+      expect((mcpFull?.structuredContent?.edgeCount as number)).toBeGreaterThan(0);
 
       const conflict = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, brief: true });
       expect(conflict?.isError).toBe(true);
@@ -377,9 +393,10 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       // Original ledger record remains intact
       expect(ledger.get(created.id).nextAction).toBe('OBSOLETE_PLAN_USE_NET_MINOR');
 
-      // Mandatory overflow (via wrapper overhead) emits incomplete notice with 1 read target & NO direct-patch instruction
+      // Mandatory overflow (via wrapper overhead) emits incomplete notice <= 600 tokens with INCOMPLETE preserved
       const overflowSlice = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2100 });
       expect(overflowSlice.incomplete).toBe(true);
+      expect(overflowSlice.estimatedTokens).toBeLessThanOrEqual(600);
       expect(overflowSlice.readTarget).toBeTruthy();
       expect(overflowSlice.text).toContain('INCOMPLETE:');
       expect(overflowSlice.text).toContain('Read target:');
@@ -404,10 +421,96 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
         acceptanceCriteria: ['Only touches A'],
         sourceRefs: ['src/a/format.js']
       });
-      const slice = buildSurgicalEditSlice(dir, task);
+      const slice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
       expect(slice.edges.some(e => e.fromPath === 'src/useA.js' && e.toPath === 'src/a/format.js')).toBe(true);
       expect(slice.edges.some(e => e.fromPath === 'src/useB.js')).toBe(false);
       expect(slice.checkPlan.scriptCommand).toBe('node --test custom/*.test.js');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P6 regression: blocks shadowed params, unrelated assertions, ignored package.json, superseded seeds, dropped hazards, and undercounted byte budgets', () => {
+    const dir = makeTempRepo({
+      '.gitignore': 'package.json\n',
+      'package.json': JSON.stringify({ name: 'p6-ignored', scripts: { test: 'node --test secret/*.test.js' } }),
+      'src/target.js': 'exports.f = x => x + 1;\n',
+      'src/superseded.js': 'exports.oldFn = () => 0;\n',
+      'src/shadow.js': [
+        "const { f } = require('./target');",
+        'exports.run = function(f) { return f(1); };'
+      ].join('\n') + '\n',
+      'test/unrelated.test.js': [
+        "const test = require('node:test');",
+        "const assert = require('node:assert/strict');",
+        "const { f } = require('../src/target');",
+        "test('unrelated', () => { assert.equal(1, 1); });"
+      ].join('\n') + '\n',
+      'src/p1.js': 'exports.p1 = 1;\n',
+      'src/p2.js': 'exports.p2 = 2;\n',
+      'src/p3.js': 'exports.p3 = 3;\n',
+      'src/p4.js': 'exports.p4 = 4;\n',
+      'src/p5.js': 'exports.p5 = 5;\n'
+    });
+    try {
+      const ledger = new TaskLedger(dir);
+      const task = ledger.create({
+        goal: 'P6 guard test',
+        acceptanceCriteria: ['All hazards retained'],
+        constraints: ['CONSTRAINT_ONE', 'CONSTRAINT_TWO', 'CONSTRAINT_THREE'],
+        sourceRefs: ['src/target.js', 'src/superseded.js', 'src/p1.js', 'src/p2.js', 'src/p3.js', 'src/p4.js', 'src/p5.js']
+      });
+      // Mark superseded.js superseded and mutate p5.js (the 5th pin!)
+      const rec = ledger.get(task.id);
+      const claimed = ledger.claim({ taskId: rec.id, agentId: 'a' });
+      ledger.checkpoint({
+        taskId: claimed.id,
+        agentId: 'a',
+        expectedRevision: claimed.revision,
+        leaseGeneration: claimed.leaseGeneration,
+        supersededPaths: ['src/superseded.js']
+      });
+      fs.writeFileSync(path.join(dir, 'src/p5.js'), 'exports.p5 = 999;\n', 'utf8');
+
+      const slice = buildSurgicalEditSlice(dir, ledger.get(task.id), { sliceMode: 'full', experimentalAst: true });
+      // Ignored package.json script MUST NOT leak!
+      expect(slice.checkPlan.scriptCommand).toBeUndefined();
+      // Shadowed parameter `f` MUST NOT produce a call edge!
+      expect(slice.edges.some(e => e.fromPath === 'src/shadow.js' && e.kind === 'call')).toBe(false);
+      // Unrelated assert.equal(1, 1) MUST NOT produce an assertion edge!
+      expect(slice.edges.some(e => e.fromPath === 'test/unrelated.test.js' && e.kind === 'assertion')).toBe(false);
+      // Superseded ref MUST NOT seed graph discovery!
+      expect(slice.edges.some(e => e.fromPath === 'src/superseded.js' || e.toPath === 'src/superseded.js')).toBe(false);
+      // ALL 3 constraints AND 5th drifted pin MUST appear (never sliced off)!
+      expect(slice.drifted).toBe(true);
+      expect(slice.text).toContain('CONSTRAINT_THREE');
+      expect(slice.text).toContain('src/p5.js');
+      // Bytes read charges ALL actual reads including pins & candidates!
+      expect(slice.coverage.totalBytesRead).toBeGreaterThan(100);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P6 regression: enforces totalBytesRead cap across candidate scans and reports true elapsed time', () => {
+    const bigFiles: Record<string, string> = {
+      'src/seed.js': 'exports.s = () => 1;\n'
+    };
+    for (let i = 0; i < 9; i += 1) {
+      bigFiles[`src/big_${i}.js`] = `exports.b${i} = "${'x'.repeat(195_000)}";\n`;
+    }
+    const dir = makeTempRepo(bigFiles);
+    try {
+      const ledger = new TaskLedger(dir);
+      const task = ledger.create({
+        goal: 'Byte cap check',
+        acceptanceCriteria: ['Caps reads'],
+        sourceRefs: ['src/seed.js']
+      });
+      const slice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true });
+      expect(slice.coverage.totalBytesRead).toBeLessThanOrEqual(SURGICAL_SLICE_LIMITS.maxTotalBytes);
+      expect(slice.coverage.truncated || slice.coverage.deadlineExceeded).toBe(true);
+      expect(slice.incomplete).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

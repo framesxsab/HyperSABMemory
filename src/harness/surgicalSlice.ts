@@ -1,11 +1,15 @@
 /**
- * HyperSABMemory — Opt-In Verified Surgical Edit Slice (Phase 1 / Pillar 1)
- * Builds one shared, bounded (<=600 estimated tokens) model-visible continuation
- * projection used identically by CLI (`handoff --task <id> --surgical`) and MCP
- * (`hypersabmemory_task_context` with `surgical: true`).
+ * HyperSABMemory — Bounded Verified Edit Slice (Phase 1 / Pillar 1, hardened)
  *
- * Zero cost on idle: only invoked when explicitly requested on an active task.
- * Does not modify the ledger, create a persistent repo index, or execute workspace code.
+ * Default `--surgical` / `surgical: true` output is the bounded framing renderer:
+ *   - Current verified target excerpt (safe, data-quoted, never spliced mid-line)
+ *   - ALL active hazards/quarantines, constraints, and drift hunks (never silently dropped)
+ *   - Allowlisted `package.json` check plan (subject to full ignore/secret/boundary checks)
+ *   - Scoped dirty status
+ *
+ * Broad AST graph discovery is explicitly gated behind `experimentalAst: true`
+ * (`--experimental-ast`) until new development blocks demonstrate real gains.
+ * All synchronous reads, discovery, and wall time are charged against caps/deadlines.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -21,7 +25,7 @@ import {
   type SurgicalEdge,
   type SurgicalUnresolved
 } from '../memory/implementationEvidence.js';
-import type { TaskRecord } from '../memory/taskLedger.js';
+import { TaskError, type TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { checkContainedWorkspacePath, gitStatusExecutable, resolveLocalGitWorktree } from './gitWorktree.js';
 import {
@@ -77,7 +81,10 @@ export interface SurgicalEditSliceResult {
 }
 
 export interface SurgicalEditSliceOptions {
+  /** Default is 'framing-only'. 'full' requires `experimentalAst: true`. */
   sliceMode?: SurgicalSliceMode;
+  /** Explicit opt-in gate for broad AST graph discovery. */
+  experimentalAst?: boolean;
   /** Account for host-visible wrapper bytes when enforcing the <=600 token ceiling. */
   extraWrapperChars?: number;
   /** Override deadline ms for tests (cannot exceed hard 150 ms default unless explicitly reduced). */
@@ -87,6 +94,37 @@ export interface SurgicalEditSliceOptions {
 const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 const ALLOWED_TEST_SCRIPT_RE = /^(?:node\s+--test\b|npm\s+(?:run\s+)?test\b|npx\s+vitest\b|vitest\b|jest\b|mocha\b|pnpm\s+test\b|yarn\s+test\b|pytest\b)/i;
+
+/**
+ * Shared task resolver used identically by CLI (`handoffCommand.ts`) and MCP (`taskTools.ts`).
+ * Resolves exact IDs, unique prefixes (>= 8 chars), or the sole active task when omitted.
+ */
+export function resolveTaskReference(ledger: TaskLedger, requestedTaskId?: string): TaskRecord {
+  const tasks = ledger.list();
+  if (!requestedTaskId) {
+    const active = tasks.filter((task) => task.state !== 'reported_complete');
+    if (active.length === 1) return active[0];
+    if (active.length === 0) {
+      throw new TaskError('TASK_NOT_FOUND', 'No active task was found.', { activeTasks: 0 });
+    }
+    throw new TaskError('TASK_ID_REQUIRED', 'Multiple active tasks exist; specify taskId.', {
+      activeTaskIds: active.map((task) => task.id)
+    });
+  }
+  const exact = tasks.find((task) => task.id === requestedTaskId);
+  if (exact) return exact;
+  if (requestedTaskId.length >= 8) {
+    const matches = tasks.filter((task) => task.id.startsWith(requestedTaskId));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      throw new TaskError('TASK_ID_AMBIGUOUS', `Task prefix ${requestedTaskId} matched multiple tasks.`, {
+        taskId: requestedTaskId,
+        matchingTaskIds: matches.map((task) => task.id)
+      });
+    }
+  }
+  return ledger.get(requestedTaskId);
+}
 
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -103,83 +141,132 @@ function quoteData(value: string, maxLen = 120): string {
 
 function safeReadCandidateFile(
   workspaceDir: string,
-  relPath: string
+  relPath: string,
+  coverage: SurgicalSliceCoverage,
+  started: number,
+  deadlineMs: number,
+  allowedSet?: ReadonlySet<string>
 ): { path: string; sha256: string; rawBytes: Buffer; safeText: string } | null {
   if (!relPath || relPath.includes('\0') || path.isAbsolute(relPath)) return null;
   const posix = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
   if (defaultIgnoredPath(posix) || defaultIgnoredPath(posix.toLowerCase())) return null;
+  if (allowedSet && !allowedSet.has(posix)) return null;
+  if (performance.now() - started >= deadlineMs) {
+    coverage.deadlineExceeded = true;
+    coverage.truncated = true;
+    return null;
+  }
   const contained = checkContainedWorkspacePath(workspaceDir, posix, 'file');
   if (!contained.ok || !contained.exists) return null;
   const stat = fs.lstatSync(contained.absPath, { throwIfNoEntry: false });
   if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
-  if (stat.size > SURGICAL_SLICE_LIMITS.maxFileBytes) return null;
+  if (stat.size > SURGICAL_SLICE_LIMITS.maxFileBytes) {
+    coverage.truncated = true;
+    return null;
+  }
+  if (coverage.totalBytesRead + stat.size > SURGICAL_SLICE_LIMITS.maxTotalBytes) {
+    coverage.truncated = true;
+    return null;
+  }
   const read = readSafeWorkspaceSource(workspaceDir, posix, {
     maxBytes: SURGICAL_SLICE_LIMITS.maxFileBytes,
     noFollow: true
   });
+  // Charge EVERY actual synchronous read against coverage byte budget!
+  const bytesActuallyRead = read.status === 'ok' ? read.rawBytes.length : stat.size;
+  coverage.totalBytesRead += bytesActuallyRead;
+  if (coverage.totalBytesRead > SURGICAL_SLICE_LIMITS.maxTotalBytes) {
+    coverage.truncated = true;
+    return null;
+  }
   if (read.status !== 'ok' || read.isProtectedMemoryFile) return null;
+  const digest = sha256Hex(read.rawBytes);
   const inspection: TaskSourceContentInspection = {
     path: posix,
-    sha256: sha256Hex(read.rawBytes),
-    currentSha256: sha256Hex(read.rawBytes),
+    sha256: digest,
+    currentSha256: digest,
     status: 'current',
     content: read.rawBytes,
     safeText: read.safeText,
     isProtectedMemoryFile: false
   };
   if (!isRelaySafeSource(workspaceDir, inspection)) return null;
-  return { path: posix, sha256: inspection.sha256, rawBytes: read.rawBytes, safeText: read.safeText };
+  return { path: posix, sha256: digest, rawBytes: read.rawBytes, safeText: read.safeText };
 }
 
-function collectCandidatePaths(workspaceDir: string, seedPaths: string[]): string[] {
+function collectCandidatePaths(
+  workspaceDir: string,
+  seedPaths: string[],
+  started: number,
+  deadlineMs: number,
+  coverage: SurgicalSliceCoverage
+): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   const add = (p: string) => {
     const norm = p.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!norm || seen.has(norm) || out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) return;
+    if (!norm || seen.has(norm) || out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) {
+      if (out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths && !seen.has(norm) && norm) {
+        coverage.truncated = true;
+      }
+      return;
+    }
     if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) return;
     if (!JS_TS_RE.test(norm)) return;
     seen.add(norm);
     out.push(norm);
   };
 
-  for (const s of seedPaths) add(s);
+  for (const s of [...seedPaths].sort((a, b) => a.localeCompare(b))) add(s);
 
   // Use existing structural graph strictly as candidate hints (never authoritative).
-  try {
-    const graph = new StructuralGraphEngine(workspaceDir).getGraphData();
-    for (const node of graph.nodes) {
-      if (node.type === 'file' && node.id) add(node.id);
+  if (performance.now() - started < deadlineMs) {
+    try {
+      const graph = new StructuralGraphEngine(workspaceDir).getGraphData();
+      const sortedNodes = [...graph.nodes]
+        .filter((n) => n.type === 'file' && typeof n.id === 'string')
+        .map((n) => n.id)
+        .sort((a, b) => a.localeCompare(b));
+      for (const id of sortedNodes) add(id);
+    } catch {
+      // Optional hint only.
     }
-  } catch {
-    // Optional hint only.
   }
 
-  // Bounded git ls-files scan for active-only JS/TS candidates (no persistent index).
-  try {
-    if (resolveLocalGitWorktree(workspaceDir).status === 'valid') {
-      const git = gitStatusExecutable(workspaceDir);
-      const res = spawnSync(git, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx'], {
-        cwd: workspaceDir,
-        encoding: 'utf8',
-        timeout: 800,
-        windowsHide: true
-      });
-      if (res.status === 0 && res.stdout) {
-        for (const entry of res.stdout.split('\0')) {
-          if (entry) add(entry);
-          if (out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) break;
+  // Bounded git ls-files scan for active-only JS/TS candidates (deterministic sorted admission).
+  if (performance.now() - started < deadlineMs) {
+    try {
+      if (resolveLocalGitWorktree(workspaceDir).status === 'valid') {
+        const git = gitStatusExecutable(workspaceDir);
+        const remainingMs = Math.max(50, Math.min(800, Math.floor(deadlineMs - (performance.now() - started))));
+        const res = spawnSync(git, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx'], {
+          cwd: workspaceDir,
+          encoding: 'utf8',
+          timeout: remainingMs,
+          windowsHide: true
+        });
+        if (res.status === 0 && res.stdout) {
+          const sorted = res.stdout.split('\0').filter(Boolean).sort((a, b) => a.localeCompare(b));
+          for (const entry of sorted) {
+            add(entry);
+            if (out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) break;
+          }
         }
       }
+    } catch {
+      // Fallback to shallow workspace walk below.
     }
-  } catch {
-    // Fallback to shallow workspace walk of src/ and test(s)/ if git is unavailable.
   }
 
-  if (out.length <= seedPaths.length) {
+  if (out.length <= seedPaths.length && performance.now() - started < deadlineMs) {
     const walkDirs = ['src', 'lib', 'test', 'tests'];
     const walk = (dirRel: string, depth: number) => {
       if (depth > 4 || out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) return;
+      if (performance.now() - started >= deadlineMs) {
+        coverage.deadlineExceeded = true;
+        coverage.truncated = true;
+        return;
+      }
       const check = checkContainedWorkspacePath(workspaceDir, dirRel, 'dir');
       if (!check.ok || !check.exists) return;
       let entries: fs.Dirent[];
@@ -203,12 +290,21 @@ function collectCandidatePaths(workspaceDir: string, seedPaths: string[]): strin
   return out;
 }
 
-function readCheckPlan(workspaceDir: string, lastObservedChecks: string[]): SurgicalCheckPlan {
-  const safePkg = safeReadCandidateFile(workspaceDir, 'package.json');
+function readCheckPlan(
+  workspaceDir: string,
+  lastObservedChecks: string[],
+  coverage: SurgicalSliceCoverage,
+  budgetStart: number,
+  deadlineMs: number,
+  allowedMeta: ReadonlySet<string>
+): SurgicalCheckPlan {
   const base: SurgicalCheckPlan = {
-    lastObservedChecks: lastObservedChecks.slice(0, 3).map(c => sanitizeDataLine(c, 80)),
-    equivalenceNote: 'node --test and npm test have distinct discovery semantics; run the project script explicitly.'
+    lastObservedChecks: lastObservedChecks.slice(0, 3).map((c) => sanitizeDataLine(c, 80)),
+    equivalenceNote: 'Reported checks are untrusted historical hints; node --test and npm test have distinct discovery semantics.'
   };
+  // Apply full Git-ignore, secret, symlink, hardlink, and boundary checks uniformly to package.json!
+  if (!allowedMeta.has('package.json')) return base;
+  const safePkg = safeReadCandidateFile(workspaceDir, 'package.json', coverage, budgetStart, deadlineMs, allowedMeta);
   if (!safePkg) return base;
   try {
     const parsed = JSON.parse(safePkg.safeText) as { scripts?: Record<string, unknown> };
@@ -228,10 +324,15 @@ function readCheckPlan(workspaceDir: string, lastObservedChecks: string[]): Surg
   }
 }
 
-function readReadmeConstraints(workspaceDir: string): { lines: string[]; sha256?: string } {
-  const allowed = filterAllowedGitPaths(workspaceDir, ['README.md']);
-  if (!allowed.has('README.md')) return { lines: [] };
-  const safeReadme = safeReadCandidateFile(workspaceDir, 'README.md');
+function readReadmeConstraints(
+  workspaceDir: string,
+  coverage: SurgicalSliceCoverage,
+  budgetStart: number,
+  deadlineMs: number,
+  allowedMeta: ReadonlySet<string>
+): { lines: string[]; sha256?: string } {
+  if (!allowedMeta.has('README.md')) return { lines: [] };
+  const safeReadme = safeReadCandidateFile(workspaceDir, 'README.md', coverage, budgetStart, deadlineMs, allowedMeta);
   if (!safeReadme) return { lines: [] };
   const constraintRe = /\b(?:npm test|node \d+|contract|public entry|source of truth|retries safe|preserve|keep\b)/i;
   const lines: string[] = [];
@@ -247,7 +348,7 @@ function readReadmeConstraints(workspaceDir: string): { lines: string[]; sha256?
 }
 
 function readScopedDirtyStatus(workspaceDir: string, paths: string[]): { status: 'clean' | 'dirty' | 'unknown'; paths: string[] } {
-  const unique = [...new Set(paths.filter(Boolean))].slice(0, 16);
+  const unique = [...new Set(paths.filter(Boolean))].sort((a, b) => a.localeCompare(b)).slice(0, 16);
   if (unique.length === 0) return { status: 'unknown', paths: [] };
   try {
     if (resolveLocalGitWorktree(workspaceDir).status !== 'valid') {
@@ -263,13 +364,26 @@ function readScopedDirtyStatus(workspaceDir: string, paths: string[]): { status:
     if (res.status !== 0) return { status: 'unknown', paths: [] };
     const dirty = res.stdout
       .split(/\r?\n/)
-      .map(line => line.replace(/\r$/, '').trimEnd())
+      .map((line) => line.replace(/\r$/, '').trimEnd())
       .filter(Boolean)
-      .map(line => line.slice(3).trim());
+      .map((line) => line.slice(3).trim());
     return dirty.length > 0 ? { status: 'dirty', paths: dirty } : { status: 'clean', paths: [] };
   } catch {
     return { status: 'unknown', paths: [] };
   }
+}
+
+function extractVerifiedTargetExcerpt(inspection: TaskSourceContentInspection | undefined): string[] {
+  if (!inspection?.safeText) return [];
+  const out: string[] = [];
+  const lines = inspection.safeText.split(/\r?\n/);
+  for (let i = 0; i < lines.length && out.length < 3; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
+    if (trimmed.length > 100) continue; // Never splice mid-evidence line!
+    out.push(`L${i + 1}: ${trimmed}`);
+  }
+  return out;
 }
 
 function tokenCount(text: string, extraWrapperChars: number): number {
@@ -277,7 +391,10 @@ function tokenCount(text: string, extraWrapperChars: number): number {
 }
 
 /**
- * Builds the opt-in verified edit slice for a task without mutating the ledger.
+ * Builds the bounded verified edit slice for a task without mutating the ledger.
+ * Default mode is `framing-only` (verified target excerpt + ALL hazards/constraints/drift hunks
+ * + allowlisted check plan + scoped dirty status). Broad AST discovery requires
+ * `sliceMode: 'full'` AND `experimentalAst: true`.
  */
 export function buildSurgicalEditSlice(
   workspaceDir: string,
@@ -286,18 +403,36 @@ export function buildSurgicalEditSlice(
 ): SurgicalEditSliceResult {
   const started = performance.now();
   const deadlineMs = Math.min(options.deadlineMs ?? SURGICAL_SLICE_LIMITS.deadlineMs, SURGICAL_SLICE_LIMITS.deadlineMs);
-  const sliceMode: SurgicalSliceMode = options.sliceMode ?? 'full';
+  const requestedMode: SurgicalSliceMode = options.sliceMode ?? 'framing-only';
+  if (requestedMode === 'full' && options.experimentalAst !== true) {
+    throw new Error('Broad AST slice mode ("full") is gated behind experimentalAst: true (--experimental-ast). Use default "framing-only".');
+  }
+  const sliceMode: SurgicalSliceMode = requestedMode;
   const extraWrapperChars = options.extraWrapperChars ?? 0;
 
+  const coverage: SurgicalSliceCoverage = {
+    candidatesConsidered: 0,
+    filesParsed: 0,
+    totalBytesRead: 0,
+    elapsedMs: 0,
+    deadlineExceeded: false,
+    truncated: false
+  };
+
   const quarantines = quarantineState(workspaceDir, task);
-  const activeQuarantines = quarantines.filter(q => q.status === 'ACTIVE');
+  const activeQuarantines = quarantines.filter((q) => q.status === 'ACTIVE');
 
   const diffNotes = new Map<string, { summary: string; incomplete: boolean; hunkCount: number }>();
   const currentContents = new Map<string, TaskSourceContentInspection>();
+  const pinShaByPath = new Map<string, string>();
   const onCurrent = (s: TaskSourceContentInspection) => {
     currentContents.set(s.path, s);
+    coverage.totalBytesRead += s.content?.length ?? 0;
+    if (s.currentSha256) pinShaByPath.set(s.path, s.currentSha256);
   };
   const onDrift = (s: TaskSourceContentInspection) => {
+    coverage.totalBytesRead += s.content?.length ?? 0;
+    if (s.currentSha256) pinShaByPath.set(s.path, s.currentSha256);
     if (task.supersededPaths?.includes(s.path)) return;
     const raw = baseline(workspaceDir, s);
     if (!raw) return;
@@ -317,39 +452,48 @@ export function buildSurgicalEditSlice(
         ? 'VERIFIED'
         : 'DRIFTED';
   }
-  const driftedPins = allPins.filter(p => p.classification === 'DRIFTED');
-  const drifted = driftedPins.length > 0;
-  const warnings = driftedPins.map(p => `${p.path}: ${p.status}${p.detail ? ` (${p.detail})` : ''}`);
+  const driftedPins = allPins.filter((p) => p.classification === 'DRIFTED');
+  let drifted = driftedPins.length > 0;
+  let hashContradiction = false;
+  const warnings = driftedPins.map((p) => `${p.path}: ${p.status}${p.detail ? ` (${p.detail})` : ''}`);
 
-  const checkPlan = readCheckPlan(workspaceDir, task.checks);
-  const readmeInfo = readReadmeConstraints(workspaceDir);
+  // Batch Git-ignore check for package.json + README.md once; keep read/parse budget separate from git subprocess latency.
+  const metaAllowed = filterAllowedGitPaths(workspaceDir, ['package.json', 'README.md']);
+  const metaBudgetStart = performance.now();
+  const checkPlan = readCheckPlan(workspaceDir, task.checks, coverage, metaBudgetStart, deadlineMs, metaAllowed);
+  const readmeInfo = readReadmeConstraints(workspaceDir, coverage, metaBudgetStart, deadlineMs, metaAllowed);
 
-  const seedPaths = [...new Set(allPins.map(p => p.path))];
+  // NEVER seed graph discovery from superseded refs!
+  const seedPaths = [...new Set(allPins.filter((p) => p.classification !== 'SUPERSEDED').map((p) => p.path))];
   const edges: SurgicalEdge[] = [];
   const unresolved: SurgicalUnresolved[] = [];
-  const coverage: SurgicalSliceCoverage = {
-    candidatesConsidered: 0,
-    filesParsed: 0,
-    totalBytesRead: 0,
-    elapsedMs: 0,
-    deadlineExceeded: false,
-    truncated: false
-  };
-
   const dirtyTargetSet = new Set<string>(seedPaths);
 
-  if (sliceMode === 'full') {
-    const candidates = collectCandidatePaths(workspaceDir, seedPaths);
+  if (sliceMode === 'full' && options.experimentalAst === true) {
+    // Separate git discovery subprocess timeout from the synchronous AST read/parse deadline.
+    const discoveryDeadlineMs = Math.max(deadlineMs, 800);
+    const candidates = collectCandidatePaths(workspaceDir, seedPaths, performance.now(), discoveryDeadlineMs, coverage);
     coverage.candidatesConsidered = candidates.length;
     const allowedSet = filterAllowedGitPaths(workspaceDir, candidates);
-    const allowedCandidates = candidates.filter(p => allowedSet.has(p));
+    const allowedCandidates = candidates.filter((p) => allowedSet.has(p)).sort((a, b) => a.localeCompare(b));
     const candidateSet = new Set(allowedCandidates);
-    const astStarted = performance.now();
+    const astBudgetStart = performance.now();
 
     const fileCache = new Map<string, ReturnType<typeof safeReadCandidateFile>>();
     const loadCached = (relPath: string) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)!;
-      const loaded = safeReadCandidateFile(workspaceDir, relPath);
+      const loaded = safeReadCandidateFile(workspaceDir, relPath, coverage, astBudgetStart, deadlineMs, allowedSet);
+      if (loaded) {
+        // Reject contradictory hashes between pin inspection and candidate read!
+        const pinnedSha = pinShaByPath.get(loaded.path);
+        if (pinnedSha && pinnedSha !== loaded.sha256) {
+          hashContradiction = true;
+          drifted = true;
+          warnings.push(`${loaded.path}: hash changed concurrently during slice read`);
+          fileCache.set(relPath, null);
+          return null;
+        }
+      }
       fileCache.set(relPath, loaded);
       return loaded;
     };
@@ -361,18 +505,13 @@ export function buildSurgicalEditSlice(
         coverage.truncated = true;
         return null;
       }
-      if (performance.now() - astStarted >= deadlineMs) {
+      if (performance.now() - astBudgetStart >= deadlineMs) {
         coverage.deadlineExceeded = true;
         coverage.truncated = true;
         return null;
       }
       const loaded = loadCached(relPath);
       if (!loaded) return null;
-      if (coverage.totalBytesRead + loaded.rawBytes.length > SURGICAL_SLICE_LIMITS.maxTotalBytes) {
-        coverage.truncated = true;
-        return null;
-      }
-      coverage.totalBytesRead += loaded.rawBytes.length;
       coverage.filesParsed += 1;
       const summary = parseModuleForSurgicalSlice(loaded.path, loaded.safeText, loaded.sha256);
       parsed.set(relPath, summary);
@@ -380,24 +519,29 @@ export function buildSurgicalEditSlice(
       return summary;
     };
 
-    // Pass 1: parse seed JS/TS files first (depth 0).
-    const jsSeedPaths = seedPaths.filter(p => JS_TS_RE.test(p) && allowedSet.has(p));
+    // Pass 1: parse active non-superseded JS/TS seeds (depth 0).
+    const jsSeedPaths = seedPaths.filter((p) => JS_TS_RE.test(p) && allowedSet.has(p)).sort((a, b) => a.localeCompare(b));
     const seedSummaries = new Map<string, ParsedModuleSummary>();
     for (const sPath of jsSeedPaths) {
       const mod = parseFile(sPath);
       if (mod) seedSummaries.set(sPath, mod);
     }
 
-    // Pass 2: forward dependencies from seed files (up to depth 2).
+    // Pass 2: forward dependencies from seed files (strictly bounded by depth & deadline).
     const frontier = [...seedSummaries.values()];
     const visitedDepth = new Map<string, number>();
     for (const sPath of seedSummaries.keys()) visitedDepth.set(sPath, 0);
 
-    while (frontier.length > 0 && !coverage.deadlineExceeded) {
+    while (frontier.length > 0 && !coverage.deadlineExceeded && !coverage.truncated) {
       const mod = frontier.shift()!;
       const depth = visitedDepth.get(mod.path) ?? 0;
       if (depth >= SURGICAL_SLICE_LIMITS.maxImportDepth) continue;
       for (const imp of mod.imports) {
+        if (performance.now() - astBudgetStart >= deadlineMs) {
+          coverage.deadlineExceeded = true;
+          coverage.truncated = true;
+          break;
+        }
         const resolved = resolveRelativeModulePath(mod.path, imp.specifier, candidateSet);
         if ('unresolved' in resolved) {
           unresolved.push({ path: mod.path, line: imp.line, specifier: imp.specifier, reason: resolved.unresolved });
@@ -406,7 +550,12 @@ export function buildSurgicalEditSlice(
         const dep = parseFile(resolved.resolved);
         if (!dep) continue;
         dirtyTargetSet.add(dep.path);
-        const targetExport = dep.exports.find(e => e.name === imp.importedName);
+        const targetExport = dep.exports.find((e) => e.name === imp.importedName);
+        if (!targetExport) {
+          // NEVER fabricate line-1 fallback when export proof is missing!
+          unresolved.push({ path: dep.path, line: imp.line, specifier: imp.importedName, reason: 'missing_target' });
+          continue;
+        }
         edges.push({
           kind: imp.kind === 'esm_reexport' ? 'reexport' : 'import',
           symbol: imp.importedName,
@@ -416,20 +565,11 @@ export function buildSurgicalEditSlice(
           fromEndLine: imp.endLine,
           toPath: dep.path,
           toSha256: dep.sha256,
-          toStartLine: targetExport?.startLine ?? 1,
-          toEndLine: targetExport?.endLine ?? 1,
-          snippet: sanitizeDataLine(targetExport?.snippet ?? `${imp.importedName} from ${dep.path}`, 100),
+          toStartLine: targetExport.startLine,
+          toEndLine: targetExport.endLine,
+          snippet: sanitizeDataLine(targetExport.snippet, 100),
           resolverVersion: SURGICAL_RESOLVER_VERSION
         });
-        // Follow local CJS/ESM re-export chains one step inside budget.
-        if (targetExport?.reexportFrom && depth + 1 < SURGICAL_SLICE_LIMITS.maxImportDepth) {
-          const nextRes = resolveRelativeModulePath(dep.path, targetExport.reexportFrom.specifier, candidateSet);
-          if ('resolved' in nextRes && !visitedDepth.has(nextRes.resolved)) {
-            visitedDepth.set(nextRes.resolved, depth + 1);
-            const nextMod = parseFile(nextRes.resolved);
-            if (nextMod) frontier.push(nextMod);
-          }
-        }
         if (!visitedDepth.has(dep.path)) {
           visitedDepth.set(dep.path, depth + 1);
           frontier.push(dep);
@@ -437,30 +577,27 @@ export function buildSurgicalEditSlice(
       }
     }
 
-    // Pass 3a: direct non-test consumers calling seed exports.
-    const seedBasenames = [...seedSummaries.keys()].map(p => path.posix.basename(p).replace(/\.[cm]?[jt]sx?$/i, ''));
+    // Pass 3a: direct non-test consumers calling proven seed exports (charged inside deadline/byte loop).
+    const seedBasenames = [...seedSummaries.keys()].map((p) => path.posix.basename(p).replace(/\.[cm]?[jt]sx?$/i, ''));
     const seedExportNames = new Set<string>();
     for (const mod of seedSummaries.values()) {
       for (const exp of mod.exports) seedExportNames.add(exp.name);
     }
 
-    const directCandidates = allowedCandidates
-      .filter(p => !parsed.has(p) && !TEST_FILE_RE.test(p))
-      .filter(p => {
-        const loaded = loadCached(p);
-        if (!loaded) return false;
-        return seedBasenames.some(base => loaded.safeText.includes(base)) ||
-          [...seedExportNames].some(name => loaded.safeText.includes(name));
-      })
-      .sort((a, b) => a.localeCompare(b));
-
     const directCallerPaths = new Set<string>();
-    for (const rel of directCandidates) {
-      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astStarted >= deadlineMs) {
+    const callerExportTargets = new Map<string, Map<string, { seedMod: ParsedModuleSummary; expLine: number; expEnd: number }>>();
+    const nonTestCandidates = allowedCandidates.filter((p) => !parsed.has(p) && !TEST_FILE_RE.test(p));
+    for (const rel of nonTestCandidates) {
+      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astBudgetStart >= deadlineMs || coverage.truncated) {
         coverage.truncated = true;
-        if (performance.now() - astStarted >= deadlineMs) coverage.deadlineExceeded = true;
+        if (performance.now() - astBudgetStart >= deadlineMs) coverage.deadlineExceeded = true;
         break;
       }
+      const loaded = loadCached(rel);
+      if (!loaded) continue;
+      const mayReference = seedBasenames.some((base) => loaded.safeText.includes(base)) ||
+        [...seedExportNames].some((name) => loaded.safeText.includes(name));
+      if (!mayReference) continue;
       const mod = parseFile(rel);
       if (!mod) continue;
 
@@ -468,55 +605,59 @@ export function buildSurgicalEditSlice(
         const res = resolveRelativeModulePath(mod.path, imp.specifier, candidateSet);
         if (!('resolved' in res)) continue;
         const targetMod = seedSummaries.get(res.resolved);
-        if (targetMod) {
-          directCallerPaths.add(mod.path);
-          const isReexport = mod.exports.some(e => e.reexportFrom && e.reexportFrom.symbol === imp.importedName);
-          const callSite = mod.calls.find(c => c.callee === imp.localName || c.property === imp.localName);
-          edges.push({
-            kind: isReexport ? 'reexport' : callSite ? 'call' : 'import',
-            symbol: imp.importedName,
-            fromPath: mod.path,
-            fromSha256: mod.sha256,
-            fromStartLine: callSite?.line ?? imp.line,
-            fromEndLine: callSite?.endLine ?? imp.endLine,
-            toPath: targetMod.path,
-            toSha256: targetMod.sha256,
-            toStartLine: targetMod.exports.find(e => e.name === imp.importedName)?.startLine ?? 1,
-            toEndLine: targetMod.exports.find(e => e.name === imp.importedName)?.endLine ?? 1,
-            snippet: sanitizeDataLine(callSite?.snippet ?? `${imp.localName} from ${targetMod.path}`, 100),
-            resolverVersion: SURGICAL_RESOLVER_VERSION
-          });
+        if (!targetMod) continue;
+        const targetExport = targetMod.exports.find((e) => e.name === imp.importedName);
+        if (!targetExport) {
+          unresolved.push({ path: mod.path, line: imp.line, specifier: imp.importedName, reason: 'missing_target' });
+          continue;
         }
+        directCallerPaths.add(mod.path);
+        const bySym = callerExportTargets.get(mod.path) ?? new Map();
+        bySym.set(imp.localName, { seedMod: targetMod, expLine: targetExport.startLine, expEnd: targetExport.endLine });
+        callerExportTargets.set(mod.path, bySym);
+        const isReexport = mod.exports.some((e) => e.reexportFrom && e.reexportFrom.symbol === imp.importedName);
+        // Require bare unshadowed call matching localName (never property name match on unrelated object!).
+        const callSite = mod.calls.find((c) => !c.property && c.callee === imp.localName);
+        edges.push({
+          kind: isReexport ? 'reexport' : callSite ? 'call' : 'import',
+          symbol: imp.importedName,
+          fromPath: mod.path,
+          fromSha256: mod.sha256,
+          fromStartLine: callSite?.line ?? imp.line,
+          fromEndLine: callSite?.endLine ?? imp.endLine,
+          toPath: targetMod.path,
+          toSha256: targetMod.sha256,
+          toStartLine: targetExport.startLine,
+          toEndLine: targetExport.endLine,
+          snippet: sanitizeDataLine(callSite?.snippet ?? `${imp.localName} from ${targetMod.path}`, 100),
+          resolverVersion: SURGICAL_RESOLVER_VERSION
+        });
       }
     }
 
-    // Pass 3b: local index/barrel re-exports of direct callers, then test files.
-    const callerBasenames = [...directCallerPaths].map(p => path.posix.basename(p).replace(/\.[cm]?[jt]sx?$/i, ''));
-    const reexportCandidates = allowedCandidates
-      .filter(p => !parsed.has(p) && !TEST_FILE_RE.test(p) && /(?:^|\/)index\.[cm]?[jt]sx?$/i.test(p))
-      .filter(p => {
-        const loaded = loadCached(p);
-        if (!loaded) return false;
-        return callerBasenames.some(base => loaded.safeText.includes(base));
-      })
-      .sort((a, b) => a.localeCompare(b));
+    // Pass 3b: local index/barrel re-exports of direct callers (bounded).
+    const callerBasenames = [...directCallerPaths].map((p) => path.posix.basename(p).replace(/\.[cm]?[jt]sx?$/i, ''));
+    const reexportCandidates = allowedCandidates.filter(
+      (p) => !parsed.has(p) && !TEST_FILE_RE.test(p) && /(?:^|\/)index\.[cm]?[jt]sx?$/i.test(p)
+    );
     for (const rel of reexportCandidates) {
-      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astStarted >= deadlineMs) {
+      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astBudgetStart >= deadlineMs || coverage.truncated) {
         coverage.truncated = true;
-        if (performance.now() - astStarted >= deadlineMs) coverage.deadlineExceeded = true;
+        if (performance.now() - astBudgetStart >= deadlineMs) coverage.deadlineExceeded = true;
         break;
       }
+      const loaded = loadCached(rel);
+      if (!loaded) continue;
+      if (!callerBasenames.some((base) => loaded.safeText.includes(base))) continue;
       parseFile(rel);
     }
 
-    // Pass 3c: test files referencing seed directly, via a direct caller, or via an entry re-export.
-    const testCandidates = allowedCandidates
-      .filter(p => !parsed.has(p) && TEST_FILE_RE.test(p))
-      .sort((a, b) => a.localeCompare(b));
+    // Pass 3c: test files with PROVEN assertion -> imported callee -> exact seed export chains only!
+    const testCandidates = allowedCandidates.filter((p) => !parsed.has(p) && TEST_FILE_RE.test(p));
     for (const rel of testCandidates) {
-      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astStarted >= deadlineMs) {
+      if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astBudgetStart >= deadlineMs || coverage.truncated) {
         coverage.truncated = true;
-        if (performance.now() - astStarted >= deadlineMs) coverage.deadlineExceeded = true;
+        if (performance.now() - astBudgetStart >= deadlineMs) coverage.deadlineExceeded = true;
         break;
       }
       const mod = parseFile(rel);
@@ -525,101 +666,130 @@ export function buildSurgicalEditSlice(
       for (const imp of mod.imports) {
         const res = resolveRelativeModulePath(mod.path, imp.specifier, candidateSet);
         if (!('resolved' in res)) continue;
-        const matchesSeed = seedSummaries.has(res.resolved);
-        const matchesCaller = directCallerPaths.has(res.resolved);
-        const callerMod = parsed.get(res.resolved);
-        const matchesTransitiveReexport = callerMod?.exports.some(e => {
-          if (!e.reexportFrom || e.name !== imp.importedName) return false;
-          const rr = resolveRelativeModulePath(callerMod.path, e.reexportFrom.specifier, candidateSet);
-          return 'resolved' in rr && (seedSummaries.has(rr.resolved) || directCallerPaths.has(rr.resolved));
-        });
-        if (matchesSeed || matchesCaller || matchesTransitiveReexport) {
-          const firstAssert = mod.assertions[0];
-          const toTarget = seedSummaries.get(res.resolved) ?? [...seedSummaries.values()][0];
-          if (toTarget) {
-            edges.push({
-              kind: 'assertion',
-              symbol: imp.importedName,
-              fromPath: mod.path,
-              fromSha256: mod.sha256,
-              fromStartLine: firstAssert.line,
-              fromEndLine: firstAssert.endLine,
-              toPath: toTarget.path,
-              toSha256: toTarget.sha256,
-              toStartLine: 1,
-              toEndLine: 1,
-              snippet: sanitizeDataLine(`${firstAssert.name}: ${firstAssert.snippet}`, 110),
-              resolverVersion: SURGICAL_RESOLVER_VERSION,
-              execution: 'unverified'
-            });
+
+        let targetInfo: { seedMod: ParsedModuleSummary; expLine: number; expEnd: number } | undefined;
+        const directSeed = seedSummaries.get(res.resolved);
+        if (directSeed) {
+          const exp = directSeed.exports.find((e) => e.name === imp.importedName);
+          if (exp) targetInfo = { seedMod: directSeed, expLine: exp.startLine, expEnd: exp.endLine };
+        } else if (callerExportTargets.has(res.resolved)) {
+          // Only follow exact export symbol proven to call a seed export.
+          const callerMod = parsed.get(res.resolved);
+          const callerExp = callerMod?.exports.find((e) => e.name === imp.importedName);
+          if (callerExp) {
+            const seedLinks = callerExportTargets.get(res.resolved)!;
+            if (seedLinks.size === 1) {
+              targetInfo = [...seedLinks.values()][0];
+            }
           }
-          break;
+        } else {
+          const barrelMod = parsed.get(res.resolved);
+          const reexp = barrelMod?.exports.find((e) => e.reexportFrom && e.name === imp.importedName);
+          if (reexp?.reexportFrom) {
+            const rr = resolveRelativeModulePath(barrelMod!.path, reexp.reexportFrom.specifier, candidateSet);
+            if ('resolved' in rr) {
+              const sMod = seedSummaries.get(rr.resolved);
+              if (sMod) {
+                const exp = sMod.exports.find((e) => e.name === reexp.reexportFrom!.symbol);
+                if (exp) targetInfo = { seedMod: sMod, expLine: exp.startLine, expEnd: exp.endLine };
+              } else if (callerExportTargets.has(rr.resolved)) {
+                const seedLinks = callerExportTargets.get(rr.resolved)!;
+                if (seedLinks.size === 1) targetInfo = [...seedLinks.values()][0];
+              }
+            }
+          }
         }
+
+        // NEVER fall back to first seed or unrelated assertion!
+        if (!targetInfo) continue;
+        const matchedAssert = mod.assertions.find((a) => a.callees.includes(imp.localName));
+        if (!matchedAssert) continue;
+
+        edges.push({
+          kind: 'assertion',
+          symbol: imp.importedName,
+          fromPath: mod.path,
+          fromSha256: mod.sha256,
+          fromStartLine: matchedAssert.line,
+          fromEndLine: matchedAssert.endLine,
+          toPath: targetInfo.seedMod.path,
+          toSha256: targetInfo.seedMod.sha256,
+          toStartLine: targetInfo.expLine,
+          toEndLine: targetInfo.expEnd,
+          snippet: sanitizeDataLine(`${matchedAssert.name}: ${matchedAssert.snippet}`, 110),
+          resolverVersion: SURGICAL_RESOLVER_VERSION,
+          execution: 'unverified'
+        });
+        break;
       }
     }
   }
 
-  coverage.elapsedMs = Math.round((performance.now() - started) * 100) / 100;
   const dirtyStatus = readScopedDirtyStatus(workspaceDir, [...dirtyTargetSet]);
-
-  // --- Deterministic bounded rendering (<= 600 estimated tokens including wrapper) ---
-  const primaryTarget = sources.find(s => s.status === 'current')?.path ?? allPins[0]?.path;
+  const primaryTarget = sources.find((s) => s.status === 'current')?.path ?? allPins.find((p) => p.classification !== 'SUPERSEDED')?.path;
   const headerLine = `Slice | ${task.id.slice(0, 12)} r${task.revision} [${task.state}]${task.owner ? ` owner:${sanitizeDataLine(task.owner, 24)}` : ''} mode:${sliceMode}`;
 
+  // Reserve EVERY mandatory hazard, constraint, and drift flag — NEVER silently slice them off!
   const mandatoryLines: string[] = [headerLine];
-  if (task.constraints.length > 0) {
-    mandatoryLines.push(`Constraints: ${task.constraints.slice(0, 2).map(c => sanitizeDataLine(c, 70)).join('; ')}`);
+  for (const c of task.constraints) {
+    mandatoryLines.push(`Constraint: ${quoteData(c, 90)}`);
   }
-  for (const q of activeQuarantines.slice(0, 2)) {
-    mandatoryLines.push(`DO NOT RETRY: ${quoteData(q.hypothesis, 60)} [${sanitizeDataLine(q.failureSignature, 40)}]`);
+  for (const q of activeQuarantines) {
+    mandatoryLines.push(`DO NOT RETRY: ${quoteData(q.hypothesis, 70)} [${sanitizeDataLine(q.failureSignature, 40)}]`);
   }
-  for (const pin of allPins.slice(0, 4)) {
+  for (const pin of allPins) {
+    if (pin.classification === 'SUPERSEDED') continue;
     if (pin.classification === 'DRIFTED') {
       const liveSha = pin.currentSha256 ?? 'missing';
-      const oldSha = pin.sha256;
-      mandatoryLines.push(`DRIFTED ${pin.path} (${oldSha.slice(0, 8)}->${liveSha.slice(0, 8)})`);
+      mandatoryLines.push(`DRIFTED ${JSON.stringify(pin.path)} (${pin.sha256.slice(0, 8)}->${liveSha.slice(0, 8)})`);
       const d = diffNotes.get(pin.path);
       if (d) {
-        mandatoryLines.push(`  ${d.summary.replace(/\r?\n/g, ' | ')}`);
+        mandatoryLines.push(`  Diff(data): ${JSON.stringify(d.summary.replace(/\r?\n/g, ' | '))}`);
       }
     } else if (pin.classification === 'VERIFIED') {
-      mandatoryLines.push(`Current ${pin.path} sha256:${pin.sha256}`);
+      mandatoryLines.push(`Current ${JSON.stringify(pin.path)} sha256:${pin.sha256}`);
     }
   }
-  // Suppress obsolete drifted action text in the automatic projection!
+  if (hashContradiction) {
+    mandatoryLines.push('INCOMPLETE: source hash changed concurrently during read.');
+  }
   if (!drifted && task.nextAction) {
-    mandatoryLines.push(`Next: ${sanitizeDataLine(task.nextAction, 120)}`);
+    mandatoryLines.push(`Next(data): ${quoteData(task.nextAction, 120)}`);
   } else if (drifted) {
     mandatoryLines.push('Prior plan suppressed due to drift; verify live contract before editing.');
   }
-
   const checkLine = checkPlan.scriptCommand
-    ? `Check: npm test (${checkPlan.scriptCommand})${checkPlan.lastObservedChecks.length ? ` | last:${checkPlan.lastObservedChecks[0]}` : ''}`
-    : `Check: ${checkPlan.lastObservedChecks[0] ?? 'verify via project test script'}`;
+    ? `Reported check: npm test (${JSON.stringify(checkPlan.scriptCommand)})${checkPlan.lastObservedChecks.length ? ` | last:${JSON.stringify(checkPlan.lastObservedChecks[0])}` : ''}`
+    : `Reported check: ${checkPlan.lastObservedChecks[0] ? JSON.stringify(checkPlan.lastObservedChecks[0]) : 'verify via project test script'}`;
   mandatoryLines.push(checkLine);
 
-  // Check mandatory overflow FIRST (never splice inside evidence; no direct-patch instruction!).
+  const anyDriftHunkIncomplete = [...diffNotes.values()].some((d) => d.incomplete);
   const mandatoryText = mandatoryLines.join('\n');
+
+  // If mandatory hazards/constraints/drift overflow <=600 tokens (including wrappers), emit guaranteed bounded INCOMPLETE fallback!
   if (tokenCount(mandatoryText, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET) {
-    const readTarget = primaryTarget ?? task.sourceRefs[0]?.path;
-    const noticeLines = [
+    const readTarget = primaryTarget ?? task.sourceRefs[0]?.path ?? 'task-context';
+    const baseLine = `INCOMPLETE: mandatory context exceeds 600-token budget. Read target: ${JSON.stringify(readTarget)}`;
+    const fallbackLines = [baseLine];
+    const extras = [
       headerLine,
-      'INCOMPLETE: mandatory warnings/context exceed 600-token budget.',
-      ...(drifted ? [`DRIFTED: ${driftedPins.slice(0, 2).map(p => p.path).join(', ')}`] : []),
-      ...(activeQuarantines.length ? [`DO NOT RETRY: ${activeQuarantines[0].failureSignature}`] : []),
-      ...(readTarget ? [`Read target: ${readTarget}`] : ['Read target: inspect full task context'])
+      ...(drifted ? [`DRIFTED(${driftedPins.length}): ${driftedPins.map((p) => JSON.stringify(p.path)).join(', ')}`] : []),
+      ...(activeQuarantines.length ? [`DO NOT RETRY(${activeQuarantines.length}): ${activeQuarantines.map((q) => sanitizeDataLine(q.failureSignature, 24)).join(', ')}`] : [])
     ];
-    let text = noticeLines.join('\n');
-    while (tokenCount(text, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET && noticeLines.length > 2) {
-      noticeLines.splice(noticeLines.length - 2, 1);
-      text = noticeLines.join('\n');
+    for (const extra of extras) {
+      const candidate = [...fallbackLines, extra].join('\n');
+      if (tokenCount(candidate, extraWrapperChars) <= TASK_CAPSULE_TOKEN_BUDGET) {
+        fallbackLines.push(extra);
+      }
     }
+    const text = fallbackLines.join('\n');
     const coldTokens = [...currentContents.values()].reduce((acc, s) => acc + TokenCompressor.estimateTokens(s.safeText ?? ''), 0);
+    coverage.elapsedMs = Math.round((performance.now() - started) * 100) / 100;
     return {
       text,
       estimatedTokens: tokenCount(text, extraWrapperChars),
       incomplete: true,
-      ...(readTarget ? { readTarget } : {}),
+      readTarget,
       sliceMode,
       drifted,
       edges,
@@ -630,43 +800,46 @@ export function buildSurgicalEditSlice(
       coverage,
       sources,
       evidence,
-      warnings: [...warnings, 'Mandatory slice content exceeded 600-token budget; emitted bounded incomplete notice.'],
-      receipt: buildReceipt(text, coldTokens, allPins, activeQuarantines.length, performance.now() - started),
+      warnings: [...warnings, 'Mandatory slice content exceeded 600-token budget; emitted bounded INCOMPLETE fallback.'],
+      receipt: buildReceipt(text, coldTokens, allPins, activeQuarantines.length, coverage.elapsedMs),
       quarantines
     };
   }
 
-  // Optional blocks ordered by diagnostic value (never split a line).
+  // Optional blocks ordered by diagnostic value (never splicing mid-line or mid-evidence!).
   const optionalLines: string[] = [];
-  if (sliceMode === 'full') {
-    const callers = edges.filter(e => e.kind === 'call').slice(0, 2);
-    const deps = edges.filter(e => e.kind === 'import' || e.kind === 'reexport').slice(0, 2);
-    const asserts = edges.filter(e => e.kind === 'assertion').slice(0, 1);
-    for (const c of callers) {
-      optionalLines.push(`Caller ${c.fromPath}:${c.fromStartLine} -> ${c.symbol} (${c.toPath})`);
+  // Include short verified target excerpt in the bounded framing renderer!
+  if (primaryTarget && !drifted) {
+    const excerpt = extractVerifiedTargetExcerpt(currentContents.get(primaryTarget));
+    if (excerpt.length > 0) {
+      optionalLines.push(`Excerpt ${JSON.stringify(primaryTarget)}: ${JSON.stringify(excerpt.join(' | '))}`);
     }
-    for (const d of deps) {
-      optionalLines.push(`Dep ${d.fromPath}:${d.fromStartLine} -> ${d.toPath}:${d.toStartLine} ${d.symbol}`);
+  }
+  if (sliceMode === 'full' && options.experimentalAst === true) {
+    for (const c of edges.filter((e) => e.kind === 'call').slice(0, 2)) {
+      optionalLines.push(`Caller ${JSON.stringify(c.fromPath)}:${c.fromStartLine} -> ${c.symbol} (${JSON.stringify(c.toPath)})`);
     }
-    for (const a of asserts) {
-      optionalLines.push(`Test(unverified) ${a.fromPath}:${a.fromStartLine}-${a.fromEndLine} ${quoteData(a.snippet, 80)}`);
+    for (const d of edges.filter((e) => e.kind === 'import' || e.kind === 'reexport').slice(0, 2)) {
+      optionalLines.push(`Dep ${JSON.stringify(d.fromPath)}:${d.fromStartLine} -> ${JSON.stringify(d.toPath)}:${d.toStartLine} ${d.symbol}`);
+    }
+    for (const a of edges.filter((e) => e.kind === 'assertion').slice(0, 1)) {
+      optionalLines.push(`Test(unverified) ${JSON.stringify(a.fromPath)}:${a.fromStartLine}-${a.fromEndLine} ${quoteData(a.snippet, 80)}`);
     }
     if (unresolved.length > 0) {
-      optionalLines.push(`Unresolved: ${unresolved.slice(0, 2).map(u => `${u.path}:${u.line}(${u.reason})`).join(', ')}`);
+      optionalLines.push(`Unresolved: ${unresolved.slice(0, 2).map((u) => `${JSON.stringify(u.path)}:${u.line}(${u.reason})`).join(', ')}`);
     }
   }
   if (dirtyStatus.status === 'dirty') {
-    optionalLines.push(`Dirty: ${dirtyStatus.paths.slice(0, 4).join(', ')}`);
-  } else if (dirtyStatus.status === 'clean') {
-    optionalLines.push('Dirty: clean');
+    optionalLines.push(`Dirty: ${dirtyStatus.paths.slice(0, 4).map((p) => JSON.stringify(p)).join(', ')}`);
   } else {
-    optionalLines.push('Dirty: unknown');
+    optionalLines.push(`Dirty: ${dirtyStatus.status}`);
   }
-  for (const rc of readmeInfo.lines.slice(0, 2)) {
-    optionalLines.push(`README: ${quoteData(rc, 90)}`);
+  for (const rc of readmeInfo.lines) {
+    optionalLines.push(`README(data): ${quoteData(rc, 90)}`);
   }
-  if (coverage.deadlineExceeded || coverage.truncated) {
-    optionalLines.push(`Note: partial slice (${coverage.filesParsed} parsed, ${coverage.deadlineExceeded ? 'deadline' : 'cap'}).`);
+  if (coverage.deadlineExceeded || coverage.truncated || anyDriftHunkIncomplete) {
+    const reason = coverage.deadlineExceeded ? 'deadline' : hashContradiction ? 'concurrent-edit' : anyDriftHunkIncomplete ? 'multi-hunk' : 'cap';
+    optionalLines.push(`Note: partial slice (${coverage.filesParsed} parsed, ${reason}).`);
   }
 
   const chosen = [...mandatoryLines];
@@ -679,12 +852,15 @@ export function buildSurgicalEditSlice(
 
   const text = chosen.join('\n');
   const coldTokens = [...currentContents.values()].reduce((acc, s) => acc + TokenCompressor.estimateTokens(s.safeText ?? ''), 0);
+  const incomplete = Boolean(coverage.deadlineExceeded || coverage.truncated || hashContradiction || anyDriftHunkIncomplete);
+  // Compute TRUE end-to-end elapsed time right before return!
+  coverage.elapsedMs = Math.round((performance.now() - started) * 100) / 100;
 
   return {
     text,
     estimatedTokens: tokenCount(text, extraWrapperChars),
-    incomplete: Boolean(coverage.deadlineExceeded),
-    ...(coverage.deadlineExceeded && primaryTarget ? { readTarget: primaryTarget } : {}),
+    incomplete,
+    ...(incomplete && primaryTarget ? { readTarget: primaryTarget } : {}),
     sliceMode,
     drifted,
     edges,
@@ -696,7 +872,7 @@ export function buildSurgicalEditSlice(
     sources,
     evidence,
     warnings,
-    receipt: buildReceipt(text, coldTokens, allPins, activeQuarantines.length, performance.now() - started),
+    receipt: buildReceipt(text, coldTokens, allPins, activeQuarantines.length, coverage.elapsedMs),
     quarantines
   };
 }

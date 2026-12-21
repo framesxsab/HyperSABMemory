@@ -8,7 +8,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
-import { buildSurgicalEditSlice, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
+import { buildSurgicalEditSlice, resolveTaskReference, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
@@ -27,6 +27,7 @@ export interface HandoffOptions {
   surgical?: boolean;
   taskId?: string;
   sliceMode?: SurgicalSliceMode;
+  experimentalAst?: boolean;
 }
 
 const CATEGORY_RANK: Record<MemoryRecord['category'], number> = {
@@ -249,10 +250,14 @@ export async function buildHandoffBrief(
     if (options.sliceMode && options.sliceMode !== 'full' && options.sliceMode !== 'framing-only') {
       throw new Error(`Invalid --slice-mode "${options.sliceMode}". Expected "full" or "framing-only".`);
     }
+    if (options.sliceMode === 'full' && options.experimentalAst !== true) {
+      throw new Error('--slice-mode full requires --experimental-ast.');
+    }
     const ledger = new TaskLedger(workspaceDir);
-    const task = ledger.get(options.taskId.trim());
+    const task = resolveTaskReference(ledger, options.taskId.trim());
     return buildSurgicalEditSlice(workspaceDir, task, {
-      sliceMode: options.sliceMode ?? 'full'
+      sliceMode: options.sliceMode ?? 'framing-only',
+      ...(options.experimentalAst === true ? { experimentalAst: true } : {})
     }).text;
   }
   if (options.taskId) {

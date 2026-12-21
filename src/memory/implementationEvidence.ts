@@ -528,7 +528,7 @@ export interface ParsedModuleSummary {
   imports: SurgicalModuleImport[];
   calls: Array<{ callee: string; property?: string; line: number; endLine: number; snippet: string }>;
   returnFields: Array<{ object: string; field: string; line: number; snippet: string }>;
-  assertions: Array<{ name: string; callees: string[]; line: number; endLine: number; snippet: string }>;
+  assertions: Array<{ name: string; callees: string[]; directCallees: string[]; line: number; endLine: number; snippet: string }>;
   unresolved: SurgicalUnresolved[];
 }
 
@@ -749,13 +749,86 @@ export function parseModuleForSurgicalSlice(
     }
   }
 
-  // Track shadowed/duplicate local bindings so we never guess ambiguously.
+  // Track top-level duplicate bindings and lexical scope shadowing (parameters & inner locals).
   const shadowedLocals = new Set<string>();
   for (const [name, count] of localBindingCounts) {
     if (count > 1) shadowedLocals.add(name);
   }
+  const importLocalNames = new Set(imports.map(i => i.localName));
 
-  const visit = (node: ts.Node, inTestName?: string) => {
+  const collectBindingNames = (name: ts.BindingName, out: Set<string>) => {
+    if (ts.isIdentifier(name)) {
+      out.add(name.text);
+    } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+      for (const el of name.elements) {
+        if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+      }
+    }
+  };
+
+  const collectScopeDeclarations = (node: ts.Node): Set<string> => {
+    const locals = new Set<string>();
+    if (ts.isFunctionLike(node)) {
+      for (const param of node.parameters) {
+        collectBindingNames(param.name, locals);
+      }
+      if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name) {
+        locals.add(node.name.text);
+      }
+    }
+    const body = ts.isFunctionLike(node) && 'body' in node ? (node as ts.FunctionLikeDeclarationBase).body : node;
+    if (body && ts.isBlock(body)) {
+      for (const st of body.statements) {
+        if (ts.isVariableStatement(st)) {
+          for (const decl of st.declarationList.declarations) {
+            collectBindingNames(decl.name, locals);
+          }
+        } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) {
+          locals.add(st.name.text);
+        }
+      }
+    }
+    if (ts.isCatchClause(node) && node.variableDeclaration) {
+      collectBindingNames(node.variableDeclaration.name, locals);
+    }
+    return locals;
+  };
+
+  const collectExprCallees = (node: ts.Node, shadowed: ReadonlySet<string>, out: Set<string>) => {
+    if (ts.isCallExpression(node)) {
+      if (ts.isIdentifier(node.expression) && !shadowed.has(node.expression.text)) {
+        out.add(node.expression.text);
+      } else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+        if (!shadowed.has(node.expression.expression.text)) {
+          out.add(`${node.expression.expression.text}.${node.expression.name.text}`);
+        }
+      }
+    } else if (ts.isIdentifier(node) && importLocalNames.has(node.text) && !shadowed.has(node.text)) {
+      // Only direct identifiers passed inside an assertion arg can reference an imported value.
+    }
+    ts.forEachChild(node, child => collectExprCallees(child, shadowed, out));
+  };
+
+  const isShadowed = (name: string, scopeStack: ReadonlySet<string>[]) => {
+    if (shadowedLocals.has(name)) return true;
+    for (let i = scopeStack.length - 1; i >= 0; i -= 1) {
+      if (scopeStack[i].has(name)) return true;
+    }
+    return false;
+  };
+
+  const mergeScope = (scopeStack: ReadonlySet<string>[]): Set<string> => {
+    const merged = new Set<string>(shadowedLocals);
+    for (const s of scopeStack) {
+      for (const n of s) merged.add(n);
+    }
+    return merged;
+  };
+
+  const visit = (node: ts.Node, inTestName: string | undefined, scopeStack: ReadonlySet<string>[]) => {
+    const createsScope = ts.isFunctionLike(node) || ts.isBlock(node) || ts.isCatchClause(node);
+    const nextStack = createsScope ? [...scopeStack, collectScopeDeclarations(node)] : scopeStack;
+
     // Detect node:test / vitest test('name', () => { ... })
     if (
       ts.isCallExpression(node) &&
@@ -766,39 +839,99 @@ export function parseModuleForSurgicalSlice(
       (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
     ) {
       const testName = node.arguments[0].text.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 100);
-      const testRange = lineRange(ast, node);
-      const callees: string[] = [];
-      let assertionSnippet = '';
-      let assertionStart = testRange.startLine;
-      let assertionEnd = testRange.endLine;
-      const walkTest = (child: ts.Node) => {
-        if (ts.isCallExpression(child)) {
-          if (ts.isIdentifier(child.expression)) {
-            callees.push(child.expression.text);
-          } else if (ts.isPropertyAccessExpression(child.expression) && ts.isIdentifier(child.expression.expression)) {
-            const receiver = child.expression.expression.text;
-            const method = child.expression.name.text;
-            if ((receiver === 'assert' || receiver === 'expect') && !assertionSnippet) {
-              const ar = lineRange(ast, child);
-              assertionStart = ar.startLine;
-              assertionEnd = ar.endLine;
-              assertionSnippet = safeSnippet(ast, child, 120);
-            }
+      const testFn = node.arguments[1];
+      const testLocals = collectScopeDeclarations(testFn);
+      const fnScope = [...nextStack, testLocals];
+      // Track local variables assigned directly from calling an imported callee (const out = f(...)).
+      const varSourceCallees = new Map<string, string[]>();
+      const recordVarSources = (child: ts.Node, stack: ReadonlySet<string>[]) => {
+        if (ts.isVariableDeclaration(child) && ts.isIdentifier(child.name) && child.initializer) {
+          const initCallees = new Set<string>();
+          collectExprCallees(child.initializer, mergeScope(stack), initCallees);
+          if (initCallees.size > 0) {
+            varSourceCallees.set(child.name.text, [...initCallees]);
           }
         }
-        ts.forEachChild(child, walkTest);
+        const cs = ts.isFunctionLike(child) || ts.isBlock(child) ? [...stack, collectScopeDeclarations(child)] : stack;
+        ts.forEachChild(child, gc => recordVarSources(gc, cs));
       };
-      walkTest(node.arguments[1]);
-      if (assertionSnippet || callees.length > 0) {
-        assertions.push({
-          name: testName,
-          callees: [...new Set(callees)],
-          line: assertionStart,
-          endLine: assertionEnd,
-          snippet: assertionSnippet || safeSnippet(ast, node, 120)
-        });
-      }
-      visit(node.arguments[1], testName);
+      recordVarSources(testFn, fnScope);
+
+      const walkAssertions = (child: ts.Node, stack: ReadonlySet<string>[]) => {
+        const cs = ts.isFunctionLike(child) || ts.isBlock(child) ? [...stack, collectScopeDeclarations(child)] : stack;
+        if (
+          ts.isCallExpression(child) &&
+          ts.isPropertyAccessExpression(child.expression) &&
+          ts.isIdentifier(child.expression.expression) &&
+          (child.expression.expression.text === 'assert' || child.expression.expression.text === 'expect')
+        ) {
+          const merged = mergeScope(cs);
+          const direct = new Set<string>();
+          const indirect = new Set<string>();
+          for (const arg of child.arguments) {
+            collectExprCallees(arg, merged, direct);
+            const scanIds = (n: ts.Node) => {
+              if (ts.isIdentifier(n) && varSourceCallees.has(n.text)) {
+                for (const srcCallee of varSourceCallees.get(n.text)!) indirect.add(srcCallee);
+              }
+              ts.forEachChild(n, scanIds);
+            };
+            scanIds(arg);
+          }
+          // Only attach assertions that actually exercise a proven callee directly or via a local binding!
+          const allCallees = [...new Set([...direct, ...indirect])];
+          if (allCallees.length > 0) {
+            const ar = lineRange(ast, child);
+            assertions.push({
+              name: testName,
+              callees: allCallees,
+              directCallees: [...direct],
+              line: ar.startLine,
+              endLine: ar.endLine,
+              snippet: safeSnippet(ast, child, 120)
+            });
+          }
+          return;
+        }
+        // Also support expect(fn(...)).toEqual(...)
+        if (
+          ts.isCallExpression(child) &&
+          ts.isPropertyAccessExpression(child.expression) &&
+          ts.isCallExpression(child.expression.expression) &&
+          ts.isIdentifier(child.expression.expression.expression) &&
+          child.expression.expression.expression.text === 'expect'
+        ) {
+          const merged = mergeScope(cs);
+          const direct = new Set<string>();
+          const indirect = new Set<string>();
+          for (const arg of child.expression.expression.arguments) {
+            collectExprCallees(arg, merged, direct);
+            const scanIds = (n: ts.Node) => {
+              if (ts.isIdentifier(n) && varSourceCallees.has(n.text)) {
+                for (const srcCallee of varSourceCallees.get(n.text)!) indirect.add(srcCallee);
+              }
+              ts.forEachChild(n, scanIds);
+            };
+            scanIds(arg);
+          }
+          const allCallees = [...new Set([...direct, ...indirect])];
+          if (allCallees.length > 0) {
+            const ar = lineRange(ast, child);
+            assertions.push({
+              name: testName,
+              callees: allCallees,
+              directCallees: [...direct],
+              line: ar.startLine,
+              endLine: ar.endLine,
+              snippet: safeSnippet(ast, child, 120)
+            });
+          }
+          return;
+        }
+        ts.forEachChild(child, gc => walkAssertions(gc, cs));
+      };
+      walkAssertions(testFn, fnScope);
+      visit(testFn, testName, nextStack);
       return;
     }
 
@@ -822,23 +955,28 @@ export function parseModuleForSurgicalSlice(
             kind: 'cjs_inline'
           });
           calls.push({ callee: node.expression.name.text, line: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, node, 120) });
+        } else if (ts.isIdentifier(node.expression.expression)) {
+          // Only record member call if receiver itself is NOT shadowed.
+          if (!isShadowed(node.expression.expression.text, nextStack)) {
+            const range = lineRange(ast, node);
+            calls.push({
+              callee: node.expression.expression.text,
+              property: node.expression.name.text,
+              line: range.startLine,
+              endLine: range.endLine,
+              snippet: safeSnippet(ast, node, 120)
+            });
+          }
         }
       } else if (ts.isIdentifier(node.expression)) {
         const range = lineRange(ast, node);
-        if (shadowedLocals.has(node.expression.text)) {
-          unresolved.push({ path: sourcePath, line: range.startLine, specifier: node.expression.text, reason: 'shadowed_or_reassigned' });
+        if (isShadowed(node.expression.text, nextStack)) {
+          if (importLocalNames.has(node.expression.text)) {
+            unresolved.push({ path: sourcePath, line: range.startLine, specifier: node.expression.text, reason: 'shadowed_or_reassigned' });
+          }
         } else {
           calls.push({ callee: node.expression.text, line: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, node, 120) });
         }
-      } else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
-        const range = lineRange(ast, node);
-        calls.push({
-          callee: node.expression.expression.text,
-          property: node.expression.name.text,
-          line: range.startLine,
-          endLine: range.endLine,
-          snippet: safeSnippet(ast, node, 120)
-        });
       }
     }
 
@@ -854,9 +992,9 @@ export function parseModuleForSurgicalSlice(
       }
     }
 
-    ts.forEachChild(node, child => visit(child, inTestName));
+    ts.forEachChild(node, child => visit(child, inTestName, nextStack));
   };
-  visit(ast);
+  visit(ast, undefined, []);
 
   return { path: sourcePath, sha256, ast, exports, imports, calls, returnFields, assertions, unresolved };
 }

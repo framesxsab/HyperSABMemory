@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { TaskError, TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { restoreTaskContext, TASK_CAPSULE_TOKEN_BUDGET, markdownProseLineIndices } from '../harness/taskContext.js';
-import { buildSurgicalEditSlice } from '../harness/surgicalSlice.js';
+import { buildSurgicalEditSlice, resolveTaskReference } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import {
   captureTaskSourceContents,
@@ -1130,7 +1130,7 @@ export const TASK_TOOLS: Tool[] = [
     description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and task-linked coverage semantics while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Optional includePaths and excludePaths require brief: true and act as authoritative read-only retrieval scope filters (not file-modification authorization); conflicting overlap fails closed. Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot and verification warnings (plus explicit brief coverage semantics when brief: true).',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, surgical: { type: 'boolean' }, sliceMode: { type: 'string', enum: ['full', 'framing-only'] }, includePaths: textList, excludePaths: textList, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, surgical: { type: 'boolean' }, sliceMode: { type: 'string', enum: ['full', 'framing-only'] }, experimentalAst: { type: 'boolean' }, includePaths: textList, excludePaths: textList, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
       required: [],
       additionalProperties: false
     }
@@ -1221,30 +1221,7 @@ export function listActiveTasks(ledger: TaskLedger): Record<string, unknown> {
 }
 
 function resolveContextTask(ledger: TaskLedger, requestedTaskId?: string): TaskRecord {
-  const tasks = ledger.list();
-  if (!requestedTaskId) {
-    const active = tasks.filter((task) => task.state !== 'reported_complete');
-    if (active.length === 1) return active[0];
-    if (active.length === 0) {
-      throw new TaskError('TASK_NOT_FOUND', 'No active task was found.', { activeTasks: 0 });
-    }
-    throw new TaskError('TASK_ID_REQUIRED', 'Multiple active tasks exist; specify taskId.', {
-      activeTaskIds: active.map((task) => task.id)
-    });
-  }
-  const exact = tasks.find((task) => task.id === requestedTaskId);
-  if (exact) return exact;
-  if (requestedTaskId.length >= 8) {
-    const matches = tasks.filter((task) => task.id.startsWith(requestedTaskId));
-    if (matches.length === 1) return matches[0];
-    if (matches.length > 1) {
-      throw new TaskError('TASK_ID_AMBIGUOUS', `Task prefix ${requestedTaskId} matched multiple tasks.`, {
-        taskId: requestedTaskId,
-        matchingTaskIds: matches.map((task) => task.id)
-      });
-    }
-  }
-  return ledger.get(requestedTaskId);
+  return resolveTaskReference(ledger, requestedTaskId);
 }
 
 export function executeTaskTool(
@@ -1307,8 +1284,15 @@ export function executeTaskTool(
         throw new TaskError('INVALID_ARGUMENT', 'surgical must be a boolean');
       }
       const sliceMode = args.sliceMode;
+      const experimentalAst = args.experimentalAst;
+      if (experimentalAst !== undefined && typeof experimentalAst !== 'boolean') {
+        throw new TaskError('INVALID_ARGUMENT', 'experimentalAst must be a boolean');
+      }
       if (sliceMode !== undefined && (surgical !== true || (sliceMode !== 'full' && sliceMode !== 'framing-only'))) {
         throw new TaskError('INVALID_ARGUMENT', 'sliceMode must be full or framing-only and requires surgical: true');
+      }
+      if (sliceMode === 'full' && experimentalAst !== true) {
+        throw new TaskError('INVALID_ARGUMENT', 'sliceMode "full" requires experimentalAst: true');
       }
       if (surgical === true && (compact === true || brief === true || adaptive === true)) {
         throw new TaskError('INVALID_ARGUMENT', 'surgical cannot be combined with compact, brief, or adaptive');
@@ -1318,29 +1302,36 @@ export function executeTaskTool(
       }
       if (surgical === true) {
         const task = resolveContextTask(ledger, requestedTaskId);
+        // Reserve wrapper budget for compact MCP content + structuredContent delivery.
+        const mcpWrapperOverheadChars = 220;
+        const resolvedMode = sliceMode === 'full' ? 'full' : 'framing-only';
         const slice = buildSurgicalEditSlice(workspaceDir, task, {
-          sliceMode: sliceMode === 'framing-only' ? 'framing-only' : 'full'
+          sliceMode: resolvedMode,
+          ...(experimentalAst === true ? { experimentalAst: true } : {}),
+          extraWrapperChars: mcpWrapperOverheadChars
         });
+        // Keep model-visible structuredContent tiny: do NOT duplicate slice text or dump unbounded edge arrays!
         return {
           content: [{ type: 'text', text: slice.text }],
           structuredContent: {
             taskId: task.id,
             revision: task.revision,
-            slice: slice.text,
             sliceMode: slice.sliceMode,
             incomplete: slice.incomplete,
             drifted: slice.drifted,
             estimatedTokens: slice.estimatedTokens,
+            edgeCount: slice.edges.length,
+            unresolvedCount: slice.unresolved.length,
+            dirtyStatus: slice.dirtyStatus.status,
             ...(slice.readTarget ? { readTarget: slice.readTarget } : {}),
-            edges: slice.edges,
-            unresolved: slice.unresolved,
-            checkPlan: slice.checkPlan,
-            dirtyStatus: slice.dirtyStatus,
-            coverage: slice.coverage,
-            warnings: slice.warnings
+            ...(slice.checkPlan.scriptCommand ? { checkScript: slice.checkPlan.scriptCommand } : {})
           },
           _meta: {
             receipt: slice.receipt,
+            edges: slice.edges,
+            unresolved: slice.unresolved,
+            coverage: slice.coverage,
+            warnings: slice.warnings,
             sources: slice.sources,
             evidence: slice.evidence,
             quarantines: slice.quarantines
