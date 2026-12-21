@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,54 @@ const PREVIEW_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-preview\.(
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/=]+$/;
 const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
+
+function isLikelyTextBuffer(buf) {
+  return !buf.includes(0);
+}
+
+function normalizeTextBytes(buf) {
+  if (!isLikelyTextBuffer(buf)) return buf;
+  return Buffer.from(buf.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+}
+
+function collectRelativeFiles(rootDir, baseDir = rootDir, out = []) {
+  for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    const full = path.join(baseDir, entry.name);
+    if (entry.isDirectory()) {
+      collectRelativeFiles(rootDir, full, out);
+    } else if (entry.isFile()) {
+      out.push(path.relative(rootDir, full).split(path.sep).join('/'));
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes an OS-independent SHA-256 content-manifest digest over a packed npm .tgz tarball.
+ * Ignores gzip headers, timestamps, uid/gid, file mode bits, and CRLF vs LF text differences.
+ */
+export function computeTarballManifestDigest(tgzPath) {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'hsm-manifest-'));
+  try {
+    const extracted = spawnSync('tar', ['-xzf', tgzPath, '-C', tempDir], {
+      encoding: 'utf8',
+      timeout: 60_000
+    });
+    if (extracted.status !== 0) {
+      throw new Error(`tar extraction failed for ${tgzPath}: ${extracted.stderr || extracted.error || extracted.status}`);
+    }
+    const files = collectRelativeFiles(tempDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const hasher = createHash('sha256');
+    for (const rel of files) {
+      const normalized = normalizeTextBytes(readFileSync(path.join(tempDir, rel)));
+      const fileHash = createHash('sha256').update(normalized).digest('hex');
+      hasher.update(`${rel}\0${fileHash}\n`, 'utf8');
+    }
+    return { sha256: hasher.digest('hex'), fileCount: files.length };
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
 export function classifyReleaseVersion(version) {
   if (typeof version !== 'string') return null;
@@ -1360,6 +1409,13 @@ export function runStableAcceptancePreflight(options = {}) {
     });
   }
 
+  if (ledger?.contentManifestSha256 !== undefined && !SHA256_RE.test(String(ledger.contentManifestSha256))) {
+    failureReasons.push({
+      code: 'STABLE_CONTENT_MANIFEST_INVALID',
+      detail: 'contentManifestSha256 must be a 64-char lowercase hex SHA-256 digest when provided'
+    });
+  }
+
   const liveSrc = computeSrcFileHashes(cwd);
   if (!liveSrc.sha256 || ledger?.srcTreeSha256 !== liveSrc.sha256 || ledger?.srcFileCount !== liveSrc.fileCount) {
     failureReasons.push({
@@ -1400,6 +1456,7 @@ export function runStableAcceptancePreflight(options = {}) {
       candidateCommit: ledger?.candidateCommit ?? null,
       srcTreeSha256: liveSrc.sha256,
       tarballSha256: ledger?.tarballSha256 ?? null,
+      contentManifestSha256: ledger?.contentManifestSha256 ?? null,
       stableCandidateVerification: ledger?.stableCandidateVerification ?? null
     },
     stderrPreview: ''

@@ -10,6 +10,7 @@ import {
   computeProtectedSubtreeHash,
   computeSrcFileHashes,
   computeSrcTreeHash,
+  computeTarballManifestDigest,
   formatPreflightSummary,
   inspectEvaluatorOutput,
   isStableProtectedCorePath,
@@ -793,4 +794,65 @@ describe('Stable release acceptance gate', () => {
       fs.rmSync(unlistedMut.ws, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('computes OS-independent content-manifest digests ignoring CRLF/mtime/gzip differences', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-manifest-test-'));
+    try {
+      const aDir = path.join(tmp, 'a');
+      const bDir = path.join(tmp, 'b');
+      fs.mkdirSync(path.join(aDir, 'package'), { recursive: true });
+      fs.mkdirSync(path.join(bDir, 'package'), { recursive: true });
+      fs.writeFileSync(path.join(aDir, 'package', 'index.js'), 'export const x = 1;\r\nexport const y = 2;\r\n', 'utf8');
+      fs.writeFileSync(path.join(bDir, 'package', 'index.js'), 'export const x = 1;\nexport const y = 2;\n', 'utf8');
+      fs.writeFileSync(path.join(aDir, 'package', 'bin.dat'), Buffer.from([0, 1, 2, 13, 10, 3]));
+      fs.writeFileSync(path.join(bDir, 'package', 'bin.dat'), Buffer.from([0, 1, 2, 13, 10, 3]));
+      const past = new Date('2020-01-01T00:00:00Z');
+      const future = new Date('2026-06-01T00:00:00Z');
+      fs.utimesSync(path.join(aDir, 'package', 'index.js'), past, past);
+      fs.utimesSync(path.join(bDir, 'package', 'index.js'), future, future);
+
+      const tgzA = path.join(tmp, 'a.tgz');
+      const tgzB = path.join(tmp, 'b.tgz');
+      execFileSync('tar', ['-czf', tgzA, '-C', aDir, 'package']);
+      execFileSync('tar', ['-czf', tgzB, '-C', bDir, 'package']);
+
+      const digestA = computeTarballManifestDigest(tgzA);
+      const digestB = computeTarballManifestDigest(tgzB);
+      expect(digestA.fileCount).toBe(2);
+      expect(digestA.sha256).toBe(digestB.sha256);
+
+      // Mutating a single byte changes the manifest digest
+      fs.writeFileSync(path.join(bDir, 'package', 'index.js'), 'export const x = 1;\nexport const y = 3;\n', 'utf8');
+      const tgzC = path.join(tmp, 'c.tgz');
+      execFileSync('tar', ['-czf', tgzC, '-C', bDir, 'package']);
+      expect(computeTarballManifestDigest(tgzC).sha256).not.toBe(digestA.sha256);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('stays backward compatible with v1.6.1-acceptance.json and rejects malformed contentManifestSha256', () => {
+    const res = runReleasePreflight({ cwd: repoRoot, checkBuildArtifact: false });
+    expect(res.eligible).toBe(true);
+    expect(res.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-manifest-bad-'));
+    try {
+      const badLedgerPath = path.join(tmp, 'v1.6.1-acceptance.json');
+      const realLedger = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, 'docs', 'acceptance', 'v1.6.1-acceptance.json'), 'utf8')
+      );
+      realLedger.contentManifestSha256 = 'not-a-sha256';
+      fs.writeFileSync(badLedgerPath, JSON.stringify(realLedger, null, 2), 'utf8');
+      const badRes = runReleasePreflight({
+        cwd: repoRoot,
+        acceptanceLedgerPath: badLedgerPath,
+        checkBuildArtifact: false
+      });
+      expect(badRes.eligible).toBe(false);
+      expect(badRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CONTENT_MANIFEST_INVALID');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
