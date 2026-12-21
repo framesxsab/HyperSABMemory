@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import { removeTestDirs } from './testUtils.js';
 import * as os from 'os';
 import * as path from 'path';
-import { buildHandoffBrief } from '../src/cli/handoffCommand.js';
+import { buildHandoffBrief, parsePorcelainPaths } from '../src/cli/handoffCommand.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
@@ -200,5 +200,25 @@ describe('HyperSABMemory — handoff command (F2)', () => {
     expect(brief).toContain('stale sources: spec.md');
     expect(brief).toContain('Re-verify stale sources for task');
     expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
+  });
+
+  it('preserves leading whitespace when parsing git status --porcelain lines (e.g. " M calc.ts")', async () => {
+    expect(parsePorcelainPaths([' M calc.ts', '?? AGENTS.md', 'M  src/index.ts'])).toEqual([
+      'calc.ts',
+      'AGENTS.md',
+      'src/index.ts'
+    ]);
+
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    const calcPath = path.join(dir, 'calc.ts');
+    fs.writeFileSync(calcPath, 'export const price = 10;\n', 'utf8');
+    execFileSync('git', ['add', 'calc.ts'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add calc.ts'], { cwd: dir, stdio: 'ignore' });
+    fs.writeFileSync(calcPath, 'export const price = 20;\n', 'utf8');
+
+    const brief = await buildHandoffBrief(dir);
+    expect(brief).toContain('1 uncommitted file(s): calc.ts');
+    expect(brief).not.toMatch(/[:,\s]alc\.ts\b/);
   });
 });

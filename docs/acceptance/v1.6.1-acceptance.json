@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.6.1",
+  "evaluatedAt": "2026-12-21T08:25:00.000Z",
+  "candidateCommit": "b04223bf40a20639e72e1acabae01de425b4821d",
+  "tarballSha256": "2a5dbe839d258935e10a0d3061c8c5e9e8b0830a0d38291c6ea08a8021290731",
+  "tarballIntegrity": "sha512-S51FleRBWf9FLlfQ4Z2ayir+At3O1gMxMWtU4TZ+BdZLVFc3ofM3eTxJorhr0YMEHSI0L/+xaomM0DSv2LyJMA==",
+  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "srcFileCount": 61,
+  "srcTreeSha256": "e495492b7f0f67be7acd29e92d166f0c1589f0c16d31e345256608f8011ccaff",
+  "previewBaseline": {
+    "version": "1.6.0-preview.3",
+    "commit": "313636366bf8711525603178b65468344bc46b0a",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 71,
+      "filesTotal": 71,
+      "testsPassed": 575,
+      "testsTotal": 575
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 1.9,
+      "latencyP95Ms": 3.56,
+      "estimatedTokens": 276,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.6.0",
+      "candidateIntegrity": "sha512-S51FleRBWf9FLlfQ4Z2ayir+At3O1gMxMWtU4TZ+BdZLVFc3ofM3eTxJorhr0YMEHSI0L/+xaomM0DSv2LyJMA=="
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Isolated Research Radar checkout using published hypersabmemory@1.6.0-preview.3: Codex to Gemini relay handoff, drift warning captured, 3 deadline checks added, 7/7 pytest passed on first run, clean remove verified, 45s replay (docs/agent-teleportation.gif) and dashboard screenshot (docs/agent-relay.png) merged on main (4a0b642); README switched to raw GitHub URLs in 1.6.1."
+    },
+    "matchedBenchmark": {
+      "commit": "602e63016aaf552b5c43f0bebb5798389ce336cd",
+      "pairs": 2,
+      "armsPassed": 12,
+      "armsTotal": 12,
+      "allPassed": true,
+      "deadEndSpeedupPct": 17.2,
+      "driftSpeedupPct": 24.2
+    }
+  }
+}

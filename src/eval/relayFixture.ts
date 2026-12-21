@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import { readSafeWorkspaceSource } from '../harness/safeWorkspaceSource.js';
@@ -229,9 +229,13 @@ export function fingerprint(files: Files) {
 
 /** Evaluate only workspace source files with pristine tests, outside the agent checkout. */
 export function verifyFix(dir: string, scenario: Scenario, files: Files) {
-  const run = (code: string) => spawnSync(process.execPath, ['--experimental-permission', '--allow-fs-read=' + dir, '-e', code],
-    { cwd: dir, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { SystemRoot: process.env.SystemRoot } });
-  writeFiles(dir, files);
+  const realDir = realpathSync(dir);
+  const permissionFlag = process.allowedNodeEnvironmentFlags.has('--permission')
+    ? '--permission'
+    : '--experimental-permission';
+  const run = (code: string) => spawnSync(process.execPath, [permissionFlag, '--allow-fs-read=' + realDir, '-e', code],
+    { cwd: realDir, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { SystemRoot: process.env.SystemRoot } });
+  writeFiles(realDir, files);
   const unit = run(Object.keys(files).filter(f => f.startsWith('test/') && f.endsWith('.test.js')).map(f => 'require("./' + f + '")').join(';'));
   const runtime = run(scenario === trap ? replay : externalCredit);
   if (unit.status == null || runtime.status == null) throw Error('External fixture checks unavailable');
