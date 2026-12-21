@@ -5,10 +5,12 @@ import * as path from 'node:path';
 import {
   assertMatchesAcceptanceArtifact,
   buildNpmPublishArgs,
+  CANONICAL_PREPARE_RECEIPT,
   checkRegistry,
   expectedReleaseEnvironment,
   invokeNpm,
   isolatedNpmEnv,
+  receiptFilenameForMode,
   releaseChannel,
   runIsolatedNpmPublish,
   validateReleaseEnvironment,
@@ -271,7 +273,11 @@ describe('release candidate policy', () => {
     ).toThrow(/version/);
   });
 
-  it('verifies prepare-from-artifact receipts and rejects swapped tarballs', () => {
+  it('verifies canonical prepare.json receipt across prepare-from-artifact and downstream verify/publish/published selection', () => {
+    expect(receiptFilenameForMode('prepare')).toBe(CANONICAL_PREPARE_RECEIPT);
+    expect(receiptFilenameForMode('prepare-from-artifact')).toBe(CANONICAL_PREPARE_RECEIPT);
+    expect(receiptFilenameForMode('verify')).toBe('verify.json');
+
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-artifact-receipt-'));
     try {
       const pkgDir = path.join(tmp, 'pkg');
@@ -287,6 +293,7 @@ describe('release candidate policy', () => {
       const tgz = path.join(tmp, 'hypersabmemory-1.7.0.tgz');
       const raw = fs.readFileSync(tgz);
       const sha256 = createHash('sha256').update(raw).digest('hex');
+      const artifactId = 'sha256:' + sha256;
       const integrity = 'sha512-' + createHash('sha512').update(raw).digest('base64');
       const manifest = computeTarballManifestDigest(tgz);
       const identity = {
@@ -302,11 +309,15 @@ describe('release candidate policy', () => {
       };
       const receipt = {
         schemaVersion: 1,
-        mode: 'prepare-from-artifact',
+        mode: 'prepare',
+        preparationMode: 'prepare-from-artifact',
+        artifactId,
         passed: true,
         preflight: { eligible: true },
         candidate: {
           ...identity,
+          artifactId,
+          artifactSource: 'canonical-prebuilt',
           sha256,
           integrity,
           contentManifestSha256: manifest.sha256,
@@ -314,23 +325,48 @@ describe('release candidate policy', () => {
           contentManifestFormat: manifest.format
         }
       };
-      fs.writeFileSync(path.join(tmp, 'prepare-from-artifact.json'), JSON.stringify(receipt, null, 2), 'utf8');
-      expect(verifyCandidateReceipt(tmp, tgz, identity, 'prepare-from-artifact').sha256).toBe(sha256);
+      // Downstream verify/publish-dry-run/published ALL read canonical prepare.json!
+      const receiptPath = path.join(tmp, CANONICAL_PREPARE_RECEIPT);
+      fs.writeFileSync(receiptPath, JSON.stringify(receipt, null, 2), 'utf8');
+      const verified = verifyCandidateReceipt(tmp, tgz, identity, 'prepare');
+      expect(verified.sha256).toBe(sha256);
+      expect(verified.artifactId).toBe(artifactId);
+
+      // Mismatched artifactId MUST fail verification
+      fs.writeFileSync(
+        receiptPath,
+        JSON.stringify({ ...receipt, artifactId: 'sha256:' + '0'.repeat(64), candidate: { ...receipt.candidate, artifactId: 'sha256:' + '0'.repeat(64) } }, null, 2),
+        'utf8'
+      );
+      expect(() => verifyCandidateReceipt(tmp, tgz, identity, 'prepare')).toThrow(/artifactId/);
 
       // Tampering with a single byte in the tarball must fail receipt verification
+      fs.writeFileSync(receiptPath, JSON.stringify(receipt, null, 2), 'utf8');
       const tampered = path.join(tmp, 'tampered.tgz');
       const mutated = Buffer.from(raw);
       mutated[mutated.length - 1] ^= 0xff;
       fs.writeFileSync(tampered, mutated);
-      expect(() => verifyCandidateReceipt(tmp, tampered, identity, 'prepare-from-artifact')).toThrow();
+      expect(() => verifyCandidateReceipt(tmp, tampered, identity, 'prepare')).toThrow();
 
-      // Failing preflight in prepare-from-artifact receipt must fail verification
+      // Failing preflight in canonical prepare receipt must fail verification
       fs.writeFileSync(
-        path.join(tmp, 'prepare-from-artifact.json'),
+        receiptPath,
         JSON.stringify({ ...receipt, preflight: { eligible: false } }, null, 2),
         'utf8'
       );
-      expect(() => verifyCandidateReceipt(tmp, tgz, identity, 'prepare-from-artifact')).toThrow(/passing preflight/);
+      expect(() => verifyCandidateReceipt(tmp, tgz, identity, 'prepare')).toThrow(/passing preflight/);
+
+      // Release workflow consumes canonical npm-candidate and supports prepare-from-artifact without repacking in tag jobs
+      const workflow = fs.readFileSync(path.resolve(process.cwd(), '.github', 'workflows', 'release.yml'), 'utf8');
+      expect(workflow).toContain('prepare-from-artifact');
+      expect(workflow).toContain('RELEASE_ARTIFACT_ID');
+      expect(workflow).toContain('expected_artifact_id');
+      const previewJob = workflow.split('publish-preview:')[1]?.split('publish-stable:')[0] ?? '';
+      const stableJob = workflow.split('publish-stable:')[1]?.split('smoke-published:')[0] ?? '';
+      expect(previewJob).not.toContain('npm pack');
+      expect(stableJob).not.toContain('npm pack');
+      expect(previewJob).toContain('download-artifact@v4');
+      expect(stableJob).toContain('download-artifact@v4');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

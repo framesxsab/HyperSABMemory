@@ -77,16 +77,27 @@ function git(...args) {
   return execFileSync('git', args, { encoding: 'utf8' }).trim();
 }
 
+export const CANONICAL_PREPARE_RECEIPT = 'prepare.json';
+
 function inspectTarball(file) {
   const bytes = readFileSync(file);
   const contentManifest = computeTarballManifestDigest(file);
+  const sha256 = digest(bytes);
   return {
-    sha256: digest(bytes),
+    artifactId: 'sha256:' + sha256,
+    sha256,
     integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
     contentManifestSha256: contentManifest.sha256,
     contentManifestVersion: contentManifest.version,
     contentManifestFormat: contentManifest.format
   };
+}
+
+export function receiptFilenameForMode(mode) {
+  if (mode === 'prepare' || mode === 'prepare-from-artifact') {
+    return CANONICAL_PREPARE_RECEIPT;
+  }
+  return mode + '.json';
 }
 
 async function registryMetadata() {
@@ -299,16 +310,27 @@ export function assertMatchesAcceptanceArtifact(hashes, identity) {
   }
 }
 
-export function verifyCandidateReceipt(directory, file, identity, sourceMode) {
-  const receipt = json(path.join(directory, sourceMode + '.json'));
+export function verifyCandidateReceipt(directory, file, identity, sourceMode = 'prepare') {
+  const receiptFile = receiptFilenameForMode(sourceMode);
+  const receipt = json(path.join(directory, receiptFile));
   assert.equal(receipt.schemaVersion, 1);
-  assert.equal(receipt.mode, sourceMode);
-  assert.equal(receipt.passed, true, 'candidate ' + sourceMode + ' did not pass');
   if (sourceMode === 'prepare' || sourceMode === 'prepare-from-artifact') {
+    assert.ok(
+      receipt.mode === 'prepare' || receipt.mode === 'prepare-from-artifact',
+      'canonical prepare receipt mode mismatch: ' + String(receipt.mode)
+    );
     assert.equal(receipt.preflight?.eligible, true, 'candidate has no passing preflight');
+  } else {
+    assert.equal(receipt.mode, sourceMode);
   }
+  assert.equal(receipt.passed, true, 'candidate ' + sourceMode + ' did not pass');
   const hashes = inspectTarball(file);
   assertMatchesAcceptanceArtifact(hashes, identity);
+  if (receipt.candidate?.artifactId !== undefined) {
+    assert.equal(receipt.candidate.artifactId, hashes.artifactId, 'candidate artifactId mismatch');
+  } else if (receipt.artifactId !== undefined) {
+    assert.equal(receipt.artifactId, hashes.artifactId, 'receipt artifactId mismatch');
+  }
   for (const [key, value] of Object.entries({ ...identity, ...hashes })) {
     assert.equal(receipt.candidate[key], value, 'candidate binding mismatch: ' + key);
   }
@@ -340,7 +362,14 @@ async function main(mode, directory) {
     ['pack', 'prepare', 'prepare-from-artifact', 'publish-dry-run', 'verify', 'publish', 'published'].includes(mode) && directory,
     'usage: release-candidate.mjs pack|prepare|prepare-from-artifact|publish-dry-run|verify|publish|published DIRECTORY'
   );
-  const report = { schemaVersion: 1, mode, passed: false };
+  const receiptMode = (mode === 'prepare-from-artifact') ? 'prepare' : mode;
+  const receiptFilename = receiptFilenameForMode(mode);
+  const report = {
+    schemaVersion: 1,
+    mode: receiptMode,
+    ...(mode === 'prepare-from-artifact' ? { preparationMode: 'prepare-from-artifact' } : {}),
+    passed: false
+  };
   mkdirSync(directory, { recursive: true });
   try {
     assert.equal(git('status', '--porcelain', '--untracked-files=all'), '', 'release checkout must be clean');
@@ -348,7 +377,9 @@ async function main(mode, directory) {
     report.candidate = identity;
     const file = path.join(directory, name + '-' + identity.version + '.tgz');
     if (mode === 'pack') {
-      Object.assign(report.candidate, pack(directory, file, identity));
+      const hashes = pack(directory, file, identity);
+      report.artifactId = hashes.artifactId;
+      Object.assign(report.candidate, hashes);
     } else if (mode === 'prepare-from-artifact') {
       // Strictly bind an already-packed canonical artifact (never repack locally).
       report.preflight = runReleasePreflight();
@@ -357,6 +388,10 @@ async function main(mode, directory) {
       checkRegistry(metadata, identity);
       const hashes = inspectTarball(file);
       assertMatchesAcceptanceArtifact(hashes, identity);
+      if (process.env.EXPECTED_ARTIFACT_ID) {
+        assert.equal(hashes.artifactId, process.env.EXPECTED_ARTIFACT_ID, 'artifactId does not match EXPECTED_ARTIFACT_ID');
+      }
+      report.artifactId = hashes.artifactId;
       Object.assign(report.candidate, hashes, {
         artifactSource: 'canonical-prebuilt',
         latestBefore: metadata['dist-tags'].latest,
@@ -368,19 +403,22 @@ async function main(mode, directory) {
       const metadata = await registryMetadata();
       checkRegistry(metadata, identity);
       const hashes = pack(directory, file, identity);
+      report.artifactId = hashes.artifactId;
       Object.assign(report.candidate, hashes, {
-        artifactSource: 'local-repack',
+        artifactSource: 'canonical-ubuntu-pack',
         latestBefore: metadata['dist-tags'].latest,
         ...(metadata['dist-tags'].preview !== undefined ? { previewBefore: metadata['dist-tags'].preview } : {})
       });
       assertMatchesAcceptanceArtifact(hashes, identity);
     } else if (mode === 'publish-dry-run') {
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
+      report.artifactId = report.candidate.artifactId;
       report.dryRun = true;
       runIsolatedNpmPublish(file, report.candidate.tag, { dryRun: true });
     } else if (mode === 'publish') {
       assert.equal(process.env.GITHUB_REF_TYPE, 'tag', 'publication requires a release tag');
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'verify');
+      report.artifactId = report.candidate.artifactId;
       validateReleaseEnvironment(report.candidate.tag);
       assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GitHub OIDC is unavailable');
       report.dryRun = false;
@@ -391,6 +429,7 @@ async function main(mode, directory) {
         validateReleaseEnvironment(identity.tag);
       }
       report.candidate = verifyCandidateReceipt(directory, file, identity, 'prepare');
+      report.artifactId = report.candidate.artifactId;
       const metadata = await registryMetadata();
       checkRegistry(metadata, report.candidate, mode === 'published');
       if (mode === 'verify') {
@@ -401,7 +440,7 @@ async function main(mode, directory) {
         assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'GitHub OIDC is unavailable');
         writeFileSync(
           process.env.GITHUB_OUTPUT,
-          'tarball=' + file + '\ntag=' + identity.tag + '\nenvironment=' + expectedReleaseEnvironment(identity.tag) + '\n',
+          'tarball=' + file + '\ntag=' + identity.tag + '\nenvironment=' + expectedReleaseEnvironment(identity.tag) + '\nartifact_id=' + report.candidate.artifactId + '\n',
           { flag: 'a' }
         );
       }
@@ -412,7 +451,7 @@ async function main(mode, directory) {
     process.exitCode = 1;
   } finally {
     const output = JSON.stringify(report, null, 2) + '\n';
-    writeFileSync(path.join(directory, mode + '.json'), output);
+    writeFileSync(path.join(directory, receiptFilename), output);
     process.stdout.write(output);
   }
 }

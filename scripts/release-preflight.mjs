@@ -18,15 +18,27 @@ const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
 
 export const TARBALL_MANIFEST_FORMAT = 'hsm-tar-manifest-v2';
 export const TARBALL_MANIFEST_VERSION = 2;
+const MAX_TGZ_COMPRESSED_BYTES = 16 * 1024 * 1024;
+const MAX_TAR_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+const ALLOWED_PAX_KEYS = new Set(['path', 'mtime', 'atime', 'ctime', 'uid', 'gid', 'uname', 'gname', 'size']);
+const FATAL_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-function readTarString(buf, start, end) {
+function decodeTarUtf8(bytes, label) {
+  try {
+    return FATAL_UTF8.decode(bytes);
+  } catch (err) {
+    throw new Error(`Invalid UTF-8 in tar ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function readTarString(buf, start, end, label = 'header field') {
   let stop = start;
   while (stop < end && buf[stop] !== 0) stop += 1;
-  return buf.subarray(start, stop).toString('utf8');
+  return decodeTarUtf8(buf.subarray(start, stop), label);
 }
 
 function readTarOctal(buf, start, end) {
-  const raw = readTarString(buf, start, end).trim();
+  const raw = readTarString(buf, start, end, 'octal field').trim();
   if (!raw) return 0;
   if (!/^[0-7]+$/.test(raw)) {
     throw new Error(`Invalid tar octal field: ${JSON.stringify(raw)}`);
@@ -34,22 +46,54 @@ function readTarOctal(buf, start, end) {
   return parseInt(raw, 8);
 }
 
+function verifyTarHeaderChecksum(header) {
+  const rawChecksum = readTarString(header, 148, 156, 'checksum field').trim();
+  if (!rawChecksum || !/^[0-7]+$/.test(rawChecksum)) {
+    throw new Error(`Invalid tar header checksum: ${JSON.stringify(rawChecksum)}`);
+  }
+  const expected = parseInt(rawChecksum, 8);
+  let unsignedSum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    unsignedSum += i >= 148 && i < 156 ? 0x20 : header[i];
+  }
+  if (unsignedSum !== expected) {
+    throw new Error(`Tar header checksum mismatch: expected ${expected}, computed ${unsignedSum}`);
+  }
+}
+
 function parsePaxRecords(buf) {
   const records = {};
   let offset = 0;
   while (offset < buf.length) {
     const spaceIdx = buf.indexOf(0x20, offset);
-    if (spaceIdx === -1) break;
+    if (spaceIdx === -1) {
+      throw new Error('Malformed partial PAX record: missing length delimiter');
+    }
     const lenStr = buf.subarray(offset, spaceIdx).toString('ascii');
-    const len = Number.parseInt(lenStr, 10);
-    if (!Number.isInteger(len) || len <= 0 || offset + len > buf.length) {
+    if (!/^[1-9][0-9]*$/.test(lenStr)) {
       throw new Error(`Invalid PAX header length: ${JSON.stringify(lenStr)}`);
     }
-    const line = buf.subarray(spaceIdx + 1, offset + len - 1).toString('utf8');
-    const eqIdx = line.indexOf('=');
-    if (eqIdx > 0) {
-      records[line.slice(0, eqIdx)] = line.slice(eqIdx + 1);
+    const len = Number.parseInt(lenStr, 10);
+    if (!Number.isSafeInteger(len) || len <= spaceIdx - offset + 2 || offset + len > buf.length) {
+      throw new Error(`Invalid PAX header bounds: length=${lenStr}`);
     }
+    if (buf[offset + len - 1] !== 0x0a) {
+      throw new Error('Malformed PAX record: missing terminating newline');
+    }
+    const line = decodeTarUtf8(buf.subarray(spaceIdx + 1, offset + len - 1), 'PAX record');
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new Error(`Malformed PAX record: missing key=value pair (${JSON.stringify(line)})`);
+    }
+    const key = line.slice(0, eqIdx);
+    const val = line.slice(eqIdx + 1);
+    if (!ALLOWED_PAX_KEYS.has(key)) {
+      throw new Error(`Unsupported ambiguous PAX header key rejected: ${JSON.stringify(key)}`);
+    }
+    if (Object.hasOwn(records, key)) {
+      throw new Error(`Duplicate PAX header key rejected: ${JSON.stringify(key)}`);
+    }
+    records[key] = val;
     offset += len;
   }
   return records;
@@ -79,7 +123,18 @@ function validateCanonicalTarPath(rawPath) {
       throw new Error(`Unsafe tar entry path traversal or empty segment: ${JSON.stringify(rawPath)}`);
     }
   }
-  return segments.join('/');
+  const canonical = segments.join('/');
+  if (canonical !== 'package' && !canonical.startsWith('package/')) {
+    throw new Error(`Tar entry outside required package/ root rejected: ${JSON.stringify(rawPath)}`);
+  }
+  return canonical;
+}
+
+function isAllZeroBlock(buf) {
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] !== 0) return false;
+  }
+  return true;
 }
 
 function parseTarEntriesStrict(tarBytes) {
@@ -87,23 +142,35 @@ function parseTarEntriesStrict(tarBytes) {
   let offset = 0;
   let nextLongName = null;
   let nextPax = null;
+  let zeroBlocks = 0;
   const blockSize = 512;
+
+  if (tarBytes.length === 0 || tarBytes.length % blockSize !== 0) {
+    throw new Error(`Invalid tar stream length (${tarBytes.length}): must be a positive multiple of ${blockSize}`);
+  }
 
   while (offset + blockSize <= tarBytes.length) {
     const header = tarBytes.subarray(offset, offset + blockSize);
-    let allZero = true;
-    for (let i = 0; i < blockSize; i += 1) {
-      if (header[i] !== 0) {
-        allZero = false;
-        break;
-      }
-    }
     offset += blockSize;
-    if (allZero) break;
+    if (isAllZeroBlock(header)) {
+      zeroBlocks += 1;
+      // Require full zero-block termination (>=2 zero blocks) and reject ANY non-zero trailing garbage.
+      while (offset + blockSize <= tarBytes.length) {
+        const trailing = tarBytes.subarray(offset, offset + blockSize);
+        if (!isAllZeroBlock(trailing)) {
+          throw new Error('Trailing non-zero data after tar zero-block terminator rejected');
+        }
+        zeroBlocks += 1;
+        offset += blockSize;
+      }
+      break;
+    }
 
-    const magic = readTarString(header, 257, 263);
-    const name = readTarString(header, 0, 100);
-    const prefix = magic.startsWith('ustar') ? readTarString(header, 345, 500) : '';
+    verifyTarHeaderChecksum(header);
+
+    const magic = readTarString(header, 257, 263, 'magic');
+    const name = readTarString(header, 0, 100, 'name');
+    const prefix = magic.startsWith('ustar') ? readTarString(header, 345, 500, 'prefix') : '';
     const mode = readTarOctal(header, 100, 108);
     const size = readTarOctal(header, 124, 136);
     const typeByte = header[156];
@@ -114,20 +181,32 @@ function parseTarEntriesStrict(tarBytes) {
     }
     const payload = tarBytes.subarray(offset, offset + size);
     const paddedSize = Math.ceil(size / blockSize) * blockSize;
+    if (offset + paddedSize > tarBytes.length) {
+      throw new Error(`Truncated tar entry padding for ${JSON.stringify(name)}`);
+    }
     offset += paddedSize;
 
     if (typeflag === 'L') {
-      nextLongName = payload.toString('utf8').replace(/\0+$/, '');
+      if (nextLongName !== null) {
+        throw new Error('Duplicate consecutive GNU LongName header rejected');
+      }
+      nextLongName = decodeTarUtf8(payload, 'GNU LongName').replace(/\0+$/, '');
       continue;
     }
     if (typeflag === 'x') {
+      if (nextPax !== null) {
+        throw new Error('Duplicate consecutive PAX header rejected');
+      }
       nextPax = parsePaxRecords(payload);
       continue;
     }
     if (typeflag === 'g') {
-      continue;
+      throw new Error('Global PAX header (typeflag=g) rejected for archive ambiguity');
     }
 
+    if (nextPax && Object.hasOwn(nextPax, 'size')) {
+      throw new Error('PAX size override rejected for archive ambiguity');
+    }
     const rawPath = nextPax?.path ?? nextLongName ?? (prefix ? `${prefix}/${name}` : name);
     nextLongName = null;
     nextPax = null;
@@ -142,7 +221,7 @@ function parseTarEntriesStrict(tarBytes) {
     if (typeflag !== '0') {
       throw new Error(`Nonregular tar entry rejected (type=${JSON.stringify(typeflag)}): ${JSON.stringify(rawPath)}`);
     }
-    if (!canonicalPath) {
+    if (!canonicalPath || canonicalPath === 'package') {
       throw new Error(`Invalid file tar entry path: ${JSON.stringify(rawPath)}`);
     }
     entries.push({
@@ -153,11 +232,20 @@ function parseTarEntriesStrict(tarBytes) {
     });
   }
 
-  // Reject duplicates, case-collisions, and file/dir prefix collisions before any use.
+  if (nextLongName !== null || nextPax !== null) {
+    throw new Error('Dangling extended tar header without target entry rejected');
+  }
+  if (zeroBlocks < 2) {
+    throw new Error(`Incomplete tar terminator: expected at least 2 zero blocks, got ${zeroBlocks}`);
+  }
+
+  // Reject duplicates, case-collisions, and exact OR case-folded file/dir ancestor collisions.
   const seenExact = new Map();
   const seenFolded = new Map();
   const filePaths = new Set();
+  const foldedFilePaths = new Map();
   const dirPrefixes = new Set();
+  const foldedDirPrefixes = new Map();
 
   for (const entry of entries) {
     if (seenExact.has(entry.path)) {
@@ -174,16 +262,26 @@ function parseTarEntriesStrict(tarBytes) {
 
     if (entry.type === 'file') {
       filePaths.add(entry.path);
+      foldedFilePaths.set(folded, entry.path);
     }
     const parts = entry.path.split('/');
     for (let i = 1; i < parts.length; i += 1) {
-      dirPrefixes.add(parts.slice(0, i).join('/'));
+      const prefixPath = parts.slice(0, i).join('/');
+      dirPrefixes.add(prefixPath);
+      const foldedPrefix = prefixPath.toLowerCase();
+      if (!foldedDirPrefixes.has(foldedPrefix)) {
+        foldedDirPrefixes.set(foldedPrefix, prefixPath);
+      }
     }
   }
 
   for (const filePath of filePaths) {
     if (dirPrefixes.has(filePath)) {
       throw new Error(`Colliding file/directory tar entry path rejected: ${filePath}`);
+    }
+    const foldedConflict = foldedDirPrefixes.get(filePath.toLowerCase());
+    if (foldedConflict) {
+      throw new Error(`Case-folded file/directory ancestor collision rejected: ${filePath} vs ${foldedConflict}`);
     }
   }
 
@@ -198,15 +296,19 @@ function updateLengthFramed(hasher, buf) {
 
 /**
  * Computes a versioned, length-framed SHA-256 content-manifest digest over a packed npm .tgz tarball
- * without extracting to disk. Hashes sorted canonical POSIX paths, entry type, executable bit, and
- * exact raw bytes (preserving opaque/binary bytes). Rejects unsafe, duplicate, case-colliding,
- * file/dir-colliding, or nonregular tar entries.
+ * without extracting to disk. Validates checksums, zero-block termination, fatal UTF-8, bounded
+ * decompression, package/ root, strict PAX subset, and case-folded ancestor collisions.
  */
-export function computeTarballManifestDigest(tgzPath) {
+export function computeTarballManifestDigest(tgzPath, options = {}) {
+  const maxCompressed = options.maxCompressedBytes ?? MAX_TGZ_COMPRESSED_BYTES;
+  const maxUncompressed = options.maxUncompressedBytes ?? MAX_TAR_UNCOMPRESSED_BYTES;
   const compressed = readFileSync(tgzPath);
+  if (compressed.length > maxCompressed) {
+    throw new Error(`Compressed tarball exceeds maximum allowed size (${compressed.length} > ${maxCompressed} bytes)`);
+  }
   let tarBytes;
   try {
-    tarBytes = gunzipSync(compressed);
+    tarBytes = gunzipSync(compressed, { maxOutputLength: maxUncompressed });
   } catch (err) {
     throw new Error(`gzip decompression failed for ${tgzPath}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1577,7 +1679,12 @@ export function runStableAcceptancePreflight(options = {}) {
     });
   }
 
-  if (ledger?.contentManifestSha256 !== undefined && !SHA256_RE.test(String(ledger.contentManifestSha256))) {
+  if (ledger?.schemaVersion >= 3 && (!SHA256_RE.test(String(ledger?.contentManifestSha256 ?? '')) || ledger?.contentManifestVersion !== TARBALL_MANIFEST_VERSION)) {
+    failureReasons.push({
+      code: 'STABLE_CONTENT_MANIFEST_REQUIRED',
+      detail: `New schemaVersion >= 3 ledgers must bind contentManifestSha256 and contentManifestVersion=${TARBALL_MANIFEST_VERSION} alongside raw tarball digests`
+    });
+  } else if (ledger?.contentManifestSha256 !== undefined && !SHA256_RE.test(String(ledger.contentManifestSha256))) {
     failureReasons.push({
       code: 'STABLE_CONTENT_MANIFEST_INVALID',
       detail: 'contentManifestSha256 must be a 64-char lowercase hex SHA-256 digest when provided'

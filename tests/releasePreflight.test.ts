@@ -934,35 +934,226 @@ describe('Stable release acceptance gate', () => {
           { name: 'package/foo/bar.js', content: jsLf }
         ])))
       ).toThrow(/Colliding file\/directory/);
+
+      // Case-folded file/directory ancestor collision rejected
+      expect(() =>
+        computeTarballManifestDigest(write('case-anc.tgz', buildTgz([
+          { name: 'package/foo', content: jsLf },
+          { name: 'package/Foo/bar.js', content: jsLf }
+        ])))
+      ).toThrow(/Case-folded file\/directory ancestor collision/);
+
+      // Missing package/ root rejected
+      expect(() =>
+        computeTarballManifestDigest(write('noroot.tgz', buildTgz([{ name: 'index.js', content: jsLf }])))
+      ).toThrow(/package\/ root/);
+
+      // Global PAX header rejected
+      expect(() =>
+        computeTarballManifestDigest(write('gpax.tgz', buildTgz([
+          { name: 'pax_global_header', type: 'g', content: Buffer.from('12 path=foo\n') },
+          { name: 'package/a.js', content: jsLf }
+        ])))
+      ).toThrow(/Global PAX/);
+
+      // Partial/malformed PAX header rejected
+      expect(() =>
+        computeTarballManifestDigest(write('badpax.tgz', buildTgz([
+          { name: 'package/PaxHeaders/a.js', type: 'x', content: Buffer.from('99 path=a') },
+          { name: 'package/a.js', content: jsLf }
+        ])))
+      ).toThrow(/PAX/);
+
+      // Invalid tar header checksum rejected
+      const badChecksumTgz = (() => {
+        const hdr = Buffer.alloc(512, 0);
+        hdr.write('package/a.js', 0, 'utf8');
+        hdr.write('0000644\0', 100, 'ascii');
+        hdr.write('0000000\0', 108, 'ascii');
+        hdr.write('0000000\0', 116, 'ascii');
+        hdr.write('00000000000\0', 124, 'ascii');
+        hdr.write('00000000000\0', 136, 'ascii');
+        hdr.write('000001\0 ', 148, 'ascii'); // bogus checksum
+        hdr.write('0', 156, 'ascii');
+        hdr.write('ustar\0', 257, 'ascii');
+        return gzipSync(Buffer.concat([hdr, Buffer.alloc(1024, 0)]));
+      })();
+      expect(() => computeTarballManifestDigest(write('badcs.tgz', badChecksumTgz))).toThrow(/checksum mismatch/i);
+
+      // Single zero-block truncation rejected
+      const singleZeroTgz = (() => {
+        const hdr = Buffer.alloc(512, 0);
+        hdr.write('package/a.js', 0, 'utf8');
+        hdr.write('0000644\0', 100, 'ascii');
+        hdr.write('0000000\0', 108, 'ascii');
+        hdr.write('0000000\0', 116, 'ascii');
+        hdr.write('00000000000\0', 124, 'ascii');
+        hdr.write('00000000000\0', 136, 'ascii');
+        hdr.fill(0x20, 148, 156);
+        hdr.write('0', 156, 'ascii');
+        hdr.write('ustar\0', 257, 'ascii');
+        let sum = 0;
+        for (let i = 0; i < 512; i += 1) sum += hdr[i];
+        hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+        return gzipSync(Buffer.concat([hdr, Buffer.alloc(512, 0)])); // only 1 zero block!
+      })();
+      expect(() => computeTarballManifestDigest(write('onezero.tgz', singleZeroTgz))).toThrow(/terminator/i);
+
+      // Trailing non-zero garbage after two zero blocks rejected
+      const trailingGarbageTgz = (() => {
+        const hdr = Buffer.alloc(512, 0);
+        hdr.write('package/a.js', 0, 'utf8');
+        hdr.write('0000644\0', 100, 'ascii');
+        hdr.write('0000000\0', 108, 'ascii');
+        hdr.write('0000000\0', 116, 'ascii');
+        hdr.write('00000000000\0', 124, 'ascii');
+        hdr.write('00000000000\0', 136, 'ascii');
+        hdr.fill(0x20, 148, 156);
+        hdr.write('0', 156, 'ascii');
+        hdr.write('ustar\0', 257, 'ascii');
+        let sum = 0;
+        for (let i = 0; i < 512; i += 1) sum += hdr[i];
+        hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+        const garbage = Buffer.alloc(512, 0);
+        garbage[0] = 0x42;
+        return gzipSync(Buffer.concat([hdr, Buffer.alloc(1024, 0), garbage]));
+      })();
+      expect(() => computeTarballManifestDigest(write('garbage.tgz', trailingGarbageTgz))).toThrow(/Trailing non-zero/i);
+
+      // Invalid UTF-8 entry name rejected
+      const badUtf8Tgz = (() => {
+        const hdr = Buffer.alloc(512, 0);
+        Buffer.from('package/', 'ascii').copy(hdr, 0);
+        hdr[8] = 0xff;
+        hdr[9] = 0xfe;
+        hdr.write('0000644\0', 100, 'ascii');
+        hdr.write('0000000\0', 108, 'ascii');
+        hdr.write('0000000\0', 116, 'ascii');
+        hdr.write('00000000000\0', 124, 'ascii');
+        hdr.write('00000000000\0', 136, 'ascii');
+        hdr.fill(0x20, 148, 156);
+        hdr.write('0', 156, 'ascii');
+        hdr.write('ustar\0', 257, 'ascii');
+        let sum = 0;
+        for (let i = 0; i < 512; i += 1) sum += hdr[i];
+        hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+        return gzipSync(Buffer.concat([hdr, Buffer.alloc(1024, 0)]));
+      })();
+      expect(() => computeTarballManifestDigest(write('badutf8.tgz', badUtf8Tgz))).toThrow(/Invalid UTF-8/);
+
+      // Unbounded decompression rejected
+      expect(() =>
+        computeTarballManifestDigest(write('base-cap.tgz', buildTgz([{ name: 'package/big.js', content: Buffer.alloc(8192, 0x61) }])), {
+          maxUncompressedBytes: 2048
+        })
+      ).toThrow(/decompression failed/i);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it('stays backward compatible with v1.6.1-acceptance.json and rejects malformed contentManifestSha256', () => {
-    const res = runReleasePreflight({ cwd: repoRoot, checkBuildArtifact: false });
-    const allowedBranchDriftCodes = new Set(['SRC_TREE_HASH_MISMATCH', 'STABLE_CANDIDATE_COMMIT_MISMATCH']);
-    const unexpectedFailures = res.failureReasons.filter((r: { code: string }) => !allowedBranchDriftCodes.has(r.code));
-    expect(unexpectedFailures).toEqual([]);
-    expect(res.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
-
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-manifest-bad-'));
+  it('P11 regression: verifies pinned historical positive fixture and explicitly asserts exact drift/manifest failures on moving repo', () => {
+    // 1. Pinned historical positive fixture (independent of moving repo HEAD).
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-p11-pinned-'));
     try {
-      const badLedgerPath = path.join(tmp, 'v1.6.1-acceptance.json');
-      const realLedger = JSON.parse(
-        fs.readFileSync(path.join(repoRoot, 'docs', 'acceptance', 'v1.6.1-acceptance.json'), 'utf8')
-      );
-      realLedger.contentManifestSha256 = 'not-a-sha256';
-      fs.writeFileSync(badLedgerPath, JSON.stringify(realLedger, null, 2), 'utf8');
-      const badRes = runReleasePreflight({
-        cwd: repoRoot,
-        acceptanceLedgerPath: badLedgerPath,
-        checkBuildArtifact: false
-      });
-      expect(badRes.eligible).toBe(false);
-      expect(badRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CONTENT_MANIFEST_INVALID');
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: tmp, encoding: 'utf8' }).trim();
+      fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmp, 'docs', 'acceptance'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'hypersabmemory', version: '1.6.1' }), 'utf8');
+      fs.writeFileSync(path.join(tmp, 'src', 'index.ts'), 'export const v = 1;\n', 'utf8');
+      git('init', '-b', 'main');
+      git('config', 'user.name', 'Test User');
+      git('config', 'user.email', 'test@example.com');
+      git('add', '.');
+      git('commit', '-m', 'preview-baseline');
+      const previewCommit = git('rev-parse', 'HEAD');
+
+      fs.writeFileSync(path.join(tmp, 'src', 'index.ts'), 'export const v = 2;\n', 'utf8');
+      git('add', '.');
+      git('commit', '-m', 'stable-candidate');
+      const candCommit = git('rev-parse', 'HEAD');
+      const pinnedSrc = computeSrcFileHashes(tmp);
+      const pinnedLedger = {
+        schemaVersion: 2,
+        profile: 'HyperSABMemory Stable Release',
+        releaseChannel: 'latest',
+        targetVersion: '1.6.1',
+        candidateCommit: candCommit,
+        tarballSha256: '2'.repeat(64),
+        tarballIntegrity: 'sha512-' + Buffer.from('pinned-v161').toString('base64'),
+        srcFileCount: pinnedSrc.fileCount,
+        srcTreeSha256: pinnedSrc.sha256,
+        previewBaseline: {
+          version: '1.6.0-preview.3',
+          commit: previewCommit,
+          npmDistTag: 'preview',
+          verified: true,
+          srcChangedFromPreview: true
+        },
+        stableCandidateVerification: {
+          typecheckPassed: true,
+          fullSuite: { filesPassed: 71, filesTotal: 71, testsPassed: 575, testsTotal: 575 },
+          memoryBench: { passed: true, testsPassed: 8, testsTotal: 8, forgottenLeaks: 0, supersededLeaks: 0 },
+          retrievalBaseline: { passed: true, latencyP50Ms: 1.5, latencyP95Ms: 3.0, estimatedTokens: 200, staleLeaks: 0 },
+          packageSmoke: { passed: true, installedMcpHandoffPassed: true },
+          upgradeSafety: {
+            passed: true,
+            fromVersion: '1.6.0',
+            candidateIntegrity: 'sha512-' + Buffer.from('pinned-v161').toString('base64')
+          },
+          liveDemo: { verified: true, evidence: 'pinned fixture' },
+          matchedBenchmark: { commit: previewCommit, pairs: 2, armsPassed: 12, armsTotal: 12, allPassed: true }
+        }
+      };
+      const pinnedPath = path.join(tmp, 'docs', 'acceptance', 'v1.6.1-acceptance.json');
+      fs.writeFileSync(pinnedPath, JSON.stringify(pinnedLedger, null, 2), 'utf8');
+      const posRes = runReleasePreflight({ cwd: tmp, checkBuildArtifact: false });
+      expect(posRes.eligible).toBe(true);
+      expect(posRes.failureReasons).toEqual([]);
+
+      // Negative 1: mutated source triggers SRC_TREE_HASH_MISMATCH + eligible=false
+      fs.writeFileSync(path.join(tmp, 'src', 'index.ts'), 'export const v = 999;\n', 'utf8');
+      const srcDrift = runReleasePreflight({ cwd: tmp, checkBuildArtifact: false });
+      expect(srcDrift.eligible).toBe(false);
+      expect(srcDrift.failureReasons.map((r: { code: string }) => r.code)).toContain('SRC_TREE_HASH_MISMATCH');
+
+      // Negative 2: commit divergence triggers STABLE_CANDIDATE_COMMIT_MISMATCH + eligible=false
+      git('add', '.');
+      git('commit', '-m', 'drift-after-eval');
+      const commitDrift = runReleasePreflight({ cwd: tmp, checkBuildArtifact: false });
+      expect(commitDrift.eligible).toBe(false);
+      expect(commitDrift.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CANDIDATE_COMMIT_MISMATCH');
+
+      // Negative 3: schemaVersion 3 requires contentManifestSha256 + contentManifestVersion=2
+      const v3Path = path.join(tmp, 'v3.json');
+      fs.writeFileSync(v3Path, JSON.stringify({ ...pinnedLedger, schemaVersion: 3 }, null, 2), 'utf8');
+      const v3Res = runReleasePreflight({ cwd: tmp, acceptanceLedgerPath: v3Path, checkBuildArtifact: false });
+      expect(v3Res.eligible).toBe(false);
+      expect(v3Res.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CONTENT_MANIFEST_REQUIRED');
+
+      // Negative 4: malformed contentManifestSha256
+      const badManifestPath = path.join(tmp, 'bad-manifest.json');
+      fs.writeFileSync(badManifestPath, JSON.stringify({ ...pinnedLedger, contentManifestSha256: 'not-a-sha256' }, null, 2), 'utf8');
+      const badManifestRes = runReleasePreflight({ cwd: tmp, acceptanceLedgerPath: badManifestPath, checkBuildArtifact: false });
+      expect(badManifestRes.eligible).toBe(false);
+      expect(badManifestRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_CONTENT_MANIFEST_INVALID');
+
+      // Negative 5: malformed JSON ledger
+      const badJsonPath = path.join(tmp, 'bad.json');
+      fs.writeFileSync(badJsonPath, '{broken', 'utf8');
+      const badJsonRes = runReleasePreflight({ cwd: tmp, acceptanceLedgerPath: badJsonPath, checkBuildArtifact: false });
+      expect(badJsonRes.eligible).toBe(false);
+      expect(badJsonRes.failureReasons.map((r: { code: string }) => r.code)).toContain('STABLE_ACCEPTANCE_LEDGER_MALFORMED');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+
+    // 2. Real historical v1.6.1 ledger against moved repo MUST explicitly fail with exact drift codes!
+    const movedRes = runReleasePreflight({ cwd: repoRoot, checkBuildArtifact: false });
+    expect(movedRes.eligible).toBe(false);
+    const movedCodes = movedRes.failureReasons.map((r: { code: string }) => r.code).sort();
+    expect(movedCodes).toContain('SRC_TREE_HASH_MISMATCH');
+    expect(movedCodes).toContain('STABLE_CANDIDATE_COMMIT_MISMATCH');
+    expect(movedRes.reportSummary?.tarballSha256).toMatch(/^[a-f0-9]{64}$/);
   });
 });

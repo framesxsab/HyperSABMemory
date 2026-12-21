@@ -3,6 +3,15 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      qualified_artifact_run_id:
+        description: 'Optional GitHub Actions run ID containing the already-qualified canonical npm-candidate tarball (skips repacking)'
+        required: false
+        type: string
+      expected_artifact_id:
+        description: 'Optional immutable artifact ID (sha256:<hex>) to enforce against the downloaded tarball'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -41,10 +50,25 @@ jobs:
       - run: npm run eval:baseline
       - run: npm run package:smoke
       - run: npm run release:preflight
-      - name: Prepare, smoke, and dry-run publish the publication tarball
+      - name: Download pre-qualified canonical tarball (when supplied)
+        if: runner.os == 'Linux' && inputs.qualified_artifact_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-candidate
+          path: ${{ runner.temp }}/npm-candidate
+          run-id: ${{ inputs.qualified_artifact_run_id }}
+          github-token: ${{ github.token }}
+      - name: Prepare, smoke, and dry-run publish the single canonical tarball
         if: runner.os == 'Linux'
+        env:
+          EXPECTED_ARTIFACT_ID: ${{ inputs.expected_artifact_id }}
+          QUALIFIED_RUN_ID: ${{ inputs.qualified_artifact_run_id }}
         run: |
-          npm run release:candidate -- prepare "$RUNNER_TEMP/npm-candidate"
+          if [ -n "$QUALIFIED_RUN_ID" ]; then
+            npm run release:candidate -- prepare-from-artifact "$RUNNER_TEMP/npm-candidate"
+          else
+            npm run release:candidate -- prepare "$RUNNER_TEMP/npm-candidate"
+          fi
           npm run package:smoke -- "$RUNNER_TEMP"/npm-candidate/*.tgz
           npm run release:candidate -- publish-dry-run "$RUNNER_TEMP/npm-candidate"
       - uses: actions/upload-artifact@v4
@@ -93,10 +117,12 @@ jobs:
         env:
           RELEASE_TARBALL: ${{ steps.candidate.outputs.tarball }}
           RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_ARTIFACT_ID: ${{ steps.candidate.outputs.artifact_id }}
           RELEASE_ENVIRONMENT: npm-preview
         run: |
           test "$RELEASE_TAG" = preview
           test "$RELEASE_ENVIRONMENT" = npm-preview
+          test -n "$RELEASE_ARTIFACT_ID"
           node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"
 
   publish-stable:
@@ -138,10 +164,12 @@ jobs:
         env:
           RELEASE_TARBALL: ${{ steps.candidate.outputs.tarball }}
           RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+          RELEASE_ARTIFACT_ID: ${{ steps.candidate.outputs.artifact_id }}
           RELEASE_ENVIRONMENT: npm-stable
         run: |
           test "$RELEASE_TAG" = latest
           test "$RELEASE_ENVIRONMENT" = npm-stable
+          test -n "$RELEASE_ARTIFACT_ID"
           node scripts/release-candidate.mjs publish "$RUNNER_TEMP/npm-candidate"
 
   smoke-published:
