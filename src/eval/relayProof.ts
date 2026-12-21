@@ -3,25 +3,24 @@
  *
  * Manifest-driven, resumable proof harness alongside legacy `relayBench.ts`
  * (which stays completely untouched). Provides:
- *   - Deterministic seeded paired bootstrap CIs (seed 1700, 10,000 resamples)
- *   - Resumable JSONL artifact scheduler surviving cleanup failures
- *   - Secret-redacted raw artifact manifest with SHA-256 bindings
- *   - Deterministic verification suite:
- *       1. Idle latency (100 cold launches + 1,000 warm dispatches, 0 tokens)
- *       2. Codec accuracy (100 eligible + 100 negative across Codex/Claude/Gemini CLI)
- *       3. Compaction state integrity & deduplication
- *       4. SQLite WAL claims conflict / stale generation / corrupt fail-safe
- *       5. Reversible setup/remove roundtrip & conflict safety
- *       6. ParcelDesk Dead-End + Drift framing-only vs full AST slice ablation prep
+ *   - Strict typed allowlist redaction BEFORE serialization + JSON roundtrip validation
+ *   - Frozen manifest hash binding (scenario, seed, revision, model, arm, attemptId)
+ *   - Separate failed/interrupted attempt log + persisted cleanup warnings
+ *   - Deterministic paired & clustered bootstrap CIs with explicit invalid-input rejection
+ *   - Connected MCP stdio idle probe (startup, handshake, schema size, 1,000 live calls)
+ *     + explicit zero-cold-hook verification on default setup
+ *   - Resumable live-trial runner replacing ad-hoc scripts
  */
 
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { buildSurgicalEditSlice } from '../harness/surgicalSlice.js';
+import { OneShotSetupEngine } from '../cli/oneShotSetup.js';
+import { buildSurgicalEditSlice, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import {
   applyTransactionalInstall,
@@ -34,11 +33,28 @@ import {
 } from '../hooks/relayLifecycle.js';
 import { RelayClaimsStore } from '../memory/relayClaims.js';
 import { TaskLedger } from '../memory/taskLedger.js';
-import { checkout, credit, drift, fixture, mutateProvider, notice, oldField, parcel, prompts, provider, rejected, trap, failure, writeFiles } from './relayFixture.js';
+import { runCodex, type BenchTurn } from './relayCodex.js';
+import {
+  checkout,
+  credit,
+  drift,
+  failure,
+  fixture,
+  mutateProvider,
+  notice,
+  oldField,
+  parcel,
+  prompts,
+  provider,
+  rejected,
+  trap,
+  writeFiles
+} from './relayFixture.js';
 
-export const PROOF_SCHEMA_VERSION = 'hsm-proof-v1.7.0';
+export const PROOF_SCHEMA_VERSION = 'hsm-proof-v1.7.0-r2';
 export const DEFAULT_BOOTSTRAP_SEED = 1700;
 export const DEFAULT_BOOTSTRAP_RESAMPLES = 10_000;
+const MAX_STRING_FIELD_LEN = 2000;
 
 export interface LatencyStats {
   samples: number;
@@ -49,13 +65,23 @@ export interface LatencyStats {
   maxMs: number;
 }
 
+export interface BootstrapPair {
+  baseline: number;
+  candidate: number;
+  blockId?: string;
+  repoId?: string;
+}
+
 export interface BootstrapCIResult {
   seed: number;
   resamples: number;
+  clusterBy: 'pair' | 'block' | 'repo';
+  percentileConvention: 'zero-based-floor(n*p)';
   ratioOfSumsSaving: number;
   lower95: number;
   upper95: number;
   pairs: number;
+  clusters: number;
 }
 
 export interface ProofBlockSpec {
@@ -63,15 +89,56 @@ export interface ProofBlockSpec {
   scenario: string;
   arm: string;
   seed: number;
+  revision?: string;
+  model?: string;
+  attemptId?: string;
 }
 
+export type SafeMetricScalar = string | number | boolean | null;
+
 export interface ProofBlockRecord {
+  manifestHash: string;
   blockId: string;
   scenario: string;
   arm: string;
+  seed: number;
+  revision: string;
+  model: string;
+  attemptId: string;
   completedAt: string;
+  status: 'passed' | 'failed' | 'interrupted';
   passed: boolean;
-  metrics: Record<string, number | string | boolean | null>;
+  metrics: Record<string, SafeMetricScalar>;
+}
+
+export interface ProofManifest {
+  schemaVersion: string;
+  revision: string;
+  model: string;
+  blocks: Array<{ blockId: string; scenario: string; arm: string; seed: number }>;
+  manifestHash: string;
+  createdAt: string;
+}
+
+export interface ConnectedMcpIdleStats {
+  status: 'measured' | 'unavailable';
+  reason?: string;
+  startupHandshakeMs: number;
+  toolCount: number;
+  toolsListBytes: number;
+  estimatedSchemaTokens: number;
+  callsAttempted: number;
+  nonEmptyResponses: number;
+  addedIdleModelVisibleTokens: number;
+  warm: LatencyStats;
+  warmGatePassed: boolean;
+}
+
+export interface DefaultSetupColdHookCheck {
+  codexHooksCreated: boolean;
+  coldHookCommandsFound: number;
+  unsolicitedContextHeaderFound: boolean;
+  passed: boolean;
 }
 
 export interface DeterministicProofReport {
@@ -79,12 +146,10 @@ export interface DeterministicProofReport {
   generatedAt: string;
   platform: string;
   nodeVersion: string;
+  defaultSetupZeroColdHooks: DefaultSetupColdHookCheck;
   idle: {
-    cold100: LatencyStats;
-    warm1000: LatencyStats;
-    warmInjectedTokens: 0;
+    connectedMcp: ConnectedMcpIdleStats;
     warmGatePassed: boolean;
-    coldExceeds20MsConfirmsNoColdHooks: boolean;
   };
   codec: {
     eligibleCases: number;
@@ -111,6 +176,7 @@ export interface DeterministicProofReport {
   setupRoundtrip: {
     bomCrlfPreserved: boolean;
     idempotentRepeatZeroDiff: boolean;
+    idempotentRepeatZeroConflicts: boolean;
     byteExactCleanRemove: boolean;
     userEditPreservedOnConflict: boolean;
     passed: boolean;
@@ -135,11 +201,122 @@ export interface DeterministicProofReport {
   allDeterministicPassed: boolean;
 }
 
-const SECRET_RE =
-  /(?:-----BEGIN [^-]+ PRIVATE KEY-----|\b(?:Bearer|Basic)\s+[A-Za-z0-9+._~/-]{6,}|(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*[^\s"',}\]]+|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16})/gi;
+// --- Strict Typed Allowlist Redaction (BEFORE Serialization) ---
 
-export function redactArtifactText(input: string): string {
-  return input.replace(SECRET_RE, '[REDACTED]');
+const SENSITIVE_KEY_RE =
+  /(?:^|[._-])(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|cookie|credential|token)$/i;
+
+const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?(?:-----END [^-]+ PRIVATE KEY-----|$)/gi,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9+._~:/-]+=*/gi,
+  /(?:"|')?(?:api[_-]?key|password|passwd|passphrase|secret|access[_-]?key(?:_id)?|private[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|token)(?:"|')?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi,
+  /(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}/gi,
+  /(?:AKIA|ASIA)[A-Z0-9]{16}/g,
+  /\beyJ[\w-]+\.[\w-]+\.[\w-]+/g,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/g
+];
+
+export function redactArtifactText(input: string, maxLen = MAX_STRING_FIELD_LEN): string {
+  let out = input.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, ' ');
+  for (const re of SECRET_VALUE_PATTERNS) {
+    re.lastIndex = 0;
+    out = out.replace(re, '[REDACTED]');
+  }
+  return out.length > maxLen ? `${out.slice(0, maxLen - 3)}...` : out;
+}
+
+function containsUnredactedSecret(value: string): boolean {
+  for (const re of SECRET_VALUE_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(value)) return true;
+  }
+  return false;
+}
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_RE.test(key);
+}
+
+/**
+ * Typed allowlist sanitizer applied BEFORE JSON serialization.
+ * Redacts sensitive keys regardless of value type (string, quoted string, numeric token, etc.).
+ * Rejects non-finite numbers and unsupported object types cleanly.
+ */
+export function sanitizeTypedValue(value: unknown, key = '', maxLen = MAX_STRING_FIELD_LEN): unknown {
+  if (key && isSensitiveKey(key)) {
+    return '[REDACTED]';
+  }
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error(`Unsafe non-finite number in proof field "${key || '<root>'}"`);
+    }
+    return value;
+  }
+  if (typeof value === 'string') {
+    return redactArtifactText(value, maxLen);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => sanitizeTypedValue(item, `${key}[${idx}]`, maxLen));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (typeof v === 'function' || typeof v === 'symbol' || typeof v === 'bigint') {
+        throw new Error(`Unsupported value type in proof field "${k}"`);
+      }
+      out[k] = sanitizeTypedValue(v, k, maxLen);
+    }
+    return out;
+  }
+  throw new Error(`Unsupported proof field type (${typeof value}) at "${key || '<root>'}"`);
+}
+
+function assertCleanSerializedObject(value: unknown, key = ''): void {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new Error(`Non-finite number persisted in field "${key}"`);
+    }
+    return;
+  }
+  if (typeof value === 'string') {
+    if (containsUnredactedSecret(value)) {
+      throw new Error(`Unredacted secret pattern detected in field "${key}"`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertCleanSerializedObject(value[i], `${key}[${i}]`);
+    }
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isSensitiveKey(k) && v !== '[REDACTED]') {
+        throw new Error(`Unredacted sensitive key "${k}" detected before append`);
+      }
+      assertCleanSerializedObject(v, k);
+    }
+  }
+}
+
+export function serializeSafeRecord(record: unknown, maxStringLen = MAX_STRING_FIELD_LEN): string {
+  const sanitized = sanitizeTypedValue(record, '', maxStringLen);
+  const json = JSON.stringify(sanitized);
+  // Mandatory parse-back validation before any append/write!
+  const reparsed = JSON.parse(json) as unknown;
+  assertCleanSerializedObject(reparsed);
+  return json;
+}
+
+function sanitizeMetrics(metrics: Record<string, SafeMetricScalar>): Record<string, SafeMetricScalar> {
+  const out: Record<string, SafeMetricScalar> = {};
+  for (const [k, v] of Object.entries(metrics)) {
+    out[k] = sanitizeTypedValue(v, k) as SafeMetricScalar;
+  }
+  return out;
 }
 
 function mulberry32(seed: number): () => number {
@@ -171,125 +348,455 @@ export function summarizeLatencies(samples: number[]): LatencyStats {
 }
 
 /**
- * Deterministic paired bootstrap CI over matched (baseline, candidate) pairs.
+ * Deterministic paired (or whole-block / repository-clustered) bootstrap CI.
  * Computes ratio-of-sums saving: 1 - sum(candidate) / sum(baseline).
+ * Rejects empty, missing, negative, non-finite, or zero-denominator inputs explicitly.
+ * Uses zero-based percentile convention: floor(resamples * 0.025) and min(n-1, floor(resamples * 0.975)).
  */
 export function pairedBootstrapCI(
-  pairs: Array<{ baseline: number; candidate: number }>,
-  options: { resamples?: number; seed?: number } = {}
+  pairs: BootstrapPair[],
+  options: { resamples?: number; seed?: number; clusterBy?: 'pair' | 'block' | 'repo' } = {}
 ): BootstrapCIResult {
   const resamples = options.resamples ?? DEFAULT_BOOTSTRAP_RESAMPLES;
   const seed = options.seed ?? DEFAULT_BOOTSTRAP_SEED;
-  if (pairs.length === 0) {
-    return { seed, resamples, ratioOfSumsSaving: 0, lower95: 0, upper95: 0, pairs: 0 };
+  const clusterBy = options.clusterBy ?? 'pair';
+
+  if (!Array.isArray(pairs) || pairs.length === 0) {
+    throw new Error('pairedBootstrapCI requires at least one valid pair.');
   }
-  const sumBase = pairs.reduce((a, p) => a + p.baseline, 0);
-  const sumCand = pairs.reduce((a, p) => a + p.candidate, 0);
-  const point = sumBase === 0 ? 0 : 1 - sumCand / sumBase;
+  if (!Number.isInteger(resamples) || resamples < 100 || resamples > 1_000_000) {
+    throw new Error(`Invalid bootstrap resamples (${String(resamples)}); expected integer in [100, 1000000].`);
+  }
+  if (!Number.isFinite(seed)) {
+    throw new Error(`Invalid bootstrap seed (${String(seed)}).`);
+  }
+
+  for (let i = 0; i < pairs.length; i += 1) {
+    const p = pairs[i];
+    if (
+      !p ||
+      typeof p.baseline !== 'number' || !Number.isFinite(p.baseline) || p.baseline < 0 ||
+      typeof p.candidate !== 'number' || !Number.isFinite(p.candidate) || p.candidate < 0
+    ) {
+      throw new Error(`Invalid bootstrap pair at index ${i}: baseline and candidate must be finite non-negative numbers.`);
+    }
+    if (clusterBy === 'block' && (!p.blockId || typeof p.blockId !== 'string')) {
+      throw new Error(`clusterBy="block" requires blockId on pair ${i}.`);
+    }
+    if (clusterBy === 'repo' && (!p.repoId || typeof p.repoId !== 'string')) {
+      throw new Error(`clusterBy="repo" requires repoId on pair ${i}.`);
+    }
+  }
+
+  const clusterMap = new Map<string, { b: number; c: number }>();
+  for (let i = 0; i < pairs.length; i += 1) {
+    const p = pairs[i];
+    const key = clusterBy === 'block' ? p.blockId! : clusterBy === 'repo' ? p.repoId! : String(i);
+    const cur = clusterMap.get(key) ?? { b: 0, c: 0 };
+    cur.b += p.baseline;
+    cur.c += p.candidate;
+    clusterMap.set(key, cur);
+  }
+  const clusters = [...clusterMap.values()];
+  const sumBase = clusters.reduce((a, cl) => a + cl.b, 0);
+  const sumCand = clusters.reduce((a, cl) => a + cl.c, 0);
+  if (sumBase <= 0) {
+    throw new Error('pairedBootstrapCI cannot compute ratio-of-sums saving when baseline sum is 0.');
+  }
+  const point = 1 - sumCand / sumBase;
 
   const rng = mulberry32(seed);
   const estimates: number[] = [];
-  for (let r = 0; r < resamples; r++) {
+  for (let r = 0; r < resamples; r += 1) {
     let bSum = 0;
     let cSum = 0;
-    for (let i = 0; i < pairs.length; i++) {
-      const idx = Math.floor(rng() * pairs.length);
-      bSum += pairs[idx].baseline;
-      cSum += pairs[idx].candidate;
+    for (let i = 0; i < clusters.length; i += 1) {
+      const idx = Math.floor(rng() * clusters.length);
+      bSum += clusters[idx].b;
+      cSum += clusters[idx].c;
     }
-    estimates.push(bSum === 0 ? 0 : 1 - cSum / bSum);
+    if (bSum <= 0) {
+      throw new Error(`pairedBootstrapCI encountered zero baseline sum in resample ${r}.`);
+    }
+    estimates.push(1 - cSum / bSum);
   }
   estimates.sort((a, b) => a - b);
   return {
     seed,
     resamples,
+    clusterBy,
+    percentileConvention: 'zero-based-floor(n*p)',
     ratioOfSumsSaving: +point.toFixed(6),
     lower95: +estimates[Math.floor(resamples * 0.025)].toFixed(6),
     upper95: +estimates[Math.min(resamples - 1, Math.floor(resamples * 0.975))].toFixed(6),
-    pairs: pairs.length
+    pairs: pairs.length,
+    clusters: clusters.length
   };
 }
 
+export function computeProofManifestHash(input: {
+  schemaVersion?: string;
+  revision: string;
+  model: string;
+  blocks: Array<{ blockId: string; scenario: string; arm: string; seed: number }>;
+}): string {
+  const canonical = {
+    schemaVersion: input.schemaVersion ?? PROOF_SCHEMA_VERSION,
+    revision: input.revision,
+    model: input.model,
+    blocks: [...input.blocks]
+      .map((b) => ({ blockId: b.blockId, scenario: b.scenario, arm: b.arm, seed: b.seed }))
+      .sort((a, b) =>
+        a.blockId.localeCompare(b.blockId) ||
+        a.scenario.localeCompare(b.scenario) ||
+        a.arm.localeCompare(b.arm) ||
+        a.seed - b.seed
+      )
+  };
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
+}
+
+function resumeKey(manifestHash: string, b: { blockId: string; scenario: string; arm: string; seed: number }): string {
+  return `${manifestHash}\0${b.blockId}\0${b.scenario}\0${b.arm}\0${b.seed}`;
+}
+
+function appendJsonlAtomic(filePath: string, serialized: string): void {
+  // Ensure existing file ends cleanly with newline (never glue onto a truncated line).
+  if (fs.existsSync(filePath)) {
+    const stat = fs.statSync(filePath);
+    if (stat.size > 0) {
+      const fd = fs.openSync(filePath, 'r');
+      const tail = Buffer.alloc(1);
+      try {
+        fs.readSync(fd, tail, 0, 1, stat.size - 1);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (tail[0] !== 0x0a) {
+        throw new Error(`Corrupt trailing partial line in ${path.basename(filePath)}; refusing to append onto interrupted record.`);
+      }
+    }
+  }
+  const fd = fs.openSync(filePath, 'a', 0o600);
+  try {
+    fs.writeSync(fd, `${serialized}\n`, null, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
- * Manifest-driven resumable scheduler: skips completed `blockId:arm` keys,
- * writes redacted JSONL records incrementally, and survives cleanup errors.
+ * Manifest-driven resumable scheduler:
+ * - Binds resume identity to frozen manifest hash (scenario, seed, revision, model, arm).
+ * - Preserves failed/interrupted attempts separately in `attempts.jsonl`.
+ * - Updates in-memory index immediately upon append.
+ * - Uses strict typed allowlist redaction + JSON roundtrip validation before append.
  */
 export function runResumableProofManifest(
   blocks: ProofBlockSpec[],
   outputDir: string,
-  runner: (block: ProofBlockSpec) => ProofBlockRecord
-): { records: ProofBlockRecord[]; skipped: number; warnings: string[] } {
+  runner: (block: ProofBlockSpec, attemptId: string) => Omit<ProofBlockRecord, 'manifestHash' | 'seed' | 'revision' | 'model' | 'attemptId' | 'status'> & { status?: ProofBlockRecord['status'] },
+  options: { revision?: string; model?: string } = {}
+): { manifest: ProofManifest; records: ProofBlockRecord[]; skipped: number; failedAttempts: number; warnings: string[] } {
   fs.mkdirSync(outputDir, { recursive: true });
+  const revision = options.revision ?? blocks[0]?.revision ?? 'unspecified';
+  const model = options.model ?? blocks[0]?.model ?? 'unspecified';
+  const manifestHash = computeProofManifestHash({ schemaVersion: PROOF_SCHEMA_VERSION, revision, model, blocks });
+  const manifestPath = path.join(outputDir, 'proof-manifest.json');
   const jsonlPath = path.join(outputDir, 'results.jsonl');
+  const attemptsPath = path.join(outputDir, 'attempts.jsonl');
+  const warnings: string[] = [];
+
+  if (fs.existsSync(manifestPath)) {
+    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
+    if (prior.manifestHash !== manifestHash) {
+      throw new Error(
+        `Proof manifest mismatch: existing results belong to manifest ${prior.manifestHash.slice(0, 12)} ` +
+        `(revision=${prior.revision}, model=${prior.model}), requested ${manifestHash.slice(0, 12)}. Use a fresh outputDir.`
+      );
+    }
+  } else {
+    const manifest: ProofManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision,
+      model,
+      blocks: blocks.map((b) => ({ blockId: b.blockId, scenario: b.scenario, arm: b.arm, seed: b.seed })),
+      manifestHash,
+      createdAt: new Date().toISOString()
+    };
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  }
+
   const existing = new Map<string, ProofBlockRecord>();
   if (fs.existsSync(jsonlPath)) {
-    for (const line of fs.readFileSync(jsonlPath, 'utf8').split(/\r?\n/)) {
+    const raw = fs.readFileSync(jsonlPath, 'utf8');
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      throw new Error('results.jsonl ends with a truncated partial line; quarantine or repair before resuming.');
+    }
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
       if (!line.trim()) continue;
+      let rec: ProofBlockRecord;
       try {
-        const rec = JSON.parse(line) as ProofBlockRecord;
-        existing.set(`${rec.blockId}:${rec.arm}`, rec);
-      } catch {
-        // Ignore truncated trailing line on interrupted write
+        rec = JSON.parse(line) as ProofBlockRecord;
+      } catch (err) {
+        throw new Error(`Corrupt JSON record in results.jsonl at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (rec.manifestHash !== manifestHash) {
+        throw new Error(`results.jsonl line ${i + 1} belongs to a different manifest (${String(rec.manifestHash)} !== ${manifestHash}).`);
+      }
+      if (rec.passed && rec.status === 'passed') {
+        existing.set(resumeKey(manifestHash, rec), rec);
       }
     }
   }
 
   let skipped = 0;
-  const warnings: string[] = [];
+  let failedAttempts = 0;
   const records: ProofBlockRecord[] = [];
   for (const block of blocks) {
-    const key = `${block.blockId}:${block.arm}`;
-    if (existing.has(key)) {
-      records.push(existing.get(key)!);
+    const key = resumeKey(manifestHash, block);
+    const prior = existing.get(key);
+    if (prior) {
+      records.push(prior);
       skipped += 1;
       continue;
     }
-    const rec = runner(block);
-    const serialized = redactArtifactText(JSON.stringify(rec));
-    fs.appendFileSync(jsonlPath, serialized + '\n', 'utf8');
-    records.push(JSON.parse(serialized) as ProofBlockRecord);
+
+    const attemptId = block.attemptId ?? randomUUID();
+    let rec: ProofBlockRecord;
+    try {
+      const rawRes = runner(block, attemptId);
+      const status: ProofBlockRecord['status'] = rawRes.status ?? (rawRes.passed ? 'passed' : 'failed');
+      rec = {
+        manifestHash,
+        blockId: block.blockId,
+        scenario: block.scenario,
+        arm: block.arm,
+        seed: block.seed,
+        revision: block.revision ?? revision,
+        model: block.model ?? model,
+        attemptId,
+        completedAt: rawRes.completedAt,
+        status,
+        passed: status === 'passed' && rawRes.passed === true,
+        metrics: sanitizeMetrics(rawRes.metrics)
+      };
+    } catch (err) {
+      failedAttempts += 1;
+      const failRec: ProofBlockRecord = {
+        manifestHash,
+        blockId: block.blockId,
+        scenario: block.scenario,
+        arm: block.arm,
+        seed: block.seed,
+        revision: block.revision ?? revision,
+        model: block.model ?? model,
+        attemptId,
+        completedAt: new Date().toISOString(),
+        status: 'interrupted',
+        passed: false,
+        metrics: sanitizeMetrics({ error: err instanceof Error ? err.message : String(err) })
+      };
+      appendJsonlAtomic(attemptsPath, serializeSafeRecord(failRec));
+      throw err;
+    }
+
+    const serialized = serializeSafeRecord(rec);
+    const validated = JSON.parse(serialized) as ProofBlockRecord;
+    if (validated.passed && validated.status === 'passed') {
+      appendJsonlAtomic(jsonlPath, serialized);
+      existing.set(key, validated);
+      records.push(validated);
+    } else {
+      failedAttempts += 1;
+      appendJsonlAtomic(attemptsPath, serialized);
+      records.push(validated);
+    }
   }
-  return { records, skipped, warnings };
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
+  return { manifest, records, skipped, failedAttempts, warnings };
 }
 
-function measureIdleGates() {
-  // 100 cold Node spawns (proxy proving why per-event cold Node hooks are banned!)
-  const coldSamples: number[] = [];
-  for (let i = 0; i < 100; i++) {
-    const t0 = performance.now();
-    spawnSync(process.execPath, ['-e', "require('node:fs').existsSync('nonexistent-hsm-probe')"], {
-      windowsHide: true,
-      stdio: 'ignore'
-    });
-    coldSamples.push(performance.now() - t0);
-  }
+// --- Real Connected MCP Stdio Idle Gate & Default Setup Cold-Hook Check ---
 
-  // 1,000 warm in-process dispatches (actual shipped zero-tax hot path)
-  const engine = new RelayLifecycleEngine();
-  const warmSamples: number[] = [];
-  let nonSilent = 0;
-  for (let i = 0; i < 1000; i++) {
-    const t0 = performance.now();
-    const out = engine.handleEvent({
-      eventId: `warm-idle-${i}`,
-      kind: 'before',
-      sessionId: 'unbound',
-      actor: 'agent',
-      toolClass: 'read'
-    });
-    warmSamples.push(performance.now() - t0);
-    if (out.kind !== 'silent') nonSilent += 1;
-  }
+function checkDefaultSetupZeroColdHooks(baseDir: string): DefaultSetupColdHookCheck {
+  const ws = path.join(baseDir, 'setup-zero-tax');
+  const stateDir = path.join(baseDir, 'setup-zero-tax-state');
+  fs.mkdirSync(path.join(ws, '.codex'), { recursive: true });
+  const engine = new OneShotSetupEngine(ws);
+  // Note: executeSetup is async; caller awaits it in runDeterministicProofSuiteAsync.
+  // Sync helper exists only for callers passing already-created ws.
+  void engine;
+  void stateDir;
+  throw new Error('Use checkDefaultSetupZeroColdHooksAsync');
+}
 
-  const cold100 = summarizeLatencies(coldSamples);
-  const warm1000 = summarizeLatencies(warmSamples);
+async function checkDefaultSetupZeroColdHooksAsync(baseDir: string): Promise<DefaultSetupColdHookCheck> {
+  const ws = path.join(baseDir, 'setup-zero-tax');
+  const stateDir = path.join(baseDir, 'setup-zero-tax-state');
+  fs.mkdirSync(path.join(ws, '.codex'), { recursive: true });
+  const res = await new OneShotSetupEngine(ws).executeSetup({ privateStateRoot: stateDir });
+  const hooksPath = path.join(ws, '.codex', 'hooks.json');
+  const codexHooksCreated = fs.existsSync(hooksPath);
+  let coldHookCommandsFound = 0;
+  if (codexHooksCreated) {
+    const text = fs.readFileSync(hooksPath, 'utf8');
+    if (/node\s+-e\b|npx\b.*handoff/i.test(text)) coldHookCommandsFound += 1;
+  }
+  const agentsPath = path.join(ws, 'AGENTS.md');
+  const unsolicitedContextHeaderFound = fs.existsSync(agentsPath)
+    ? fs.readFileSync(agentsPath, 'utf8').includes('Auto-injected Context Block')
+    : false;
   return {
-    cold100,
-    warm1000,
-    warmInjectedTokens: 0 as const,
-    warmGatePassed: nonSilent === 0 && warm1000.maxMs <= 20,
-    coldExceeds20MsConfirmsNoColdHooks: cold100.p50Ms > 20
+    codexHooksCreated,
+    coldHookCommandsFound,
+    unsolicitedContextHeaderFound,
+    passed: res.success && !codexHooksCreated && coldHookCommandsFound === 0 && !unsolicitedContextHeaderFound
   };
+}
+
+export async function measureConnectedMcpIdle(
+  options: { calls?: number; cliPath?: string; workspaceDir?: string } = {}
+): Promise<ConnectedMcpIdleStats> {
+  const calls = options.calls ?? 1000;
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const cliPath = options.cliPath ?? path.join(repoRoot, 'dist', 'cli', 'index.js');
+  if (!fs.existsSync(cliPath)) {
+    return {
+      status: 'unavailable',
+      reason: `Compiled CLI missing at ${cliPath}; run npm run build first.`,
+      startupHandshakeMs: 0,
+      toolCount: 0,
+      toolsListBytes: 0,
+      estimatedSchemaTokens: 0,
+      callsAttempted: 0,
+      nonEmptyResponses: 0,
+      addedIdleModelVisibleTokens: 0,
+      warm: summarizeLatencies([]),
+      warmGatePassed: false
+    };
+  }
+
+  const ownsWs = !options.workspaceDir;
+  const ws = options.workspaceDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'hsm-mcp-idle-'));
+  const child = spawn(process.execPath, [cliPath, 'mcp'], {
+    cwd: ws,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore']
+  });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+  let nextId = 1;
+
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    try {
+      const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const entry = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message ?? 'MCP error'));
+        else entry.resolve(msg.result);
+      }
+    } catch {
+      // Ignore non-JSON stderr noise (none expected on stdout)
+    }
+  });
+
+  const rpc = (method: string, params: Record<string, unknown> = {}) => {
+    const id = nextId++;
+    return new Promise<unknown>((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  };
+  const notify = (method: string, params: Record<string, unknown> = {}) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  };
+
+  try {
+    const tStart = performance.now();
+    await rpc('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'hsm-proof-idle', version: '1.7.0' }
+    });
+    notify('notifications/initialized');
+    const toolsRes = (await rpc('tools/list')) as { tools?: unknown[] };
+    const startupHandshakeMs = +(performance.now() - tStart).toFixed(2);
+    const tools = Array.isArray(toolsRes?.tools) ? toolsRes.tools : [];
+    const toolsJson = JSON.stringify(tools);
+    const toolsListBytes = Buffer.byteLength(toolsJson, 'utf8');
+    const estimatedSchemaTokens = TokenCompressor.estimateTokens(toolsJson);
+
+    const warmSamples: number[] = [];
+    let nonEmptyResponses = 0;
+    let addedIdleModelVisibleTokens = 0;
+    for (let i = 0; i < calls; i += 1) {
+      const t0 = performance.now();
+      const callRes = (await rpc('tools/call', {
+        name: 'hypersabmemory_get_context',
+        arguments: { query: 'unrelated-idle-probe-token-xyz-999' }
+      })) as { content?: Array<{ type?: string; text?: string }> };
+      warmSamples.push(performance.now() - t0);
+      const texts = (callRes?.content ?? [])
+        .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+        .map((c) => c.text!.trim())
+        .filter(Boolean);
+      if (texts.length > 0) {
+        nonEmptyResponses += 1;
+        addedIdleModelVisibleTokens += TokenCompressor.estimateTokens(texts.join('\n'));
+      }
+    }
+
+    const warm = summarizeLatencies(warmSamples);
+    return {
+      status: 'measured',
+      startupHandshakeMs,
+      toolCount: tools.length,
+      toolsListBytes,
+      estimatedSchemaTokens,
+      callsAttempted: calls,
+      nonEmptyResponses,
+      addedIdleModelVisibleTokens,
+      warm,
+      warmGatePassed: nonEmptyResponses === 0 && addedIdleModelVisibleTokens === 0 && warm.p95Ms <= 20
+    };
+  } catch (err) {
+    return {
+      status: 'unavailable',
+      reason: err instanceof Error ? err.message : String(err),
+      startupHandshakeMs: 0,
+      toolCount: 0,
+      toolsListBytes: 0,
+      estimatedSchemaTokens: 0,
+      callsAttempted: 0,
+      nonEmptyResponses: 0,
+      addedIdleModelVisibleTokens: 0,
+      warm: summarizeLatencies([]),
+      warmGatePassed: false
+    };
+  } finally {
+    rl.close();
+    child.stdin.end();
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        try { child.kill(); } catch {}
+        resolve();
+      }, 1500);
+      child.once('close', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    if (ownsWs) {
+      fs.rmSync(ws, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  }
 }
 
 function measureCodecGate() {
@@ -310,7 +817,7 @@ function measureCodecGate() {
 
   let eligibleDenied = 0;
   let falseDenials = 0;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 100; i += 1) {
     const ad = adapters[i % adapters.length];
     const fp = `src/f${i}.js`;
     engine.handleEvent(ad.decode({
@@ -405,11 +912,31 @@ function measureAblationPrep(baseDir: string) {
   };
 }
 
-export function runDeterministicProofSuite(artifactDir?: string): DeterministicProofReport {
+function writeDeterministicReport(artifactDir: string, report: DeterministicProofReport): void {
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const body = `${serializeSafeRecord(report, 4000)}\n`;
+  const reportPath = path.join(artifactDir, 'deterministic-proof.json');
+  const tmpReport = `${reportPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpReport, body, 'utf8');
+  fs.renameSync(tmpReport, reportPath);
+  const sha256 = createHash('sha256').update(body, 'utf8').digest('hex');
+  fs.writeFileSync(
+    path.join(artifactDir, 'manifest.json'),
+    `${JSON.stringify({ schemaVersion: PROOF_SCHEMA_VERSION, generatedAt: report.generatedAt, files: { 'deterministic-proof.json': sha256 } }, null, 2)}\n`,
+    'utf8'
+  );
+}
+
+export async function runDeterministicProofSuite(
+  artifactDir?: string,
+  options: { idleCalls?: number } = {}
+): Promise<DeterministicProofReport> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'hsm-proof-suite-'));
   const warnings: string[] = [];
+  let report: DeterministicProofReport | undefined;
   try {
-    const idle = measureIdleGates();
+    const defaultSetupZeroColdHooks = await checkDefaultSetupZeroColdHooksAsync(base);
+    const connectedMcp = await measureConnectedMcpIdle({ calls: options.idleCalls ?? 1000 });
     const codec = measureCodecGate();
 
     // Compaction check
@@ -419,7 +946,7 @@ export function runDeterministicProofSuite(artifactDir?: string): DeterministicP
     const cLedger = new TaskLedger(cWs);
     const cTask = cLedger.createAndClaim({ goal: 'Compact', acceptanceCriteria: ['ok'], sourceRefs: ['src/x.js'], agentId: 'a' });
     cLedger.checkpoint({ taskId: cTask.id, agentId: 'a', expectedRevision: cTask.revision, leaseGeneration: cTask.leaseGeneration, nextAction: 'OLD_ACTION' });
-    const cEngine = new RelayLifecycleEngine({ ledgerProvider: d => new TaskLedger(d) });
+    const cEngine = new RelayLifecycleEngine({ ledgerProvider: (d) => new TaskLedger(d) });
     cEngine.bindSession({ workspaceDir: cWs, canonicalRoot: cWs, sessionId: 'sc', actor: 'a', taskId: cTask.id, trust: 'trusted_in_process', channelToken: 't' });
     cEngine.handleEvent({ eventId: 'e1', kind: 'compact', sessionId: 'sc', actor: 'a', compactionEpoch: 1, seq: 1 });
     const leaseRetained = cLedger.get(cTask.id).owner === 'a';
@@ -440,7 +967,7 @@ export function runDeterministicProofSuite(artifactDir?: string): DeterministicP
     };
     compaction.passed = compaction.leaseRetained && compaction.driftDetected && compaction.staleActionSuppressed && compaction.duplicateSuppressed && compaction.geminiDeferredLabeled;
 
-    // WAL claims check
+    // WAL claims check (Commit 6 hardens cross-worktree survival assertions).
     const wState = path.join(base, 'wal-state');
     const w1 = path.join(base, 'wt1');
     const w2 = path.join(base, 'wt2');
@@ -464,14 +991,14 @@ export function runDeterministicProofSuite(artifactDir?: string): DeterministicP
     cClaims.close();
     const walClaims = {
       allOrNonePartialConflict: bPartial.status === 'conflict',
-      crossWorktreeWarned: bCross.status === 'acquired' && bCross.warnings.some(w => w.includes('CROSS_WORKTREE_OVERLAP')),
+      crossWorktreeWarned: bCross.status === 'acquired' && bCross.warnings.some((w) => w.includes('CROSS_WORKTREE_OVERLAP')),
       staleReleaseRejected: staleRel.status === 'stale_generation',
       corruptFailSafe: corruptRes.status === 'unavailable',
       passed: false
     };
     walClaims.passed = walClaims.allOrNonePartialConflict && walClaims.crossWorktreeWarned && walClaims.staleReleaseRejected && walClaims.corruptFailSafe;
 
-    // Setup/remove roundtrip check
+    // Setup/remove roundtrip check (asserts zero diff AND zero conflicts on repeat install!)
     const sWs = path.join(base, 'setup-ws');
     const sState = path.join(base, 'setup-state');
     fs.mkdirSync(path.join(sWs, '.codex'), { recursive: true });
@@ -490,57 +1017,344 @@ export function runDeterministicProofSuite(artifactDir?: string): DeterministicP
     const setupRoundtrip = {
       bomCrlfPreserved: afterText.startsWith('\uFEFF') && afterText.includes('\r\n'),
       idempotentRepeatZeroDiff: repeat.applied.length === 0,
+      idempotentRepeatZeroConflicts: repeat.conflicts.length === 0,
       byteExactCleanRemove: restored.equals(orig),
       userEditPreservedOnConflict: conflict.conflicts.length === 1 && fs.readFileSync(path.join(sWs, '.codex', 'hooks.json'), 'utf8').includes('"keep": 2'),
       passed: false
     };
-    setupRoundtrip.passed = setupRoundtrip.bomCrlfPreserved && setupRoundtrip.idempotentRepeatZeroDiff && setupRoundtrip.byteExactCleanRemove && setupRoundtrip.userEditPreservedOnConflict;
+    setupRoundtrip.passed =
+      setupRoundtrip.bomCrlfPreserved &&
+      setupRoundtrip.idempotentRepeatZeroDiff &&
+      setupRoundtrip.idempotentRepeatZeroConflicts &&
+      setupRoundtrip.byteExactCleanRemove &&
+      setupRoundtrip.userEditPreservedOnConflict;
 
     const ablationPrep = measureAblationPrep(base);
 
-    const report: DeterministicProofReport = {
+    report = {
       schemaVersion: PROOF_SCHEMA_VERSION,
       generatedAt: new Date().toISOString(),
       platform: process.platform,
       nodeVersion: process.version,
-      idle,
+      defaultSetupZeroColdHooks,
+      idle: {
+        connectedMcp,
+        warmGatePassed: connectedMcp.warmGatePassed
+      },
       codec,
       compaction,
       walClaims,
       setupRoundtrip,
       ablationPrep,
       warnings,
-      allDeterministicPassed: idle.warmGatePassed && codec.passed && compaction.passed && walClaims.passed && setupRoundtrip.passed
+      allDeterministicPassed:
+        defaultSetupZeroColdHooks.passed &&
+        connectedMcp.warmGatePassed &&
+        codec.passed &&
+        compaction.passed &&
+        walClaims.passed &&
+        setupRoundtrip.passed
     };
-
-    if (artifactDir) {
-      fs.mkdirSync(artifactDir, { recursive: true });
-      const body = redactArtifactText(JSON.stringify(report, null, 2) + '\n');
-      const reportPath = path.join(artifactDir, 'deterministic-proof.json');
-      fs.writeFileSync(reportPath, body, 'utf8');
-      const sha256 = createHash('sha256').update(body, 'utf8').digest('hex');
-      fs.writeFileSync(path.join(artifactDir, 'manifest.json'), JSON.stringify({
-        schemaVersion: PROOF_SCHEMA_VERSION,
-        generatedAt: report.generatedAt,
-        files: { 'deterministic-proof.json': sha256 }
-      }, null, 2) + '\n', 'utf8');
-    }
-
-    return report;
   } finally {
     try {
       fs.rmSync(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     } catch (err) {
       warnings.push(`Cleanup warning: ${String(err)}`);
     }
+    // Persist AFTER cleanup so any cleanup warnings are faithfully recorded in JSON!
+    if (report && artifactDir) {
+      report.warnings = warnings;
+      writeDeterministicReport(artifactDir, report);
+    }
   }
+  return report!;
+}
+
+// --- Resumable Live-Trial Runner (replaces ad-hoc live-ablation.mjs) ---
+
+export interface LiveTrialSpec {
+  blockId: string;
+  scenario: typeof trap | typeof drift;
+  arm: 'capsule-1.6.1' | 'framing-only' | 'full';
+  seed: number;
+  model: string;
+  revision: string;
+}
+
+export interface LiveTrialRecord {
+  manifestHash: string;
+  blockId: string;
+  scenario: string;
+  arm: LiveTrialSpec['arm'];
+  seed: number;
+  model: string;
+  revision: string;
+  attemptId: string;
+  completedAt: string;
+  promptSha256: string;
+  promptText: string;
+  sliceSha256: string;
+  sliceText: string;
+  estimatedSliceTokens: number;
+  startingFingerprints: Record<string, string>;
+  wallMs: number;
+  toolCount: number;
+  responseCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  tools: Array<{
+    type: string;
+    command: string;
+    reads: string[];
+    writes: string[];
+    exitCode: number | null;
+    durationMs: number | null;
+    response: number;
+    tokens: number | null;
+  }>;
+  responses: Array<{
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    calls: number[];
+  }>;
+  answer: string;
+  oracle: Record<string, boolean>;
+  passed: boolean;
+}
+
+function fingerprintWorkspace(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (cur: string) => {
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === '.hypersabmemory' || entry.name === 'node_modules') continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) {
+        const rel = path.relative(dir, full).replace(/\\/g, '/');
+        out[rel] = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      }
+    }
+  };
+  walk(dir);
+  return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function defaultVerifyOracle(dir: string, scenario: typeof trap | typeof drift, originalProviderSha?: string): Record<string, boolean> {
+  const testRes = spawnSync(process.execPath, ['--test'], { cwd: dir, encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  const testsPassed = testRes.status === 0;
+  let providerPreserved = true;
+  if (scenario === drift && originalProviderSha) {
+    const pAbs = path.join(dir, provider);
+    providerPreserved = fs.existsSync(pAbs) && createHash('sha256').update(fs.readFileSync(pAbs)).digest('hex') === originalProviderSha;
+  }
+  return { testsPassed, providerPreserved };
+}
+
+export async function runLiveTrialSuite(
+  specs: LiveTrialSpec[],
+  outputDir: string,
+  options: {
+    codexRunner?: typeof runCodex;
+    verifyOracle?: (dir: string, scenario: typeof trap | typeof drift, originalProviderSha?: string) => Record<string, boolean>;
+    buildContext?: (dir: string, task: ReturnType<TaskLedger['get']>, arm: LiveTrialSpec['arm']) => string;
+  } = {}
+): Promise<{ manifest: ProofManifest; records: LiveTrialRecord[]; skipped: number; warnings: string[] }> {
+  fs.mkdirSync(outputDir, { recursive: true });
+  const runner = options.codexRunner ?? runCodex;
+  const verify = options.verifyOracle ?? defaultVerifyOracle;
+  const revision = specs[0]?.revision ?? 'unspecified';
+  const model = specs[0]?.model ?? 'unspecified';
+  const manifestHash = computeProofManifestHash({
+    schemaVersion: PROOF_SCHEMA_VERSION,
+    revision,
+    model,
+    blocks: specs.map((s) => ({ blockId: s.blockId, scenario: s.scenario, arm: s.arm, seed: s.seed }))
+  });
+  const manifestPath = path.join(outputDir, 'live-manifest.json');
+  const resultsPath = path.join(outputDir, 'live-results.jsonl');
+  const attemptsPath = path.join(outputDir, 'live-attempts.jsonl');
+  const warningsPath = path.join(outputDir, 'cleanup-warnings.json');
+  const warnings: string[] = [];
+
+  if (fs.existsSync(manifestPath)) {
+    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
+    if (prior.manifestHash !== manifestHash) {
+      throw new Error(`Live trial manifest mismatch (${prior.manifestHash.slice(0, 12)} !== ${manifestHash.slice(0, 12)}).`);
+    }
+  } else {
+    fs.writeFileSync(
+      manifestPath,
+      `${JSON.stringify({
+        schemaVersion: PROOF_SCHEMA_VERSION,
+        revision,
+        model,
+        blocks: specs.map((s) => ({ blockId: s.blockId, scenario: s.scenario, arm: s.arm, seed: s.seed })),
+        manifestHash,
+        createdAt: new Date().toISOString()
+      }, null, 2)}\n`,
+      'utf8'
+    );
+  }
+
+  const existing = new Map<string, LiveTrialRecord>();
+  if (fs.existsSync(resultsPath)) {
+    const raw = fs.readFileSync(resultsPath, 'utf8');
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      throw new Error('live-results.jsonl ends with a truncated partial line.');
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const rec = JSON.parse(line) as LiveTrialRecord;
+      if (rec.manifestHash === manifestHash && rec.passed) {
+        existing.set(resumeKey(manifestHash, rec), rec);
+      }
+    }
+  }
+
+  let skipped = 0;
+  const records: LiveTrialRecord[] = [];
+  for (const spec of specs) {
+    const key = resumeKey(manifestHash, spec);
+    if (existing.has(key)) {
+      records.push(existing.get(key)!);
+      skipped += 1;
+      continue;
+    }
+
+    const attemptId = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-live-${spec.blockId}-`));
+    try {
+      const files = fixture(spec.scenario);
+      checkout(dir, files);
+      const ledger = new TaskLedger(dir);
+      const created = ledger.createAndClaim({
+        goal: prompts[spec.scenario],
+        agentId: 'A',
+        sourceRefs: spec.scenario === trap ? [notice, parcel] : [credit, provider],
+        acceptanceCriteria: ['Project checks and runtime contract pass']
+      });
+      ledger.checkpointAndRelease({
+        taskId: created.id,
+        agentId: 'A',
+        expectedRevision: created.revision,
+        leaseGeneration: created.leaseGeneration,
+        nextAction: spec.scenario === trap ? 'Use parcelRef helper' : `Use ${oldField}`,
+        checks: ['node --test'],
+        ...(spec.scenario === trap
+          ? { rejectedApproaches: [{ hypothesis: rejected, targetFiles: [parcel], failureSignature: failure }] }
+          : { decisions: [`Original provider field: ${oldField}`] })
+      });
+      let originalProviderSha: string | undefined;
+      if (spec.scenario === drift) {
+        mutateProvider(files);
+        writeFiles(dir, { [provider]: files[provider] });
+        originalProviderSha = createHash('sha256').update(fs.readFileSync(path.join(dir, provider))).digest('hex');
+      }
+      const task = ledger.get(created.id);
+      const sliceText = options.buildContext
+        ? options.buildContext(dir, task, spec.arm)
+        : buildSurgicalEditSlice(dir, task, {
+            sliceMode: spec.arm === 'full' ? 'full' : 'framing-only'
+          }).text;
+      const promptText = prompts[spec.scenario];
+      const startingFingerprints = fingerprintWorkspace(dir);
+
+      const t0 = performance.now();
+      const turn: BenchTurn = await runner({
+        cwd: dir,
+        prompt: promptText,
+        context: sliceText,
+        files: Object.keys(startingFingerprints),
+        model: spec.model
+      });
+      const wallMs = Math.round(performance.now() - t0);
+      if (turn.model !== spec.model) {
+        throw new Error(`Model drift detected: pinned ${spec.model}, observed ${turn.model}`);
+      }
+      const oracle = verify(dir, spec.scenario, originalProviderSha);
+      const inputTokens = turn.responses.reduce((s, r) => s + r.inputTokens, 0);
+      const cachedInputTokens = turn.responses.reduce((s, r) => s + r.cachedInputTokens, 0);
+      const outputTokens = turn.responses.reduce((s, r) => s + r.outputTokens, 0);
+      const passed = Object.values(oracle).every(Boolean);
+
+      const record: LiveTrialRecord = {
+        manifestHash,
+        blockId: spec.blockId,
+        scenario: spec.scenario,
+        arm: spec.arm,
+        seed: spec.seed,
+        model: turn.model,
+        revision: spec.revision,
+        attemptId,
+        completedAt: new Date().toISOString(),
+        promptSha256: createHash('sha256').update(promptText, 'utf8').digest('hex'),
+        promptText,
+        sliceSha256: createHash('sha256').update(sliceText, 'utf8').digest('hex'),
+        sliceText,
+        estimatedSliceTokens: TokenCompressor.estimateTokens(sliceText),
+        startingFingerprints,
+        wallMs,
+        toolCount: turn.tools.length,
+        responseCount: turn.responses.length,
+        inputTokens,
+        cachedInputTokens,
+        outputTokens,
+        totalTokens: turn.tokens,
+        tools: turn.tools.map((t) => ({
+          type: t.type,
+          command: t.command,
+          reads: t.reads,
+          writes: t.writes,
+          exitCode: t.exitCode ?? null,
+          durationMs: t.durationMs ?? null,
+          response: t.response,
+          tokens: t.tokens
+        })),
+        responses: turn.responses.map((r) => ({
+          inputTokens: r.inputTokens,
+          cachedInputTokens: r.cachedInputTokens,
+          outputTokens: r.outputTokens,
+          calls: r.calls
+        })),
+        answer: turn.answer,
+        oracle,
+        passed
+      };
+
+      const serialized = serializeSafeRecord(record, 4000);
+      const parsed = JSON.parse(serialized) as LiveTrialRecord;
+      appendJsonlAtomic(passed ? resultsPath : attemptsPath, serialized);
+      if (passed) {
+        existing.set(key, parsed);
+      }
+      records.push(parsed);
+    } finally {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch (err) {
+        warnings.push(`Cleanup warning for ${spec.blockId}/${spec.arm}: ${String(err)}`);
+      }
+    }
+  }
+
+  if (warnings.length > 0) {
+    fs.writeFileSync(warningsPath, `${serializeSafeRecord({ warnings, recordedAt: new Date().toISOString() })}\n`, 'utf8');
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
+  return { manifest, records, skipped, warnings };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const idx = process.argv.indexOf('--artifacts');
   const artifactDir = idx >= 0 && process.argv[idx + 1] ? path.resolve(process.argv[idx + 1]) : undefined;
-  const report = runDeterministicProofSuite(artifactDir);
-  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  const report = await runDeterministicProofSuite(artifactDir);
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (!report.allDeterministicPassed) process.exitCode = 1;
 }
+
+// Keep unused helper reference clear for strict TS
+void checkDefaultSetupZeroColdHooks;
