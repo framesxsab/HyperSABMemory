@@ -458,3 +458,405 @@ export function collectImplementationEvidence(
   evidenceResultCache.set(cacheKey, result);
   return cloneEvidence(result);
 }
+
+// --- Phase 1: Opt-in Surgical Edit Slice static AST resolution (ESM + static CJS) ---
+
+export const SURGICAL_SLICE_LIMITS = {
+  maxCandidatePaths: 64,
+  maxParsedFiles: 20,
+  maxFileBytes: 256 * 1024,
+  maxTotalBytes: 1024 * 1024,
+  maxImportDepth: 2,
+  deadlineMs: 150
+} as const;
+
+export const SURGICAL_RESOLVER_VERSION = 'hsm-ast-slice-v1';
+
+export type SurgicalEdgeKind =
+  | 'import'
+  | 'reexport'
+  | 'call'
+  | 'return_field_access'
+  | 'test_entry'
+  | 'assertion';
+
+export interface SurgicalEdge {
+  kind: SurgicalEdgeKind;
+  symbol: string;
+  fromPath: string;
+  fromSha256: string;
+  fromStartLine: number;
+  fromEndLine: number;
+  toPath: string;
+  toSha256: string;
+  toStartLine: number;
+  toEndLine: number;
+  snippet: string;
+  resolverVersion: string;
+  execution?: 'unverified';
+}
+
+export interface SurgicalUnresolved {
+  path: string;
+  line: number;
+  specifier: string;
+  reason: 'dynamic_require' | 'ambiguous_extension' | 'computed_export' | 'shadowed_or_reassigned' | 'missing_target' | 'budget_exceeded';
+}
+
+export interface SurgicalSymbolExport {
+  name: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  reexportFrom?: { specifier: string; symbol: string; line: number };
+}
+
+export interface SurgicalModuleImport {
+  localName: string;
+  importedName: string;
+  specifier: string;
+  line: number;
+  endLine: number;
+  kind: 'esm_named' | 'esm_reexport' | 'cjs_destructured' | 'cjs_prop' | 'cjs_inline';
+}
+
+export interface ParsedModuleSummary {
+  path: string;
+  sha256: string;
+  ast: ts.SourceFile;
+  exports: SurgicalSymbolExport[];
+  imports: SurgicalModuleImport[];
+  calls: Array<{ callee: string; property?: string; line: number; endLine: number; snippet: string }>;
+  returnFields: Array<{ object: string; field: string; line: number; snippet: string }>;
+  assertions: Array<{ name: string; callees: string[]; line: number; endLine: number; snippet: string }>;
+  unresolved: SurgicalUnresolved[];
+}
+
+function lineRange(ast: ts.SourceFile, node: ts.Node): { startLine: number; endLine: number } {
+  const start = node.getStart(ast);
+  const end = Math.max(start, node.end - 1);
+  return {
+    startLine: ast.getLineAndCharacterOfPosition(start).line + 1,
+    endLine: ast.getLineAndCharacterOfPosition(end).line + 1
+  };
+}
+
+function safeSnippet(ast: ts.SourceFile, node: ts.Node, maxLen = 140): string {
+  const raw = node.getText(ast).replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return raw.length > maxLen ? `${raw.slice(0, maxLen - 3)}...` : raw;
+}
+
+function isRelativeSpecifier(spec: string): boolean {
+  return spec.startsWith('./') || spec.startsWith('../') || spec === '.' || spec === '..';
+}
+
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isStaticRequireCall(node: ts.Node): string | 'dynamic' | null {
+  if (!ts.isCallExpression(node)) return null;
+  if (!ts.isIdentifier(node.expression) || node.expression.text !== 'require') return null;
+  if (node.arguments.length !== 1) return 'dynamic';
+  const arg = unwrapExpr(node.arguments[0]);
+  if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+    return arg.text;
+  }
+  return 'dynamic';
+}
+
+export function resolveRelativeModulePath(
+  fromFile: string,
+  specifier: string,
+  availablePaths: ReadonlySet<string>
+): { resolved: string } | { unresolved: 'ambiguous_extension' | 'missing_target' } {
+  if (!isRelativeSpecifier(specifier)) return { unresolved: 'missing_target' };
+  const fromDir = path.posix.dirname(fromFile);
+  const base = path.posix.normalize(path.posix.join(fromDir, specifier)).replace(/^\.\//, '');
+
+  const exactCandidates: string[] = [];
+  if (/\.[cm]?[jt]sx?$/i.test(base) && availablePaths.has(base)) {
+    return { resolved: base };
+  }
+  const exts = ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'];
+  for (const ext of exts) {
+    const candidate = base + ext;
+    if (availablePaths.has(candidate)) exactCandidates.push(candidate);
+  }
+  if (exactCandidates.length > 1) return { unresolved: 'ambiguous_extension' };
+  if (exactCandidates.length === 1) return { resolved: exactCandidates[0] };
+
+  const indexCandidates: string[] = [];
+  for (const ext of exts) {
+    const candidate = path.posix.join(base, `index${ext}`);
+    if (availablePaths.has(candidate)) indexCandidates.push(candidate);
+  }
+  if (indexCandidates.length > 1) return { unresolved: 'ambiguous_extension' };
+  if (indexCandidates.length === 1) return { resolved: indexCandidates[0] };
+
+  return { unresolved: 'missing_target' };
+}
+
+/**
+ * Reuses the cached TypeScript parser to extract static ESM + CommonJS exports,
+ * imports, calls, return-field accesses, and test assertion spans without creating
+ * a new parser or executing any workspace code.
+ */
+export function parseModuleForSurgicalSlice(
+  sourcePath: string,
+  content: string,
+  sha256: string,
+  diagnostics?: ImplementationEvidenceDiagnostics
+): ParsedModuleSummary {
+  const ast = getUnboundAst(sourcePath, content, sha256, diagnostics);
+  const exports: SurgicalSymbolExport[] = [];
+  const imports: SurgicalModuleImport[] = [];
+  const calls: ParsedModuleSummary['calls'] = [];
+  const returnFields: ParsedModuleSummary['returnFields'] = [];
+  const assertions: ParsedModuleSummary['assertions'] = [];
+  const unresolved: SurgicalUnresolved[] = [];
+  const localBindingCounts = new Map<string, number>();
+
+  const trackLocal = (name: string) => {
+    localBindingCounts.set(name, (localBindingCounts.get(name) ?? 0) + 1);
+  };
+
+  for (const stmt of ast.statements) {
+    // ESM named imports
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      const clause = stmt.importClause;
+      const range = lineRange(ast, stmt);
+      if (clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const importedName = (el.propertyName ?? el.name).text;
+          const localName = el.name.text;
+          trackLocal(localName);
+          imports.push({ localName, importedName, specifier: spec, line: range.startLine, endLine: range.endLine, kind: 'esm_named' });
+        }
+      }
+      continue;
+    }
+
+    // ESM re-export: export { a, b as c } from './x'
+    if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      const range = lineRange(ast, stmt);
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          if (el.isTypeOnly) continue;
+          const importedName = (el.propertyName ?? el.name).text;
+          const exportedName = el.name.text;
+          imports.push({ localName: exportedName, importedName, specifier: spec, line: range.startLine, endLine: range.endLine, kind: 'esm_reexport' });
+          exports.push({ name: exportedName, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, stmt), reexportFrom: { specifier: spec, symbol: importedName, line: range.startLine } });
+        }
+      }
+      continue;
+    }
+
+    // ESM exported function / class / const
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && ts.getModifiers(stmt)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      const range = lineRange(ast, stmt);
+      exports.push({ name: stmt.name.text, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, stmt) });
+    } else if (ts.isClassDeclaration(stmt) && stmt.name && ts.getModifiers(stmt)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      const range = lineRange(ast, stmt);
+      exports.push({ name: stmt.name.text, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, stmt) });
+    } else if (ts.isVariableStatement(stmt)) {
+      const isExported = Boolean(ts.getModifiers(stmt)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword));
+      for (const decl of stmt.declarationList.declarations) {
+        if (isExported && ts.isIdentifier(decl.name)) {
+          const range = lineRange(ast, stmt);
+          exports.push({ name: decl.name.text, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, decl) });
+        }
+        if (!decl.initializer) continue;
+        const init = unwrapExpr(decl.initializer);
+        const range = lineRange(ast, decl);
+        // CJS destructured require: const { a, b: c } = require('./x')
+        const reqDirect = isStaticRequireCall(init);
+        if (reqDirect === 'dynamic') {
+          unresolved.push({ path: sourcePath, line: range.startLine, specifier: '<dynamic>', reason: 'dynamic_require' });
+        } else if (typeof reqDirect === 'string') {
+          if (ts.isObjectBindingPattern(decl.name)) {
+            for (const el of decl.name.elements) {
+              if (el.dotDotDotToken || !ts.isIdentifier(el.name)) continue;
+              const importedName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+              const localName = el.name.text;
+              trackLocal(localName);
+              imports.push({ localName, importedName, specifier: reqDirect, line: range.startLine, endLine: range.endLine, kind: 'cjs_destructured' });
+            }
+          } else if (ts.isIdentifier(decl.name)) {
+            trackLocal(decl.name.text);
+          }
+        } else if (ts.isPropertyAccessExpression(init) && ts.isIdentifier(init.name)) {
+          const reqObj = isStaticRequireCall(unwrapExpr(init.expression));
+          if (reqObj === 'dynamic') {
+            unresolved.push({ path: sourcePath, line: range.startLine, specifier: '<dynamic>', reason: 'dynamic_require' });
+          } else if (typeof reqObj === 'string' && ts.isIdentifier(decl.name)) {
+            trackLocal(decl.name.text);
+            imports.push({ localName: decl.name.text, importedName: init.name.text, specifier: reqObj, line: range.startLine, endLine: range.endLine, kind: 'cjs_prop' });
+          }
+        }
+      }
+    }
+
+    // CJS exports.foo = ... / module.exports.foo = ... / module.exports = { ... }
+    if (ts.isExpressionStatement(stmt) && ts.isBinaryExpression(stmt.expression) && stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const lhs = stmt.expression.left;
+      const rhs = unwrapExpr(stmt.expression.right);
+      const range = lineRange(ast, stmt);
+      if (ts.isElementAccessExpression(lhs) && (
+        (ts.isIdentifier(lhs.expression) && lhs.expression.text === 'exports') ||
+        (ts.isPropertyAccessExpression(lhs.expression) && ts.isIdentifier(lhs.expression.expression) && lhs.expression.expression.text === 'module' && lhs.expression.name.text === 'exports')
+      )) {
+        unresolved.push({ path: sourcePath, line: range.startLine, specifier: safeSnippet(ast, lhs, 60), reason: 'computed_export' });
+        continue;
+      }
+      if (ts.isPropertyAccessExpression(lhs)) {
+        const isExportsProp = ts.isIdentifier(lhs.expression) && lhs.expression.text === 'exports';
+        const isModuleExportsProp = ts.isPropertyAccessExpression(lhs.expression) &&
+          ts.isIdentifier(lhs.expression.expression) && lhs.expression.expression.text === 'module' &&
+          lhs.expression.name.text === 'exports';
+        if (isExportsProp || isModuleExportsProp) {
+          const exportName = lhs.name.text;
+          let reexportFrom: SurgicalSymbolExport['reexportFrom'];
+          if (ts.isPropertyAccessExpression(rhs) && ts.isIdentifier(rhs.name)) {
+            const reqSpec = isStaticRequireCall(unwrapExpr(rhs.expression));
+            if (typeof reqSpec === 'string') {
+              reexportFrom = { specifier: reqSpec, symbol: rhs.name.text, line: range.startLine };
+              imports.push({ localName: exportName, importedName: rhs.name.text, specifier: reqSpec, line: range.startLine, endLine: range.endLine, kind: 'cjs_prop' });
+            } else if (reqSpec === 'dynamic') {
+              unresolved.push({ path: sourcePath, line: range.startLine, specifier: '<dynamic>', reason: 'dynamic_require' });
+            }
+          }
+          exports.push({ name: exportName, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, stmt), ...(reexportFrom ? { reexportFrom } : {}) });
+        } else if (ts.isIdentifier(lhs.expression) && lhs.expression.text === 'module' && lhs.name.text === 'exports' && ts.isObjectLiteralExpression(rhs)) {
+          for (const prop of rhs.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) {
+              exports.push({ name: prop.name.text, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, prop) });
+            } else if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
+              exports.push({ name: prop.name.text, startLine: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, prop) });
+            } else if (ts.isPropertyAssignment(prop) && ts.isComputedPropertyName(prop.name)) {
+              unresolved.push({ path: sourcePath, line: range.startLine, specifier: safeSnippet(ast, prop.name, 40), reason: 'computed_export' });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Track shadowed/duplicate local bindings so we never guess ambiguously.
+  const shadowedLocals = new Set<string>();
+  for (const [name, count] of localBindingCounts) {
+    if (count > 1) shadowedLocals.add(name);
+  }
+
+  const visit = (node: ts.Node, inTestName?: string) => {
+    // Detect node:test / vitest test('name', () => { ... })
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === 'test' || node.expression.text === 'it') &&
+      node.arguments.length >= 2 &&
+      (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
+      (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+    ) {
+      const testName = node.arguments[0].text.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 100);
+      const testRange = lineRange(ast, node);
+      const callees: string[] = [];
+      let assertionSnippet = '';
+      let assertionStart = testRange.startLine;
+      let assertionEnd = testRange.endLine;
+      const walkTest = (child: ts.Node) => {
+        if (ts.isCallExpression(child)) {
+          if (ts.isIdentifier(child.expression)) {
+            callees.push(child.expression.text);
+          } else if (ts.isPropertyAccessExpression(child.expression) && ts.isIdentifier(child.expression.expression)) {
+            const receiver = child.expression.expression.text;
+            const method = child.expression.name.text;
+            if ((receiver === 'assert' || receiver === 'expect') && !assertionSnippet) {
+              const ar = lineRange(ast, child);
+              assertionStart = ar.startLine;
+              assertionEnd = ar.endLine;
+              assertionSnippet = safeSnippet(ast, child, 120);
+            }
+          }
+        }
+        ts.forEachChild(child, walkTest);
+      };
+      walkTest(node.arguments[1]);
+      if (assertionSnippet || callees.length > 0) {
+        assertions.push({
+          name: testName,
+          callees: [...new Set(callees)],
+          line: assertionStart,
+          endLine: assertionEnd,
+          snippet: assertionSnippet || safeSnippet(ast, node, 120)
+        });
+      }
+      visit(node.arguments[1], testName);
+      return;
+    }
+
+    if (ts.isCallExpression(node)) {
+      const reqInline = isStaticRequireCall(node);
+      if (reqInline === 'dynamic' && !inTestName) {
+        const range = lineRange(ast, node);
+        unresolved.push({ path: sourcePath, line: range.startLine, specifier: '<dynamic>', reason: 'dynamic_require' });
+      }
+      // Inline CJS: require('./foo').bar(...)
+      if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.name)) {
+        const reqSpec = isStaticRequireCall(unwrapExpr(node.expression.expression));
+        if (typeof reqSpec === 'string') {
+          const range = lineRange(ast, node);
+          imports.push({
+            localName: node.expression.name.text,
+            importedName: node.expression.name.text,
+            specifier: reqSpec,
+            line: range.startLine,
+            endLine: range.endLine,
+            kind: 'cjs_inline'
+          });
+          calls.push({ callee: node.expression.name.text, line: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, node, 120) });
+        }
+      } else if (ts.isIdentifier(node.expression)) {
+        const range = lineRange(ast, node);
+        if (shadowedLocals.has(node.expression.text)) {
+          unresolved.push({ path: sourcePath, line: range.startLine, specifier: node.expression.text, reason: 'shadowed_or_reassigned' });
+        } else {
+          calls.push({ callee: node.expression.text, line: range.startLine, endLine: range.endLine, snippet: safeSnippet(ast, node, 120) });
+        }
+      } else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+        const range = lineRange(ast, node);
+        calls.push({
+          callee: node.expression.expression.text,
+          property: node.expression.name.text,
+          line: range.startLine,
+          endLine: range.endLine,
+          snippet: safeSnippet(ast, node, 120)
+        });
+      }
+    }
+
+    if (ts.isPropertyAccessExpression(node) && !ts.isCallExpression(node.parent)) {
+      if (ts.isIdentifier(node.expression) && ['result', 'row', 'event', 'message', 'claim'].includes(node.expression.text)) {
+        const range = lineRange(ast, node);
+        returnFields.push({
+          object: node.expression.text,
+          field: node.name.text,
+          line: range.startLine,
+          snippet: safeSnippet(ast, node.parent && ts.isVariableDeclaration(node.parent) ? node.parent : node, 100)
+        });
+      }
+    }
+
+    ts.forEachChild(node, child => visit(child, inTestName));
+  };
+  visit(ast);
+
+  return { path: sourcePath, sha256, ast, exports, imports, calls, returnFields, assertions, unresolved };
+}

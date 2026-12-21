@@ -221,4 +221,33 @@ describe('HyperSABMemory — handoff command (F2)', () => {
     expect(brief).toContain('1 uncommitted file(s): calc.ts');
     expect(brief).not.toMatch(/[:,\s]alc\.ts\b/);
   });
+
+  it('supports handoff --task <id> --surgical with ablation toggle and rejects conflicting flags', async () => {
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'handoff-surg', scripts: { test: 'node --test test/*.test.js' } }), 'utf8');
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'calc.js'), 'exports.add = (a, b) => a + b;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add calc'], { cwd: dir, stdio: 'ignore' });
+
+    const ledger = new TaskLedger(dir);
+    const task = ledger.create({
+      goal: 'Verify calc add',
+      acceptanceCriteria: ['Passes tests'],
+      sourceRefs: ['src/calc.js']
+    });
+
+    const full = await buildHandoffBrief(dir, { surgical: true, taskId: task.id });
+    const framing = await buildHandoffBrief(dir, { surgical: true, taskId: task.id, sliceMode: 'framing-only' });
+    expect(full).toContain('Slice |');
+    expect(full).toContain('mode:full');
+    expect(framing).toContain('mode:framing-only');
+    expect(TokenCompressor.estimateTokens(full)).toBeLessThanOrEqual(600);
+
+    await expect(buildHandoffBrief(dir, { surgical: true, story: true, taskId: task.id })).rejects.toThrow(/cannot be combined/);
+    await expect(buildHandoffBrief(dir, { surgical: true })).rejects.toThrow(/requires --task/);
+    await expect(buildHandoffBrief(dir, { taskId: task.id })).rejects.toThrow(/requires --surgical/);
+    await expect(buildHandoffBrief(dir, { sliceMode: 'framing-only' })).rejects.toThrow(/requires --surgical/);
+  });
 });

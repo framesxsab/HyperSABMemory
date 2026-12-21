@@ -8,10 +8,11 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
+import { buildSurgicalEditSlice, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import type { MemoryRecord } from '../memory/sqliteStore.js';
-import type { TaskRecord } from '../memory/taskLedger.js';
+import { TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,6 +24,9 @@ const CHECKPOINT_LIMIT = 5;
 
 export interface HandoffOptions {
   story?: boolean;
+  surgical?: boolean;
+  taskId?: string;
+  sliceMode?: SurgicalSliceMode;
 }
 
 const CATEGORY_RANK: Record<MemoryRecord['category'], number> = {
@@ -232,5 +236,27 @@ export async function buildHandoffBrief(
   workspaceDir: string,
   options: HandoffOptions = {}
 ): Promise<string> {
+  if (options.story && options.surgical) {
+    throw new Error('--story and --surgical cannot be combined.');
+  }
+  if (options.sliceMode && !options.surgical) {
+    throw new Error('--slice-mode requires --surgical.');
+  }
+  if (options.surgical) {
+    if (!options.taskId || !options.taskId.trim()) {
+      throw new Error('--surgical requires --task <id>.');
+    }
+    if (options.sliceMode && options.sliceMode !== 'full' && options.sliceMode !== 'framing-only') {
+      throw new Error(`Invalid --slice-mode "${options.sliceMode}". Expected "full" or "framing-only".`);
+    }
+    const ledger = new TaskLedger(workspaceDir);
+    const task = ledger.get(options.taskId.trim());
+    return buildSurgicalEditSlice(workspaceDir, task, {
+      sliceMode: options.sliceMode ?? 'full'
+    }).text;
+  }
+  if (options.taskId) {
+    throw new Error('--task requires --surgical.');
+  }
   return options.story ? buildStoryBrief(workspaceDir) : buildForwardBrief(workspaceDir);
 }

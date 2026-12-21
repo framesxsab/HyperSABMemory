@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { TaskError, TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { restoreTaskContext, TASK_CAPSULE_TOKEN_BUDGET, markdownProseLineIndices } from '../harness/taskContext.js';
+import { buildSurgicalEditSlice } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import {
   captureTaskSourceContents,
@@ -1129,7 +1130,7 @@ export const TASK_TOOLS: Tool[] = [
     description: 'One-call cross-session task restoration within 600 estimated tokens. Omit taskId to restore the sole active task automatically without reading .hypersabmemory/tasks.json, or pass a full taskId or unambiguous taskId prefix (>= 8 characters). Set brief: true for a lean read-only continuation view prioritizing goal, nextAction, decisions, constraints, rejected approaches, warnings, and task-linked coverage semantics while omitting empty boilerplate and current SHA-256 hashes (detailed provenance remains in compact/full). Optional includePaths and excludePaths require brief: true and act as authoritative read-only retrieval scope filters (not file-modification authorization); conflicting overlap fails closed. Set compact: true for a non-duplicative handoff projection with full hashes. Set adaptive: true with optional focus for a ranked first view, then use ordinary compact context or grounded query for details. Optional selection chooses lightweight or git; both require adaptive: true. includeExperience also opts into a separate bounded attempt report. Returns task snapshot and verification warnings (plus explicit brief coverage semantics when brief: true).',
     inputSchema: {
       type: 'object',
-      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, includePaths: textList, excludePaths: textList, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
+      properties: { taskId: nonemptyText, compact: { type: 'boolean' }, brief: { type: 'boolean' }, surgical: { type: 'boolean' }, sliceMode: { type: 'string', enum: ['full', 'framing-only'] }, includePaths: textList, excludePaths: textList, adaptive: { type: 'boolean' }, includeExperience: { type: 'boolean' }, focus: { type: 'string', maxLength: 512 }, selection: { type: 'string', enum: ['lightweight', 'git'] } },
       required: [],
       additionalProperties: false
     }
@@ -1294,12 +1295,57 @@ export function executeTaskTool(
       if (brief !== undefined && typeof brief !== 'boolean') {
         throw new TaskError('INVALID_ARGUMENT', 'brief must be a boolean');
       }
+      const adaptive = args.adaptive;
       if (brief === true && compact === true) {
         throw new TaskError('INVALID_ARGUMENT', 'brief and compact cannot both be true');
       }
-      const adaptive = args.adaptive;
       if (brief === true && adaptive === true) {
         throw new TaskError('INVALID_ARGUMENT', 'brief and adaptive cannot both be true');
+      }
+      const surgical = args.surgical;
+      if (surgical !== undefined && typeof surgical !== 'boolean') {
+        throw new TaskError('INVALID_ARGUMENT', 'surgical must be a boolean');
+      }
+      const sliceMode = args.sliceMode;
+      if (sliceMode !== undefined && (surgical !== true || (sliceMode !== 'full' && sliceMode !== 'framing-only'))) {
+        throw new TaskError('INVALID_ARGUMENT', 'sliceMode must be full or framing-only and requires surgical: true');
+      }
+      if (surgical === true && (compact === true || brief === true || adaptive === true)) {
+        throw new TaskError('INVALID_ARGUMENT', 'surgical cannot be combined with compact, brief, or adaptive');
+      }
+      if (surgical === true && (args.includePaths !== undefined || args.excludePaths !== undefined || args.focus !== undefined || args.selection !== undefined || args.includeExperience !== undefined)) {
+        throw new TaskError('INVALID_ARGUMENT', 'surgical cannot be combined with includePaths, excludePaths, focus, selection, or includeExperience');
+      }
+      if (surgical === true) {
+        const task = resolveContextTask(ledger, requestedTaskId);
+        const slice = buildSurgicalEditSlice(workspaceDir, task, {
+          sliceMode: sliceMode === 'framing-only' ? 'framing-only' : 'full'
+        });
+        return {
+          content: [{ type: 'text', text: slice.text }],
+          structuredContent: {
+            taskId: task.id,
+            revision: task.revision,
+            slice: slice.text,
+            sliceMode: slice.sliceMode,
+            incomplete: slice.incomplete,
+            drifted: slice.drifted,
+            estimatedTokens: slice.estimatedTokens,
+            ...(slice.readTarget ? { readTarget: slice.readTarget } : {}),
+            edges: slice.edges,
+            unresolved: slice.unresolved,
+            checkPlan: slice.checkPlan,
+            dirtyStatus: slice.dirtyStatus,
+            coverage: slice.coverage,
+            warnings: slice.warnings
+          },
+          _meta: {
+            receipt: slice.receipt,
+            sources: slice.sources,
+            evidence: slice.evidence,
+            quarantines: slice.quarantines
+          }
+        };
       }
       const rawIncludePaths = listArg(args, 'includePaths');
       const rawExcludePaths = listArg(args, 'excludePaths');

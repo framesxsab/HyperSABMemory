@@ -186,11 +186,19 @@ program
 // Command: handoff
 program
   .command('handoff')
-  .description('Print a paste-ready forward handoff brief (--story for a ledger-only retrospective)')
+  .description('Print a paste-ready forward handoff brief (--story for a ledger-only retrospective, --task <id> --surgical for a verified edit slice)')
   .option('--story', 'Deterministic captain\'s-log retrospective built purely from local ledgers', false)
+  .option('--task <id>', 'Task ID (or unique prefix >= 8 chars) for --surgical mode')
+  .option('--surgical', 'Opt-in verified edit slice (<=600 tokens) shared identically with MCP', false)
+  .option('--slice-mode <mode>', 'Ablation toggle for --surgical: full or framing-only')
   .action(async (options) => {
     try {
-      const brief = await buildHandoffBrief(process.cwd(), { story: options.story === true });
+      const brief = await buildHandoffBrief(process.cwd(), {
+        story: options.story === true,
+        surgical: options.surgical === true,
+        ...(options.task ? { taskId: String(options.task) } : {}),
+        ...(options.sliceMode ? { sliceMode: options.sliceMode } : {})
+      });
       console.log(brief);
     } catch (err) {
       const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';

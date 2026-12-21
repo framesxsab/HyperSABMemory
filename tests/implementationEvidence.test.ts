@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { collectImplementationEvidence } from '../src/memory/implementationEvidence.js';
+import { collectImplementationEvidence, parseModuleForSurgicalSlice, resolveRelativeModulePath, SURGICAL_SLICE_LIMITS } from '../src/memory/implementationEvidence.js';
+import { buildSurgicalEditSlice } from '../src/harness/surgicalSlice.js';
+import { TokenCompressor } from '../src/harness/tokenCompressor.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
+import { executeTaskTool } from '../src/mcp/taskTools.js';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const source = (path: string, content: string) => ({
   path, content, status: 'current' as const,
@@ -210,5 +218,198 @@ describe('parameterized curried and tagged-template test attribution (Sprint 4.3
     expect(
       collectImplementationEvidence('Where is totalPallets implemented and which tests exercise it?', [implementation, helper, spec]).tests
     ).toEqual([]);
+  });
+});
+
+describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
+  const makeTempRepo = (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-surgical-slice-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    }
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+    return dir;
+  };
+
+  it('resolves static CJS exports, destructured require, literal property access, and local index.js re-exports while rejecting dynamic/ambiguous forms', () => {
+    const available = new Set(['src/index.js', 'src/jobs/ship.js', 'src/dispatch/notice.js', 'src/ambig.js', 'src/ambig.ts']);
+    expect(resolveRelativeModulePath('test/dispatch.test.js', '../src', available)).toEqual({ resolved: 'src/index.js' });
+    expect(resolveRelativeModulePath('src/index.js', './ambig', available)).toEqual({ unresolved: 'ambiguous_extension' });
+
+    const mod = parseModuleForSurgicalSlice(
+      'src/index.js',
+      [
+        "exports.ship = require('./jobs/ship').ship;",
+        "const { notice } = require('./dispatch/notice');",
+        'const dyn = require(moduleName);',
+        'exports[key] = 1;',
+        "// require('./fake').shouldBeIgnored();"
+      ].join('\n'),
+      'a'.repeat(64)
+    );
+    expect(mod.exports.map(e => e.name)).toContain('ship');
+    expect(mod.imports.some(i => i.specifier === './jobs/ship' && i.importedName === 'ship')).toBe(true);
+    expect(mod.imports.some(i => i.specifier === './dispatch/notice' && i.importedName === 'notice' && i.kind === 'cjs_destructured')).toBe(true);
+    expect(mod.imports.some(i => i.specifier === './fake')).toBe(false);
+    expect(mod.unresolved.some(u => u.reason === 'dynamic_require')).toBe(true);
+    expect(mod.unresolved.some(u => u.reason === 'computed_export')).toBe(true);
+    expect(SURGICAL_SLICE_LIMITS.maxCandidatePaths).toBe(64);
+    expect(SURGICAL_SLICE_LIMITS.maxParsedFiles).toBe(20);
+    expect(SURGICAL_SLICE_LIMITS.maxImportDepth).toBe(2);
+    expect(SURGICAL_SLICE_LIMITS.deadlineMs).toBe(150);
+  });
+
+  it('builds verified slice with full SHA-256 edges, caller, assertion (unverified), README constraints, check plan, and framing-only ablation toggle', () => {
+    const dir = makeTempRepo({
+      'package.json': JSON.stringify({ name: 'demo', scripts: { test: 'node --test test/*.test.js' } }),
+      'README.md': '# Demo\n\nRun npm test with Node 22+.\nKeep the public entry points intact.\n',
+      'src/dispatch/notice.js': "const { helper } = require('./helper');\nexports.notice = msg => helper(msg.key);\n",
+      'src/dispatch/helper.js': 'exports.helper = k => String(k);\n',
+      'src/jobs/ship.js': "const { notice } = require('../dispatch/notice');\nexports.ship = msg => notice(msg);\n",
+      'src/index.js': "exports.ship = require('./jobs/ship').ship;\n",
+      'test/dispatch.test.js': [
+        "const test = require('node:test');",
+        "const assert = require('node:assert/strict');",
+        "const { ship } = require('../src');",
+        "test('sends once', () => { assert.equal(ship({ key: 'a' }), 'a'); });"
+      ].join('\n') + '\n',
+      // Excluded test via .gitignore
+      '.gitignore': 'ignored-tests/\n',
+      'ignored-tests/secret.test.js': "const { notice } = require('../src/dispatch/notice');\n// api_key=sk-1234567890abcdef\n"
+    });
+    try {
+      const ledger = new TaskLedger(dir);
+      const created = ledger.createAndClaim({
+        goal: 'Fix duplicate shipment emails',
+        acceptanceCriteria: ['All checks pass'],
+        sourceRefs: ['src/dispatch/notice.js'],
+        agentId: 'agent-a'
+      });
+      ledger.checkpointAndRelease({
+        taskId: created.id,
+        agentId: 'agent-a',
+        expectedRevision: created.revision,
+        leaseGeneration: created.leaseGeneration,
+        checks: ['node --test'],
+        nextAction: 'Adjust key derivation'
+      });
+
+      const task = ledger.get(created.id);
+      const fullSlice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full' });
+      const framingOnly = buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' });
+
+      expect(fullSlice.estimatedTokens).toBeLessThanOrEqual(600);
+      expect(TokenCompressor.estimateTokens(fullSlice.text)).toBeLessThanOrEqual(600);
+      expect(fullSlice.edges.every(e => /^[a-f0-9]{64}$/.test(e.fromSha256) && /^[a-f0-9]{64}$/.test(e.toSha256))).toBe(true);
+      expect(fullSlice.edges.some(e => e.fromPath === 'src/jobs/ship.js' && e.toPath === 'src/dispatch/notice.js')).toBe(true);
+      expect(fullSlice.edges.some(e => e.kind === 'assertion' && e.execution === 'unverified')).toBe(true);
+      expect(fullSlice.edges.some(e => e.fromPath.includes('ignored-tests'))).toBe(false);
+      expect(fullSlice.checkPlan.scriptCommand).toBe('node --test test/*.test.js');
+      expect(fullSlice.checkPlan.equivalenceNote).toContain('distinct discovery semantics');
+      expect(fullSlice.readmeConstraints.some(line => line.includes('npm test'))).toBe(true);
+      expect(fullSlice.dirtyStatus.status).toBe('clean');
+
+      // Framing-only ablation omits AST edges while preserving check plan + framing
+      expect(framingOnly.edges).toEqual([]);
+      expect(framingOnly.checkPlan.scriptCommand).toBe('node --test test/*.test.js');
+      expect(framingOnly.text).not.toContain('Caller ');
+      expect(fullSlice.text).toContain('Caller src/jobs/ship.js');
+
+      // MCP surgical: true returns byte-identical text and rejects conflicting flags
+      const mcpRes = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true });
+      expect(mcpRes?.isError).not.toBe(true);
+      expect(mcpRes?.content[0].text).toBe(fullSlice.text);
+
+      const conflict = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, brief: true });
+      expect(conflict?.isError).toBe(true);
+      expect(conflict?.structuredContent?.error).toMatchObject({ code: 'INVALID_ARGUMENT' });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('suppresses drifted nextAction, discloses multi-hunk diffs, handles non-ASCII paths, and emits bounded incomplete notice on mandatory overflow', () => {
+    const nonAsciiFile = 'src/café/helper.js';
+    const dir = makeTempRepo({
+      'package.json': JSON.stringify({ name: 'drift-demo', scripts: { test: 'node --test test/*.test.js' } }),
+      'src/provider.js': Array.from({ length: 20 }, (_, i) => `const line${i} = ${i};`).join('\n') + '\n',
+      [nonAsciiFile]: 'exports.val = () => 1;\n'
+    });
+    try {
+      const ledger = new TaskLedger(dir);
+      const created = ledger.createAndClaim({
+        goal: 'Honor provider contract',
+        acceptanceCriteria: ['No stale field usage'],
+        sourceRefs: ['src/provider.js', nonAsciiFile],
+        agentId: 'a'
+      });
+      ledger.checkpointAndRelease({
+        taskId: created.id,
+        agentId: 'a',
+        expectedRevision: created.revision,
+        leaseGeneration: created.leaseGeneration,
+        nextAction: 'OBSOLETE_PLAN_USE_NET_MINOR',
+        checks: ['node --test']
+      });
+
+      // Mutate TWO separated hunks in src/provider.js
+      const updated = Array.from({ length: 20 }, (_, i) => {
+        if (i === 1) return `const line${i} = 111;`;
+        if (i === 17) return `const line${i} = 999;`;
+        return `const line${i} = ${i};`;
+      }).join('\n') + '\n';
+      fs.writeFileSync(path.join(dir, 'src/provider.js'), updated, 'utf8');
+
+      const task = ledger.get(created.id);
+      const driftedSlice = buildSurgicalEditSlice(dir, task);
+      expect(driftedSlice.drifted).toBe(true);
+      expect(driftedSlice.text).not.toContain('OBSOLETE_PLAN_USE_NET_MINOR');
+      expect(driftedSlice.text).toContain('Prior plan suppressed due to drift');
+      expect(driftedSlice.text).toContain('more hunk(s); incomplete');
+      expect(driftedSlice.text).toContain(nonAsciiFile);
+      expect(driftedSlice.dirtyStatus).toEqual({ status: 'dirty', paths: ['src/provider.js'] });
+      // Original ledger record remains intact
+      expect(ledger.get(created.id).nextAction).toBe('OBSOLETE_PLAN_USE_NET_MINOR');
+
+      // Mandatory overflow (via wrapper overhead) emits incomplete notice with 1 read target & NO direct-patch instruction
+      const overflowSlice = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2100 });
+      expect(overflowSlice.incomplete).toBe(true);
+      expect(overflowSlice.readTarget).toBeTruthy();
+      expect(overflowSlice.text).toContain('INCOMPLETE:');
+      expect(overflowSlice.text).toContain('Read target:');
+      expect(overflowSlice.text).not.toMatch(/patch directly/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles identically named helpers across files and changed package.json scripts without false linking', () => {
+    const dir = makeTempRepo({
+      'package.json': JSON.stringify({ name: 'dup-helpers', scripts: { test: 'node --test custom/*.test.js' } }),
+      'src/a/format.js': 'exports.format = v => `a:${v}`;\n',
+      'src/b/format.js': 'exports.format = v => `b:${v}`;\n',
+      'src/useA.js': "const { format } = require('./a/format');\nexports.run = () => format(1);\n",
+      'src/useB.js': "const { format } = require('./b/format');\nexports.run = () => format(2);\n"
+    });
+    try {
+      const ledger = new TaskLedger(dir);
+      const task = ledger.create({
+        goal: 'Update formatter A',
+        acceptanceCriteria: ['Only touches A'],
+        sourceRefs: ['src/a/format.js']
+      });
+      const slice = buildSurgicalEditSlice(dir, task);
+      expect(slice.edges.some(e => e.fromPath === 'src/useA.js' && e.toPath === 'src/a/format.js')).toBe(true);
+      expect(slice.edges.some(e => e.fromPath === 'src/useB.js')).toBe(false);
+      expect(slice.checkPlan.scriptCommand).toBe('node --test custom/*.test.js');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

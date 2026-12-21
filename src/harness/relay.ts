@@ -123,6 +123,54 @@ export function baseline(root: string, s: TaskSourceContentInspection): Buffer |
   } catch { return; } // Missing or damaged snapshots cannot substantiate a diff.
 }
 
+export function isRelaySafeSource(root: string, s: TaskSourceContentInspection): boolean {
+  return readable(root, s);
+}
+
+export function filterAllowedGitPaths(root: string, paths: string[]): Set<string> {
+  return allowedPaths(root, paths);
+}
+
+export interface DriftHunkDetails {
+  summary: string;
+  hunkCount: number;
+  clipped: boolean;
+  incomplete: boolean;
+}
+
+export function driftHunkDetails(raw: Buffer, s: TaskSourceContentInspection): DriftHunkDetails | undefined {
+  if (!s.content || !safeBytes(raw) || !safeBytes(s.content)) return;
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'hsm-diff-'));
+    try {
+      writeFileSync(join(dir, 'before'), raw, { mode: 0o600 });
+      const patch = spawnSync('git', ['-c', 'core.autocrlf=false', 'diff', '--no-index', '--minimal',
+        '--no-color', '--no-ext-diff', '--no-textconv', '-U0', '--', 'before', '-'], {
+        cwd: dir, input: s.content, encoding: 'utf8', timeout: 2000, windowsHide: true
+      });
+      if (patch.status !== 1) return;
+      const start = patch.stdout.indexOf('@@ ');
+      if (start < 0) return;
+      const allHunks = patch.stdout.slice(start).split(/\n(?=@@ )/);
+      const hunkCount = allHunks.length;
+      const firstHunk = allHunks[0]
+        .replace(/^(@@ [^@]+ @@).*\n/, '$1\n').replace(/\n$/, '');
+      const clipped = firstHunk.length > 400;
+      const body = clipped ? firstHunk.slice(0, 396) + ' ...' : firstHunk;
+      const digest = createHash('sha256').update(body).digest('hex');
+      const extraNote = hunkCount > 1 ? ` [+${hunkCount - 1} more hunk(s); incomplete]` : clipped ? ' [clipped; incomplete]' : '';
+      return {
+        summary: `${body}${extraNote}\n#${digest.slice(0, 8)}`,
+        hunkCount,
+        clipped,
+        incomplete: hunkCount > 1 || clipped
+      };
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 2 });
+    }
+  } catch { return; }
+}
+
 export function driftHunk(raw: Buffer, s: TaskSourceContentInspection): string | undefined {
   if (!s.content || !safeBytes(raw) || !safeBytes(s.content)) return;
   try {
