@@ -4,9 +4,11 @@ import * as http from 'http';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import * as vm from 'vm';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
+import { appendPersistedTaskTrace, buildProofReceipt } from '../src/harness/relay.js';
 import { startTask, checkpointTask } from '../src/cli/taskWorkflow.js';
 
 describe('HyperSABMemory — Dashboard Server API', () => {
@@ -363,6 +365,168 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       expect(r2.status).toBe(200);
       expect(listSpy).toHaveBeenCalledTimes(1);
       listSpy.mockRestore();
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders live Relay Mission Control Trace Timeline from /api/tasks/traces with XSS escaping, explicit gap badges, provenance pills, and visibilitychange pause', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-trace-ui-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'svc.ts'), 'export const svc = 1;\n', 'utf8');
+
+    const started = startTask(dir, {
+      goal: 'Trace timeline rendering check',
+      sourcePaths: ['src/svc.ts'],
+      agent: 'worker-b'
+    });
+    const receipt = buildProofReceipt({
+      taskId: started.task.id,
+      revision: 1,
+      actor: 'worker-b',
+      parentActor: 'lead-a',
+      host: 'mcp',
+      surface: 'mcp-stdio',
+      provenance: 'observed',
+      eventIds: ['ev-1'],
+      sourceDigests: { 'src/svc.ts': 'a'.repeat(64) },
+      terminalStatus: 'pass',
+      coverage: 'complete',
+      estimated: { capsuleTokens: 210, coldReadTokensAvoided: 950 }
+    });
+    appendPersistedTaskTrace(dir, {
+      schemaVersion: 1,
+      taskId: started.task.id,
+      revision: 1,
+      actor: 'worker-b',
+      parentActor: 'lead-a',
+      action: 'task_checkpoint',
+      outcome: 'observed',
+      at: '2026-12-22T05:00:00.000Z',
+      proofReceipt: receipt
+    });
+    appendPersistedTaskTrace(dir, {
+      schemaVersion: 1,
+      taskId: started.task.id,
+      revision: 2,
+      actor: 'worker-b',
+      parentActor: null,
+      action: 'task_report',
+      outcome: 'reported',
+      at: '2026-12-22T05:01:00.000Z'
+    });
+
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      // 1. /api/tasks/traces schemaVersion: 2 contract unchanged
+      const tracesRes = await fetch(`http://127.0.0.1:${port}/api/tasks/traces`);
+      expect(tracesRes.status).toBe(200);
+      const tracesPayload = await tracesRes.json() as {
+        schemaVersion: number;
+        historyStatus: string;
+        traces: Array<{ shortId: string; attempts: Array<Record<string, unknown>>; proofReceipts: Array<Record<string, unknown>>; gaps: string[] }>;
+        truncated: boolean;
+      };
+      expect(tracesPayload.schemaVersion).toBe(2);
+      expect(tracesPayload.historyStatus).toBe('ok');
+      expect(tracesPayload.traces).toHaveLength(1);
+      expect(tracesPayload.traces[0].attempts).toHaveLength(2);
+      expect(tracesPayload.traces[0].proofReceipts).toHaveLength(1);
+      expect(tracesPayload.traces[0].gaps).toEqual([]);
+
+      // 2. HTML includes trace timeline container, visibilitychange polling pause, and zero fake dollar counters
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+      const html = await htmlRes.text();
+      expect(html).toContain('id="relay-trace-timeline"');
+      expect(html).toContain("fetch('/api/tasks/traces')");
+      expect(html).toContain('clearInterval(pollTimer)');
+      expect(html).toContain('visibilitychange');
+      expect(html).not.toMatch(/\$\s*\d+/);
+
+      // 3. Extract the real client-side helpers (esc, provClass, fmtMetricOrNa, renderTraceTimeline) and test in vm sandbox
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const scriptSrc = scriptMatch![1];
+      const cutIdx = scriptSrc.indexOf('var latestTraces = null;');
+      expect(cutIdx).toBeGreaterThan(0);
+      const helperStart = scriptSrc.indexOf('function esc(s)');
+      const helperEnd = scriptSrc.indexOf('async function loadData()');
+      const timelineStart = scriptSrc.indexOf('function provClass(outcome)');
+      const sandboxCode = `${scriptSrc.slice(helperStart, helperEnd)}\n${scriptSrc.slice(timelineStart, cutIdx)}`;
+      const ctx = vm.createContext({});
+      vm.runInContext(sandboxCode, ctx);
+      const render = ctx.renderTraceTimeline as (data: unknown, selectedShortId?: string) => string;
+
+      // Empty state
+      const emptyHtml = render({ schemaVersion: 2, historyStatus: 'ok', traces: [] });
+      expect(emptyHtml).toContain('No task traces recorded yet.');
+
+      // Persisted trace rendering (actor/parent lineage, observed/reported pills, n/a for null wallMs, no fabricated $)
+      const liveHtml = render(tracesPayload, started.shortId);
+      expect(liveHtml).toContain('lead-a → worker-b');
+      expect(liveHtml).toContain('prov-observed');
+      expect(liveHtml).toContain('prov-reported');
+      expect(liveHtml).toContain('mcp/mcp-stdio');
+      expect(liveHtml).toContain('measured wall: n/a');
+      expect(liveHtml).not.toContain('$');
+
+      // Gap badges rendering
+      const gapHtml = render({
+        schemaVersion: 2,
+        historyStatus: 'ok',
+        traces: [{
+          shortId: 'task_gap1',
+          state: 'ready',
+          owner: null,
+          revision: 0,
+          attempts: [],
+          proofReceipts: [],
+          gaps: ['no_lifecycle_events_recorded', 'no_proof_receipts_recorded']
+        }]
+      });
+      expect(gapHtml).toContain('no_lifecycle_events_recorded');
+      expect(gapHtml).toContain('no_proof_receipts_recorded');
+      expect(gapHtml).toContain('No lifecycle or handoff attempts recorded');
+
+      // XSS escaping across every untrusted field
+      const xssHtml = render({
+        schemaVersion: 2,
+        historyStatus: 'unavailable',
+        historyReason: '<img src=x onerror=alert(1)>',
+        traces: [{
+          shortId: '<script>evil()</script>',
+          state: 'claimed',
+          owner: '"><svg onload=alert(2)>',
+          revision: 1,
+          attempts: [{
+            actor: '<b onmouseover=alert(3)>a</b>',
+            parent: '<script>p()</script>',
+            action: "x'\"<>",
+            revision: 1,
+            at: '2026-12-22T05:00:00.000Z',
+            outcome: 'unknown'
+          }],
+          proofReceipts: [{
+            host: '<script>h()</script>',
+            surface: '<img>',
+            provenance: 'unknown',
+            terminalStatus: '<b>pass</b>',
+            coverage: '<i>ok</i>',
+            sourceDigests: { 'src/<script>.ts': 'b'.repeat(64) },
+            estimated: { capsuleTokens: 10, coldReadTokensAvoided: 20 },
+            measured: { wallMs: null }
+          }],
+          gaps: ['<script>g()</script>']
+        }]
+      });
+      expect(xssHtml).not.toContain('<script>');
+      expect(xssHtml).not.toContain('<svg onload=');
+      expect(xssHtml).not.toContain('<img src=x onerror=');
+      expect(xssHtml).toContain('&lt;script&gt;evil()&lt;/script&gt;');
+      expect(xssHtml).toContain('prov-unknown');
+      expect(xssHtml).toContain('trace_history_unavailable');
     } finally {
       server.stop();
       fs.rmSync(dir, { recursive: true, force: true });

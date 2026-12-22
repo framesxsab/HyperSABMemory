@@ -665,6 +665,19 @@ export class DashboardServer {
     #relay .metrics div { background:#081622; padding:12px; border-radius:9px }
     #relay strong { display:block; font:600 21px system-ui; font-variant-numeric:tabular-nums }
     #relay p { margin:6px 0; font:13px/1.5 monospace }
+    #relay-trace-timeline { margin-top:18px; padding-top:14px; border-top:1px solid #233b4a }
+    #relay-trace-timeline h3 { color:#9db3c7; font-size:10px; letter-spacing:.14em; text-transform:uppercase; margin:0 0 10px }
+    .trace-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:6px 0 10px; font-size:12px; color:#c8dced }
+    .trace-list { list-style:none; margin:8px 0 12px; padding:0; display:grid; gap:6px }
+    .trace-item { background:#081622; border:1px solid #1e3342; border-left:2px solid #5bd5c3; border-radius:6px; padding:8px 10px; font-size:12px }
+    .prov-pill, .gap-badge { display:inline-block; font-size:10px; padding:1px 6px; border-radius:999px; letter-spacing:.04em; text-transform:uppercase; border:1px solid transparent; vertical-align:middle }
+    .prov-observed, .prov-pass { color:#69e7c1; background:rgba(105,231,193,0.1); border-color:rgba(105,231,193,0.35) }
+    .prov-reported, .prov-deferred { color:#ffbd76; background:rgba(255,189,118,0.1); border-color:rgba(255,189,118,0.35) }
+    .prov-unknown { color:#9db3c7; background:rgba(157,179,199,0.1); border-color:rgba(157,179,199,0.3) }
+    .prov-fail, .prov-blocked { color:#ff8e84; background:rgba(255,142,132,0.1); border-color:rgba(255,142,132,0.35) }
+    .gap-badge { color:#ffbd76; background:rgba(255,180,84,0.12); border-color:rgba(255,180,84,0.4); margin-right:6px }
+    .trace-receipt { background:#06121b; border:1px dashed #2a4859; border-radius:6px; padding:8px 10px; font-size:11.5px; color:#b9d0e2; margin-top:6px }
+    .trace-receipt code { color:#69e7c1 }
   </style>
 </head>
 <body>
@@ -713,6 +726,7 @@ export class DashboardServer {
       <h2>Agent Relay Timeline</h2>
       <select hidden id="relay-task" aria-label="Choose task"></select>
       <div id="relay-body" aria-live="polite">Loading task history…</div>
+      <div id="relay-trace-timeline" aria-live="polite"><h3>Relay Trace Timeline</h3><small>Loading traces…</small></div>
     </section>
     <section class="card" id="tasks-card">
       <div class="pane-head">
@@ -863,6 +877,80 @@ export class DashboardServer {
     loadContext();
     loadGraph();
     loadHistory();
+    function provClass(outcome) {
+      var o = String(outcome || 'unknown').toLowerCase();
+      if (o === 'observed' || o === 'pass') return 'prov-observed';
+      if (o === 'reported' || o === 'deferred') return 'prov-reported';
+      if (o === 'fail' || o === 'blocked') return 'prov-fail';
+      return 'prov-unknown';
+    }
+    function fmtMetricOrNa(v, suffix) {
+      return (v === null || v === undefined) ? 'n/a' : esc(v) + (suffix || '');
+    }
+    function renderTraceTimeline(traceData, selectedShortId) {
+      var heading = '<h3>Relay Trace Timeline</h3>';
+      if (!traceData || !Array.isArray(traceData.traces)) {
+        return heading + '<small>Trace history unavailable.</small>';
+      }
+      var statusNote = traceData.historyStatus === 'unavailable'
+        ? '<span class="gap-badge">trace_history_unavailable</span>' + (traceData.historyReason ? '<small>' + esc(traceData.historyReason) + '</small>' : '')
+        : '';
+      if (traceData.traces.length === 0) {
+        return heading + statusNote + '<small>No task traces recorded yet.</small>';
+      }
+      var chosen = selectedShortId
+        ? traceData.traces.filter(function (t) { return t.shortId === selectedShortId; })
+        : traceData.traces;
+      if (chosen.length === 0) chosen = traceData.traces.slice(0, 1);
+      return heading + statusNote + chosen.map(function (t) {
+        var meta = '<div class="trace-meta">' +
+          '<code>' + esc(t.shortId) + '</code>' +
+          '<span>' + esc(t.state) + '</span>' +
+          '<span>r' + esc(t.revision) + '</span>' +
+          '<span>owner: ' + esc(t.owner || 'unclaimed') + '</span>' +
+          '</div>';
+        var gaps = (t.gaps && t.gaps.length)
+          ? '<div>' + t.gaps.map(function (g) { return '<span class="gap-badge">' + esc(g) + '</span>'; }).join('') + '</div>'
+          : '';
+        var attempts = (t.attempts && t.attempts.length)
+          ? '<ol class="trace-list">' + t.attempts.map(function (ev) {
+              var lineage = ev.parent ? esc(ev.parent) + ' → ' + esc(ev.actor) : esc(ev.actor);
+              var ts = ev.at ? esc(new Date(ev.at).toLocaleTimeString()) : 'unknown time';
+              return '<li class="trace-item">' +
+                '<span class="prov-pill ' + provClass(ev.outcome) + '">' + esc(ev.outcome || 'unknown') + '</span> ' +
+                '<strong>' + lineage + '</strong> · ' + esc(ev.action) +
+                ' <small>r' + esc(ev.revision) + ' · ' + ts + '</small>' +
+                '</li>';
+            }).join('') + '</ol>'
+          : '<p><small>No lifecycle or handoff attempts recorded for this task.</small></p>';
+        var receipts = (t.proofReceipts && t.proofReceipts.length)
+          ? t.proofReceipts.map(function (r) {
+              var digests = r.sourceDigests && typeof r.sourceDigests === 'object' ? Object.keys(r.sourceDigests) : [];
+              var est = r.estimated || {};
+              var meas = r.measured || {};
+              return '<div class="trace-receipt">' +
+                '<span class="prov-pill ' + provClass(r.provenance) + '">' + esc(r.provenance || 'unknown') + '</span> ' +
+                '<code>' + esc(r.host || 'unknown') + '/' + esc(r.surface || 'unknown') + '</code> · ' +
+                'status: ' + esc(r.terminalStatus || 'unknown') + ' · coverage: ' + esc(r.coverage || 'unknown') +
+                '<br><small>est. capsule: ' + fmtMetricOrNa(est.capsuleTokens, ' tok') +
+                ' · est. avoided: ' + fmtMetricOrNa(est.coldReadTokensAvoided, ' tok') +
+                ' · measured wall: ' + fmtMetricOrNa(meas.wallMs, ' ms') +
+                ' · pins: ' + esc(digests.length) +
+                (digests.length ? ' (' + esc(digests.slice(0, 4).join(', ')) + ')' : '') +
+                '</small></div>';
+            }).join('')
+          : '';
+        return '<div class="trace-task">' + meta + gaps + attempts + receipts + '</div>';
+      }).join('');
+    }
+    var latestTraces = null;
+    async function loadTraces() {
+      var res = await fetch('/api/tasks/traces');
+      latestTraces = await res.json();
+      var picker = document.getElementById('relay-task');
+      var selected = picker && !picker.hidden ? picker.value : (latestTraces && latestTraces.traces && latestTraces.traces[0] ? latestTraces.traces[0].shortId : '');
+      document.getElementById('relay-trace-timeline').innerHTML = renderTraceTimeline(latestTraces, selected);
+    }
     function relay(t) {
       if (!t) return '<small>Start a task to see its handoffs here.</small>';
       const r = t.receipt;
@@ -886,6 +974,10 @@ export class DashboardServer {
       if (tasks.some(t => t.shortId === previous)) picker.value = previous;
       picker.onchange = () => {
         document.getElementById('relay-body').innerHTML = relay(tasks[picker.selectedIndex]);
+        if (latestTraces) {
+          var sel = tasks[picker.selectedIndex] ? tasks[picker.selectedIndex].shortId : '';
+          document.getElementById('relay-trace-timeline').innerHTML = renderTraceTimeline(latestTraces, sel);
+        }
       };
       picker.onchange();
       document.getElementById('tasks-status').textContent = (data.activeCount || 0) + ' active · ' + (data.totalCount || 0) + ' total';
@@ -902,14 +994,27 @@ export class DashboardServer {
     }
     loadSwarm();
     loadTasks();
+    loadTraces();
+    var pollTimer = null;
     function pollIfVisible() {
       if (document.hidden) return;
       loadTasks();
+      loadTraces();
       loadContext();
       loadSwarm();
     }
-    setInterval(pollIfVisible, 10000);
+    function syncPolling() {
+      if (document.hidden) {
+        if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+        return;
+      }
+      if (pollTimer === null) {
+        pollTimer = setInterval(pollIfVisible, 10000);
+      }
+    }
+    syncPolling();
     document.addEventListener('visibilitychange', function () {
+      syncPolling();
       if (!document.hidden) pollIfVisible();
     });
   </script>
