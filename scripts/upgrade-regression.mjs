@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { assertSameInstalledCliEntry } from './package-smoke-helpers.mjs';
 
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -130,7 +131,7 @@ async function scenario(version, candidate, result) {
     const config = readJson(path.join(workspace, file));
     assert.deepEqual(config[key].custom, custom);
     assert.equal(config.fixtureProperty, 'keep');
-    assert.equal(path.resolve(config[key].hypersabmemory.args[0]), path.resolve(entry(candidate)));
+    assertSameInstalledCliEntry(config[key].hypersabmemory.args[0], entry(candidate), 'candidate setup points to installed CLI entry');
   }
   assert.match(cli(workspace, entry(candidate), 'list', '-q', 'cobalt'), /cobalt active upgrade record/);
   assert.doesNotMatch(cli(workspace, entry(candidate), 'list', '-q', 'saffron'), /saffron forgotten/);
