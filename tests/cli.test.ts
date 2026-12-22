@@ -158,7 +158,7 @@ describe('HyperSABMemory — CLI completeness + bugfix sweep (P12)', () => {
 
   it('keeps the built CLI --version in sync with package.json', () => {
     execSync('npx tsc', { cwd: process.cwd(), stdio: 'ignore' });
-    const outPath = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    const outPath = path.resolve(process.cwd(), 'dist', 'cli', 'program.js');
     expect(fs.existsSync(outPath)).toBe(true);
     const source = fs.readFileSync(outPath, 'utf-8');
     expect(source).toContain('getPackageVersion');

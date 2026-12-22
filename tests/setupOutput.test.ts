@@ -15,7 +15,7 @@ describe('HyperSABMemory — setup success next-steps flow (H4)', () => {
 
   it('is wired into the setup command success output', () => {
     const cliSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src', 'cli', 'index.ts'),
+      path.resolve(process.cwd(), 'src', 'cli', 'program.ts'),
       'utf-8'
     );
     const setupSection = cliSource.split('// Command: setup')[1]?.split('// Command:')[0] ?? '';
