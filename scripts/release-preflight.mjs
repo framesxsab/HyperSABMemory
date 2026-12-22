@@ -1024,14 +1024,13 @@ export function runPreviewPreflight(options = {}) {
         detail: gateFailureDetail
       });
       if (!stderrPreview) {
-        const candidateOutput =
-          typeof stderr === 'string' && stderr.trim()
-            ? stderr.trim()
-            : typeof stdout === 'string'
-              ? stdout.trim()
-              : '';
-        if (candidateOutput) {
-          stderrPreview = candidateOutput.slice(-400);
+        const stderrText = typeof stderr === 'string' ? stderr.trim() : '';
+        const stdoutText = typeof stdout === 'string' ? stdout.trim() : '';
+        const parts = [];
+        if (stderrText) parts.push(stderrText.slice(-800));
+        if (stdoutText) parts.push(`[stdout] ${stdoutText.slice(-1200)}`);
+        if (parts.length > 0) {
+          stderrPreview = parts.join('\n');
         }
       }
     }
