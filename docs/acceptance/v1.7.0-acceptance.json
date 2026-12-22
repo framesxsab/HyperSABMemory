@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.7.0",
+  "evaluatedAt": "2026-12-22T07:44:00.000Z",
+  "candidateCommit": "a80680ba50769e71d4b1498f4e0d212e2075672b",
+  "artifactId": "sha256:e12307d302148080cc19d480dbdec89eaa94208ad902266a15ac3f49c80bd7ea",
+  "tarballSha256": "e12307d302148080cc19d480dbdec89eaa94208ad902266a15ac3f49c80bd7ea",
+  "tarballIntegrity": "sha512-SHis6xGIrAudVr+9jkQkD32Jv/MPPkVFHlXrf8WVeiq5u7w4SscByZlKsGBSBBsVUVtQ/35pYyo8YvDtDdtF4w==",
+  "contentManifestSha256": "725f7277941b7d7e8465d0e71e7de002381a9d82242bdccfe4b55d469569667e",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "srcFileCount": 68,
+  "srcTreeSha256": "74eb12d497095762f79f611d1f1680717706f05d8f78358b6524e4404d66ff48",
+  "previewBaseline": {
+    "version": "1.7.0-preview.1",
+    "commit": "42dcbee05a53531f63c716823e8636a42dc6131d",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 75,
+      "filesTotal": 75,
+      "testsPassed": 623,
+      "testsTotal": 623
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 0.97,
+      "latencyP95Ms": 1.6,
+      "estimatedTokens": 276,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.5.0-preview.1",
+      "candidateIntegrity": "sha512-SHis6xGIrAudVr+9jkQkD32Jv/MPPkVFHlXrf8WVeiq5u7w4SscByZlKsGBSBBsVUVtQ/35pYyo8YvDtDdtF4w=="
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Fast zero-dep MCP stdio (fastStdio.ts) and --mcp-profile relay verified against official @modelcontextprotocol/sdk Client+StdioClientTransport (relay 4 tools, full 18 tools) plus Mission Control /api/tasks/traces UI, ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 immutable-oracle runs (6/6, oracleModified: false); Research Radar 45s relay replay merged on main (4a0b642)."
+    },
+    "matchedBenchmark": {
+      "commit": "6f43f67",
+      "pairs": 2,
+      "armsPassed": 16,
+      "armsTotal": 16,
+      "allPassed": true,
+      "note": "Wave 1 Part A ParcelDesk 4-arm (16/16 PASS, full vs summary-note +12.73% [+2.04%, +22.70%] seed 1700 whole-block CI); Wave 1 Part B v2 (6/6 PASS, oracleModified: false; TS/ESM invoicekit full beat summary-note 58,880 vs 73,617 tok; Python shiftgrid fell back cleanly with 0 AST edges and no AST lift on that single trial)."
+    }
+  }
+}
