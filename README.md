@@ -16,6 +16,19 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
+## What's new in 1.7.0
+
+Stable release (`latest`). Legacy default `handoff` and default MCP `task_context` remain unchanged.
+
+- **Fast zero-dep MCP stdio (`fastStdio.ts`) & `--mcp-profile relay`**: Cold handshake drops from **`1,236.6 ms` to `67.56 ms`** (`0.187 ms` warm p50). `--mcp-profile relay` exposes 4 surgical tools (**`678` est. schema tokens**, **-79.4%** vs `3,286` on `full` with 18 tools), verified against the official `@modelcontextprotocol/sdk` client (`relay` + `full`), with FIFO stdout backpressure/`drain` queueing, JSON-RPC 2.0 validation, and `initialize.protocolVersion` allowlist negotiation.
+- **Opt-in verified AST edit slice** (`hypersabmemory handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`): Defaults to `full` (SHA-256 pinned edges, body-aware target excerpts past leading imports, preserved `decisions`, portable `Reported check` paths, conservative `<= 600` token cap). Pass `--slice-mode framing-only` for ablation.
+  - **`dev-blocks-r3` (`16/16` PASS, `gpt-6.3-astra`)**: **+33.3% fewer tools / +24.7% fewer tokens** vs v1.6.1 (**+40.0% tools / +30.0% tokens** vs cold).
+  - **Wave 1 Part A (`16/16` PASS, seed `1700` whole-block 95% CI)**: **+12.73% `[+2.04%, +22.70%]`** vs `summary-note` (`+7.87% [-2.00%, +17.34%]` vs `cold`; `+6.08% [-19.06%, +24.83%]` vs `capsule-1.6.1`).
+  - **Wave 1 Part B (`6/6` PASS, v2 immutable oracle `oracleModified: false`)**: TS/ESM `invoicekit-ts-esm` (11 AST edges) beat `summary-note` (`58,880` vs `73,617` tok, 3 tools each); Python `shiftgrid-python` fell back gracefully with **0 AST edges** and showed **no AST lift** on single-trial `shiftgrid-python` (`94,834` tok / `5` resps vs `57,339–58,537` tok / `4` resps).
+- **Mission Control Trace UI**: On-demand `/api/tasks/traces` timeline in `hypersabmemory dashboard` with XSS escaping, explicit missing-trace empty states, manual Refresh, and opt-in auto-refresh pausing on `visibilitychange`.
+- **Reversible setup & `--zero-tax`**: Transactional `setup`/`remove` preserves user-edited configs and `.hypersabmemory/` data by default (`remove --purge-data` for store deletion). `setup --zero-tax` wires `--mcp-profile relay` and skips static `AGENTS.md`.
+- **Experimental opt-in surfaces**: `--native-hooks` (advisory/no-op without authenticated `channelToken`; `recordObservedCheckpoint` is library-only) and `HSM_EXPERIMENTAL_WRITE_FENCING=1` (SQLite WAL edit claims, off by default).
+
 ## What's new in 1.7.0-preview.1
 
 Opt-in developer preview (`--tag preview`). Legacy default `handoff` and default MCP `task_context` remain unchanged.

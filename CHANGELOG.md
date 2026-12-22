@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-22
+
+Promotes HyperSABMemory `1.7.0` to stable `latest` with fast zero-dependency MCP stdio startup, the `--mcp-profile relay` profile, opt-in verified AST edit slices, live Mission Control trace timelines, and hardened proof/preflight tooling. Legacy default `handoff` and default MCP `task_context` remain unchanged.
+
+### Added
+
+- **Fast zero-dependency MCP stdio transport (`fastStdio.ts`) & `--mcp-profile relay`**: Serves `initialize`, `ping`, `tools/list`, and `resources/list` from static zero-dependency schemas before lazy-loading heavy modules. Cold handshake improved from `1,236.6 ms` to `67.56 ms` (warm `p50: 0.187 ms`). `--mcp-profile relay` exposes 4 surgical tools (`678` est. schema tokens, **-79.4%** vs `3,286` on `full` with 18 tools), verified against the official `@modelcontextprotocol/sdk` `Client` + `StdioClientTransport` for both `relay` and `full`. Includes FIFO stdout backpressure/`drain` queueing with EOF flush, strict JSON-RPC 2.0 validation (`-32600` / `-32602` / `-32601` / `-32700`), and `initialize.protocolVersion` allowlist negotiation (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`).
+- **Live Mission Control Trace UI**: On-demand `/api/tasks/traces` timeline in `hypersabmemory dashboard` with full XSS escaping, explicit missing-trace empty states (`No trace recorded for this task.`), manual Refresh, and opt-in 10s auto-refresh that pauses on `visibilitychange`.
+- **Hardened proof & multi-repo benchmark harness (`relayProof.ts`)**: Resumable manifest-driven evaluation with content-bound manifest hashing (including oracle, injected, and handoff contents), conservative token capping (`max(ceil(chars/3.2), ceil(words*1.35)) <= 600`), fail-closed oracle-term/assertion leak screening across hints and `acceptanceCriteria`, strict fail-before (rejecting spawn errors, timeouts, signals, and setup/dependency failures), external immutable oracle snapshot+restore, distinct `capsule-1.6.1` vs `framing-only` arms, `repoId`-scoped resume/pairing keys, and first-attempt freeze with unconditional pass rates.
+
+### Changed
+
+- **Opt-in verified AST edit slice (`handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`)**: Defaults to `full` (verified AST slice, SHA-256 pinned edges, `execution: "unverified"`). Includes body-aware target excerpts past leading import/require boilerplate, preserved `decisions` (`Prior notes(data)`), degenerate README label suppression, portable host-path normalization in `Reported check`, and a conservative `<= 600` token ceiling.
+  - **Development benchmark (`dev-blocks-r3`, 2 blocks x 2 scenarios x 4 arms, 16/16 oracle pass on `gpt-6.3-astra`)**: **+33.3% fewer tools** and **+24.7% fewer tokens** vs v1.6.1 capsules (**+40.0% fewer tools** and **+30.0% fewer tokens** vs cold).
+  - **Wave 1 Part A (ParcelDesk 4-arm, 16/16 oracle pass on `gpt-6.3-astra`, seed `1700` whole-block bootstrap)**: `full` vs `summary-note` **+12.73% `[+2.04%, +22.70%]`**; vs `cold` `+7.87% [-2.00%, +17.34%]`; vs `capsule-1.6.1` `+6.08% [-19.06%, +24.83%]`.
+  - **Wave 1 Part B (multi-repo generalization, 6/6 oracle pass, `oracleModified: false` in v2)**: On TS/ESM `invoicekit-ts-esm` (11 AST edges, tightened non-spoiling manifest at `6f43f67`), `full` (`58,880` tok) beat `summary-note` (`73,617` tok, `-20.0%`) and matched `cold` tool count (`3`). Non-JS Python `shiftgrid-python` fell back gracefully with **0 AST edges** and showed **no AST lift** on the single trial (`94,834` tok / `5` resps vs `57,339–58,537` tok / `4` resps).
+- **Experimental / opt-in surfaces** (remain explicitly labeled experimental): `--native-hooks` (advisory/no-op without an authenticated `channelToken`; `recordObservedCheckpoint` is library-only) and `HSM_EXPERIMENTAL_WRITE_FENCING=1` (SQLite WAL edit claims, off by default).
+
 ## [1.7.0-preview.1] - 2026-12-21
 
 > **Developer Preview (`--tag preview`)**: Promotes verified AST edit slicing (`full`) to the default inside opt-in `--surgical` / `surgical: true`, hardens reversible setup/remove, and adds opt-in experimental preview surfaces. Legacy default `handoff` and default MCP `task_context` remain unchanged.
