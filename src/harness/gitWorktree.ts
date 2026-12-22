@@ -28,13 +28,30 @@ export type GitWorktreeResolution =
 
 /** Resolve real filesystem path including symlinks and Windows 8.3 short names. */
 export function canonicalPath(targetPath: string): string {
+  const realpath = (p: string): string =>
+    process.platform === 'win32' ? fs.realpathSync.native(p) : fs.realpathSync(p);
   const resolved = path.resolve(targetPath);
   try {
-    return process.platform === 'win32'
-      ? fs.realpathSync.native(resolved)
-      : fs.realpathSync(resolved);
+    return realpath(resolved);
   } catch {
-    return resolved;
+    // Walk up to the nearest existing ancestor so non-existent children under
+    // symlinked or 8.3 short roots (macOS /var -> /private/var, Windows RUNNER~1)
+    // still canonicalize consistently with existing paths.
+    const missingSegments: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      missingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(realpath(current), ...missingSegments);
+      } catch {
+        // Keep walking up.
+      }
+    }
   }
 }
 
