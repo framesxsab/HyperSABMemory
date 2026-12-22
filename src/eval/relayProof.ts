@@ -33,8 +33,8 @@ import {
   type SessionBinding
 } from '../hooks/relayLifecycle.js';
 import { RelayClaimsStore } from '../memory/relayClaims.js';
-import { TaskLedger } from '../memory/taskLedger.js';
-import { runCodex, type BenchTurn } from './relayCodex.js';
+import { TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
+import { createIsolatedCodexHome, runCodex, type BenchRequest, type BenchTurn } from './relayCodex.js';
 import {
   checkout,
   credit,
@@ -1160,12 +1160,63 @@ export async function runDeterministicProofSuite(
   return report!;
 }
 
-// --- Resumable Live-Trial Runner (replaces ad-hoc live-ablation.mjs) ---
+// --- Competent Plain Summary Comparator & Resumable Live-Trial Runner ---
+
+export const SUMMARY_NOTE_TOKEN_BUDGET = 600;
+
+/**
+ * Builds an ordinary A-authored <=600-token plain prose handoff note.
+ * Deliberately excludes verified AST caller/dependency edges, hash-pinned drift hunks,
+ * SHA-256 digests, and hidden test answers so live benchmarks test whether verified
+ * AST slices genuinely beat a competent human/agent summary note.
+ */
+export function buildCompetentSummaryNote(
+  task: Pick<TaskRecord, 'goal' | 'summary' | 'nextAction' | 'constraints' | 'acceptanceCriteria' | 'decisions' | 'sourceRefs' | 'quarantines'>,
+  options: { maxTokens?: number } = {}
+): string {
+  const maxTokens = options.maxTokens ?? SUMMARY_NOTE_TOKEN_BUDGET;
+  const lines: string[] = [
+    `Handoff note for next agent:`,
+    `Goal: ${task.goal.trim()}`
+  ];
+  if (task.summary?.trim()) {
+    lines.push(`Summary: ${task.summary.trim()}`);
+  }
+  if (task.nextAction?.trim()) {
+    lines.push(`Next step: ${task.nextAction.trim()}`);
+  }
+  if (task.sourceRefs.length > 0) {
+    const plainPaths = [...new Set(task.sourceRefs.map((s) => s.path))];
+    lines.push(`Files mentioned: ${plainPaths.join(', ')}`);
+  }
+  if (task.constraints.length > 0) {
+    lines.push(`Constraints: ${task.constraints.join('; ')}`);
+  }
+  if (task.acceptanceCriteria.length > 0) {
+    lines.push(`Done when: ${task.acceptanceCriteria.join('; ')}`);
+  }
+  if (task.decisions.length > 0) {
+    lines.push(`Prior notes: ${task.decisions.join(' | ')}`);
+  }
+  if (task.quarantines && task.quarantines.length > 0) {
+    for (const q of task.quarantines) {
+      const targetList = q.targetFiles.length > 0 ? ` [${q.targetFiles.join(', ')}]` : '';
+      lines.push(`Avoid repeating: ${q.hypothesis}${targetList} — hit ${q.failureSignature}.`);
+    }
+  }
+  const text = lines.join('\n');
+  if (TokenCompressor.estimateTokens(text) <= maxTokens) {
+    return text;
+  }
+  return TokenCompressor.compressText(text, maxTokens);
+}
+
+export type LiveTrialArm = 'capsule-1.6.1' | 'framing-only' | 'summary-note' | 'full';
 
 export interface LiveTrialSpec {
   blockId: string;
   scenario: typeof trap | typeof drift;
-  arm: 'capsule-1.6.1' | 'framing-only' | 'full';
+  arm: LiveTrialArm;
   seed: number;
   model: string;
   revision: string;
@@ -1346,10 +1397,12 @@ export async function runLiveTrialSuite(
       const task = ledger.get(created.id);
       const sliceText = options.buildContext
         ? options.buildContext(dir, task, spec.arm)
-        : buildSurgicalEditSlice(dir, task, {
-            sliceMode: spec.arm === 'full' ? 'full' : 'framing-only',
-            ...(spec.arm === 'full' ? { experimentalAst: true } : {})
-          }).text;
+        : spec.arm === 'summary-note'
+          ? buildCompetentSummaryNote(task)
+          : buildSurgicalEditSlice(dir, task, {
+              sliceMode: spec.arm === 'full' ? 'full' : 'framing-only',
+              ...(spec.arm === 'full' ? { experimentalAst: true } : {})
+            }).text;
       const promptText = prompts[spec.scenario];
       const startingFingerprints = fingerprintWorkspace(dir);
 
@@ -1436,6 +1489,415 @@ export async function runLiveTrialSuite(
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
   return { manifest, records, skipped, warnings };
+}
+
+// --- Manifest-Driven Real Multi-Repo Generalization Harness ---
+
+export type RealRepoArm = 'cold' | 'summary-note' | 'capsule-1.6.1' | 'framing-only' | 'full';
+
+export interface RealRepoCommandSpec {
+  argv: string[];
+  timeoutMs?: number;
+}
+
+export interface RealRepoTaskSpec {
+  taskId: string;
+  repoId: string;
+  language?: string;
+  blockId: string;
+  seed: number;
+  prompt: string;
+  repoDir?: string;
+  snapshotFiles?: Record<string, string>;
+  baseCommit?: string;
+  injectFiles?: Record<string, string>;
+  sourceRefs: string[];
+  acceptanceCriteria?: string[];
+  handoffSummary?: string;
+  nextAction?: string;
+  decisions?: string[];
+  rejectedApproaches?: Array<{ hypothesis: string; targetFiles: string[]; failureSignature: string }>;
+  testCommand: RealRepoCommandSpec;
+  arms: RealRepoArm[];
+}
+
+export interface RealRepoManifest {
+  schemaVersion: string;
+  revision: string;
+  model: string;
+  tasks: RealRepoTaskSpec[];
+  manifestHash?: string;
+  signatureSha256?: string;
+}
+
+export interface RealRepoTrialRecord {
+  manifestHash: string;
+  taskId: string;
+  repoId: string;
+  language: string;
+  blockId: string;
+  arm: RealRepoArm;
+  seed: number;
+  model: string;
+  revision: string;
+  attemptId: string;
+  completedAt: string;
+  failBeforeExitCode: number;
+  passAfterExitCode: number;
+  passAfterOk: boolean;
+  isolatedCodexHomeUsed: boolean;
+  promptSha256: string;
+  sliceSha256: string;
+  sliceText: string;
+  estimatedSliceTokens: number;
+  wallMs: number;
+  toolCount: number;
+  responseCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  answer: string;
+  passed: boolean;
+}
+
+export interface RealRepoBootstrapSummary {
+  comparator: RealRepoArm;
+  candidate: 'full';
+  blockClustered: BootstrapCIResult;
+  repoClustered: BootstrapCIResult;
+}
+
+export interface RealRepoBenchmarkResult {
+  manifestHash: string;
+  records: RealRepoTrialRecord[];
+  skipped: number;
+  failedAttempts: number;
+  bootstrap: RealRepoBootstrapSummary[];
+  warnings: string[];
+}
+
+export function computeRealRepoManifestHash(manifest: Omit<RealRepoManifest, 'manifestHash' | 'signatureSha256'>): string {
+  const canonical = {
+    schemaVersion: manifest.schemaVersion,
+    revision: manifest.revision,
+    model: manifest.model,
+    tasks: [...manifest.tasks]
+      .map((t) => ({
+        taskId: t.taskId,
+        repoId: t.repoId,
+        language: t.language ?? 'unspecified',
+        blockId: t.blockId,
+        seed: t.seed,
+        prompt: t.prompt,
+        baseCommit: t.baseCommit ?? null,
+        sourceRefs: [...t.sourceRefs].sort(),
+        arms: [...t.arms].sort(),
+        testCommand: t.testCommand.argv
+      }))
+      .sort((a, b) => a.repoId.localeCompare(b.repoId) || a.taskId.localeCompare(b.taskId) || a.seed - b.seed)
+  };
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex');
+}
+
+function copyTreeFiltered(src: string, dest: string): void {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyTreeFiltered(from, to);
+    else if (entry.isFile()) fs.copyFileSync(from, to);
+  }
+}
+
+function runCommandNoShell(cwd: string, cmd: RealRepoCommandSpec): { exitCode: number; stdout: string; stderr: string } {
+  if (!cmd.argv.length) {
+    throw new Error('RealRepoCommandSpec.argv must be non-empty.');
+  }
+  const res = spawnSync(cmd.argv[0], cmd.argv.slice(1), {
+    cwd,
+    shell: false,
+    encoding: 'utf8',
+    timeout: cmd.timeoutMs ?? 60_000,
+    windowsHide: true
+  });
+  return {
+    exitCode: typeof res.status === 'number' ? res.status : 1,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? ''
+  };
+}
+
+function buildRealRepoArmContext(dir: string, task: TaskRecord, arm: RealRepoArm): string {
+  if (arm === 'cold') return '';
+  if (arm === 'summary-note') return buildCompetentSummaryNote(task);
+  if (arm === 'full') {
+    return buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true }).text;
+  }
+  return buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' }).text;
+}
+
+/**
+ * Manifest-driven multi-repo generalization runner.
+ * Validates frozen manifest hash (if supplied), enforces fail-before on each task,
+ * runs each arm in an isolated temp checkout + isolated CODEX_HOME, verifies pass-after
+ * with the independent test command, persists redacted JSONL incrementally, and computes
+ * both whole-block and repo-clustered paired bootstrap CIs (default seed 1700).
+ */
+export async function runRealRepoBenchmark(
+  manifestInput: RealRepoManifest,
+  outputDir: string,
+  options: {
+    armRunner?: (req: BenchRequest & { env: NodeJS.ProcessEnv; arm: RealRepoArm; task: RealRepoTaskSpec }) => Promise<BenchTurn>;
+    bootstrapSeed?: number;
+    bootstrapResamples?: number;
+  } = {}
+): Promise<RealRepoBenchmarkResult> {
+  if (!manifestInput || !Array.isArray(manifestInput.tasks) || manifestInput.tasks.length === 0) {
+    throw new Error('runRealRepoBenchmark requires a manifest with at least one task.');
+  }
+  const computedHash = computeRealRepoManifestHash(manifestInput);
+  if (manifestInput.manifestHash && manifestInput.manifestHash !== computedHash) {
+    throw new Error(`Real-repo manifest hash mismatch (${manifestInput.manifestHash.slice(0, 12)} !== ${computedHash.slice(0, 12)}).`);
+  }
+  if (manifestInput.signatureSha256 && manifestInput.signatureSha256 !== computedHash) {
+    throw new Error(`Real-repo manifest signature mismatch (${manifestInput.signatureSha256.slice(0, 12)} !== ${computedHash.slice(0, 12)}).`);
+  }
+
+  fs.mkdirSync(outputDir, { recursive: true });
+  const manifestPath = path.join(outputDir, 'real-repo-manifest.json');
+  const resultsPath = path.join(outputDir, 'real-repo-results.jsonl');
+  const attemptsPath = path.join(outputDir, 'real-repo-attempts.jsonl');
+  const summaryPath = path.join(outputDir, 'real-repo-summary.json');
+  const warningsPath = path.join(outputDir, 'cleanup-warnings.json');
+  const warnings: string[] = [];
+
+  if (fs.existsSync(manifestPath)) {
+    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { manifestHash?: string };
+    if (prior.manifestHash !== computedHash) {
+      throw new Error(`Existing real-repo outputDir belongs to manifest ${String(prior.manifestHash).slice(0, 12)} !== ${computedHash.slice(0, 12)}.`);
+    }
+  } else {
+    fs.writeFileSync(
+      manifestPath,
+      `${JSON.stringify({ ...manifestInput, manifestHash: computedHash, recordedAt: new Date().toISOString() }, null, 2)}\n`,
+      'utf8'
+    );
+  }
+
+  const realResumeKey = (taskId: string, blockId: string, arm: RealRepoArm, seed: number) =>
+    `${computedHash}\0${taskId}\0${blockId}\0${arm}\0${seed}`;
+
+  const existing = new Map<string, RealRepoTrialRecord>();
+  if (fs.existsSync(resultsPath)) {
+    const raw = fs.readFileSync(resultsPath, 'utf8');
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      throw new Error('real-repo-results.jsonl ends with a truncated partial line.');
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const rec = JSON.parse(line) as RealRepoTrialRecord;
+      if (rec.manifestHash === computedHash && rec.passed) {
+        existing.set(realResumeKey(rec.taskId, rec.blockId, rec.arm, rec.seed), rec);
+      }
+    }
+  }
+
+  let skipped = 0;
+  let failedAttempts = 0;
+  const records: RealRepoTrialRecord[] = [];
+  const defaultRunner = async (req: BenchRequest & { env: NodeJS.ProcessEnv }) =>
+    runCodex({ cwd: req.cwd, prompt: req.prompt, context: req.context, files: req.files, model: req.model });
+  const runArm = options.armRunner ?? defaultRunner;
+
+  for (const taskSpec of manifestInput.tasks) {
+    for (const arm of taskSpec.arms) {
+      const key = realResumeKey(taskSpec.taskId, taskSpec.blockId, arm, taskSpec.seed);
+      const prior = existing.get(key);
+      if (prior) {
+        records.push(prior);
+        skipped += 1;
+        continue;
+      }
+
+      const attemptId = randomUUID();
+      const checkoutDir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-real-${taskSpec.repoId}-`));
+      const isolatedHome = createIsolatedCodexHome(process.env);
+      try {
+        if (taskSpec.repoDir) {
+          if (taskSpec.baseCommit && fs.existsSync(path.join(taskSpec.repoDir, '.git'))) {
+            const cloneRes = spawnSync('git', ['clone', '--no-hardlinks', taskSpec.repoDir, checkoutDir], {
+              encoding: 'utf8',
+              windowsHide: true
+            });
+            if (cloneRes.status !== 0) {
+              throw new Error(`git clone failed for ${taskSpec.repoId}: ${cloneRes.stderr}`);
+            }
+            const coRes = spawnSync('git', ['checkout', '--detach', taskSpec.baseCommit], {
+              cwd: checkoutDir,
+              encoding: 'utf8',
+              windowsHide: true
+            });
+            if (coRes.status !== 0) {
+              throw new Error(`git checkout ${taskSpec.baseCommit} failed for ${taskSpec.repoId}: ${coRes.stderr}`);
+            }
+          } else {
+            copyTreeFiltered(taskSpec.repoDir, checkoutDir);
+          }
+        } else if (taskSpec.snapshotFiles) {
+          writeFiles(checkoutDir, taskSpec.snapshotFiles);
+        } else {
+          throw new Error(`Task ${taskSpec.taskId} must provide either repoDir or snapshotFiles.`);
+        }
+
+        if (taskSpec.injectFiles) {
+          writeFiles(checkoutDir, taskSpec.injectFiles);
+        }
+
+        const failBefore = runCommandNoShell(checkoutDir, taskSpec.testCommand);
+        if (failBefore.exitCode === 0) {
+          throw new Error(
+            `Task ${taskSpec.taskId} (${taskSpec.repoId}) did not fail before arm execution (exitCode=0).`
+          );
+        }
+
+        const ledger = new TaskLedger(checkoutDir);
+        const created = ledger.createAndClaim({
+          goal: taskSpec.prompt,
+          agentId: 'A',
+          sourceRefs: taskSpec.sourceRefs,
+          acceptanceCriteria: taskSpec.acceptanceCriteria ?? ['Independent test command passes']
+        });
+        ledger.checkpointAndRelease({
+          taskId: created.id,
+          agentId: 'A',
+          expectedRevision: created.revision,
+          leaseGeneration: created.leaseGeneration,
+          summary: taskSpec.handoffSummary,
+          nextAction: taskSpec.nextAction,
+          decisions: taskSpec.decisions,
+          rejectedApproaches: taskSpec.rejectedApproaches,
+          checks: [taskSpec.testCommand.argv.join(' ')]
+        });
+        const task = ledger.get(created.id);
+        const sliceText = buildRealRepoArmContext(checkoutDir, task, arm);
+        const files = Object.keys(fingerprintWorkspace(checkoutDir));
+
+        const t0 = performance.now();
+        const turn = await runArm({
+          cwd: checkoutDir,
+          prompt: taskSpec.prompt,
+          context: sliceText,
+          files,
+          model: manifestInput.model,
+          env: isolatedHome.env,
+          arm,
+          task: taskSpec
+        });
+        const wallMs = Math.round(performance.now() - t0);
+        if (turn.model !== manifestInput.model) {
+          throw new Error(`Model drift detected: pinned ${manifestInput.model}, observed ${turn.model}`);
+        }
+
+        const passAfter = runCommandNoShell(checkoutDir, taskSpec.testCommand);
+        const passAfterOk = passAfter.exitCode === 0;
+        const inputTokens = turn.responses.reduce((s, r) => s + r.inputTokens, 0);
+        const cachedInputTokens = turn.responses.reduce((s, r) => s + r.cachedInputTokens, 0);
+        const outputTokens = turn.responses.reduce((s, r) => s + r.outputTokens, 0);
+
+        const record: RealRepoTrialRecord = {
+          manifestHash: computedHash,
+          taskId: taskSpec.taskId,
+          repoId: taskSpec.repoId,
+          language: taskSpec.language ?? 'unspecified',
+          blockId: taskSpec.blockId,
+          arm,
+          seed: taskSpec.seed,
+          model: turn.model,
+          revision: manifestInput.revision,
+          attemptId,
+          completedAt: new Date().toISOString(),
+          failBeforeExitCode: failBefore.exitCode,
+          passAfterExitCode: passAfter.exitCode,
+          passAfterOk,
+          isolatedCodexHomeUsed: isolatedHome.env.CODEX_HOME === isolatedHome.dir,
+          promptSha256: createHash('sha256').update(taskSpec.prompt, 'utf8').digest('hex'),
+          sliceSha256: createHash('sha256').update(sliceText, 'utf8').digest('hex'),
+          sliceText,
+          estimatedSliceTokens: TokenCompressor.estimateTokens(sliceText),
+          wallMs,
+          toolCount: turn.tools.length,
+          responseCount: turn.responses.length,
+          inputTokens,
+          cachedInputTokens,
+          outputTokens,
+          totalTokens: turn.tokens,
+          answer: turn.answer,
+          passed: passAfterOk
+        };
+
+        const serialized = serializeSafeRecord(record, 4000);
+        const parsed = JSON.parse(serialized) as RealRepoTrialRecord;
+        appendJsonlAtomic(parsed.passed ? resultsPath : attemptsPath, serialized);
+        if (parsed.passed) {
+          existing.set(key, parsed);
+        } else {
+          failedAttempts += 1;
+        }
+        records.push(parsed);
+      } finally {
+        isolatedHome.cleanup();
+        try {
+          fs.rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        } catch (err) {
+          warnings.push(`Cleanup warning for ${taskSpec.taskId}/${arm}: ${String(err)}`);
+        }
+      }
+    }
+  }
+
+  // Pair comparator arms against 'full' on matching (taskId, blockId, seed)
+  const bootstrap: RealRepoBootstrapSummary[] = [];
+  const seed = options.bootstrapSeed ?? DEFAULT_BOOTSTRAP_SEED;
+  const resamples = options.bootstrapResamples ?? DEFAULT_BOOTSTRAP_RESAMPLES;
+  const byKey = new Map<string, RealRepoTrialRecord>();
+  for (const r of records) {
+    if (r.passed) byKey.set(`${r.taskId}\0${r.blockId}\0${r.seed}\0${r.arm}`, r);
+  }
+  const comparators: RealRepoArm[] = ['cold', 'summary-note', 'capsule-1.6.1', 'framing-only'];
+  for (const comparator of comparators) {
+    const pairs: BootstrapPair[] = [];
+    for (const r of records) {
+      if (r.arm !== 'full' || !r.passed) continue;
+      const baseRec = byKey.get(`${r.taskId}\0${r.blockId}\0${r.seed}\0${comparator}`);
+      if (!baseRec || baseRec.totalTokens <= 0) continue;
+      pairs.push({
+        baseline: baseRec.totalTokens,
+        candidate: r.totalTokens,
+        blockId: r.blockId,
+        repoId: r.repoId
+      });
+    }
+    if (pairs.length > 0) {
+      bootstrap.push({
+        comparator,
+        candidate: 'full',
+        blockClustered: pairedBootstrapCI(pairs, { seed, resamples, clusterBy: 'block' }),
+        repoClustered: pairedBootstrapCI(pairs, { seed, resamples, clusterBy: 'repo' })
+      });
+    }
+  }
+
+  if (warnings.length > 0) {
+    fs.writeFileSync(warningsPath, `${serializeSafeRecord({ warnings, recordedAt: new Date().toISOString() })}\n`, 'utf8');
+  }
+  fs.writeFileSync(
+    summaryPath,
+    `${serializeSafeRecord({ manifestHash: computedHash, total: records.length, skipped, failedAttempts, bootstrap, warnings })}\n`,
+    'utf8'
+  );
+  return { manifestHash: computedHash, records, skipped, failedAttempts, bootstrap, warnings };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

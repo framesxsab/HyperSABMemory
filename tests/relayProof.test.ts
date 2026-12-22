@@ -2,15 +2,22 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
+  buildCompetentSummaryNote,
+  computeRealRepoManifestHash,
   pairedBootstrapCI,
   PROOF_SCHEMA_VERSION,
   redactArtifactText,
   runDeterministicProofSuite,
   runLiveTrialSuite,
+  runRealRepoBenchmark,
   runResumableProofManifest,
-  serializeSafeRecord
+  serializeSafeRecord,
+  type RealRepoManifest
 } from '../src/eval/relayProof.js';
+import { TokenCompressor } from '../src/harness/tokenCompressor.js';
+import { TaskLedger } from '../src/memory/taskLedger.js';
 import { createIsolatedCodexHome } from '../src/eval/relayCodex.js';
 import { trap } from '../src/eval/relayFixture.js';
 
@@ -241,4 +248,173 @@ describe('Phase 4: Versioned Proof Harness (relayProof)', () => {
     expect(fs.existsSync(path.join(artDir, 'deterministic-proof.json'))).toBe(true);
     expect(fs.existsSync(path.join(artDir, 'manifest.json'))).toBe(true);
   }, 45_000);
+
+  it('builds a <=600-token plain-prose summary-note comparator with no AST edges, drift hunks, or SHA-256 hashes', () => {
+    const ws = makeTmp('hm-summary-note-');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'a.js'), 'export const x = 1;\n', 'utf8');
+    const ledger = new TaskLedger(ws);
+    const created = ledger.createAndClaim({
+      goal: 'Fix billing calculation without repeating old bug',
+      acceptanceCriteria: ['All unit tests pass'],
+      constraints: ['Preserve public API'],
+      sourceRefs: ['src/a.js'],
+      agentId: 'A'
+    });
+    ledger.checkpointAndRelease({
+      taskId: created.id,
+      agentId: 'A',
+      expectedRevision: created.revision,
+      leaseGeneration: created.leaseGeneration,
+      summary: 'Checked src/a.js and found rounding mismatch.',
+      nextAction: 'Adjust rounding helper',
+      decisions: ['Keep integer cents internally'],
+      rejectedApproaches: [
+        { hypothesis: 'float truncation', targetFiles: ['src/a.js'], failureSignature: 'AssertionError: 199 !== 200' }
+      ]
+    });
+    const note = buildCompetentSummaryNote(ledger.get(created.id));
+    expect(TokenCompressor.estimateTokens(note)).toBeLessThanOrEqual(600);
+    expect(note).toContain('Fix billing calculation');
+    expect(note).toContain('Keep integer cents internally');
+    expect(note).toContain('Avoid repeating: float truncation');
+    // Must NOT include verified AST edge notation, drift hunks, or 64-hex SHA-256 digests
+    expect(note).not.toMatch(/[a-f0-9]{64}/);
+    expect(note).not.toContain('@@ ');
+    expect(note).not.toContain('->');
+    expect(note).not.toContain('SURGICAL');
+  });
+
+  it('runs manifest-driven multi-repo benchmark across TS/ESM and non-JS fallback fixtures with fail-before, pass-after, and clustered bootstrap CIs', async () => {
+    const outDir = makeTmp('hm-real-repo-out-');
+    // Detect portable Python executable for the non-JS fallback fixture.
+    const pythonExe = ['python', 'python3'].find((exe) => spawnSync(exe, ['--version'], { stdio: 'ignore' }).status === 0);
+    const nonJsLang = pythonExe ? 'python' : 'sh';
+    const nonJsFiles: Record<string, string> = pythonExe
+      ? {
+          'calc.py': 'def discount(price):\n    return price - 1\n',
+          'test_calc.py': 'import calc\nassert calc.discount(100) == 90, f"got {calc.discount(100)}"\n'
+        }
+      : {
+          'calc.txt': '99\n',
+          'test.mjs': "import fs from 'node:fs'; if (fs.readFileSync('calc.txt','utf8').trim() !== '90') process.exit(1);\n"
+        };
+    const nonJsCmd = pythonExe ? [pythonExe, 'test_calc.py'] : [process.execPath, 'test.mjs'];
+
+    const baseManifest: Omit<RealRepoManifest, 'manifestHash' | 'signatureSha256'> = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'rev-real-1',
+      model: 'mock-deterministic-model',
+      tasks: [
+        {
+          taskId: 'ts-esm-sum',
+          repoId: 'repo-ts-esm',
+          language: 'ts',
+          blockId: 'b1',
+          seed: 1,
+          prompt: 'Fix exported sum helper so callers receive a + b',
+          snapshotFiles: {
+            'src/math.ts': 'export function sum(a: number, b: number): number { return a - b; }\n',
+            'src/app.ts': "import { sum } from './math.ts';\nexport const run = () => sum(4, 6);\n",
+            'test/sum.test.mjs': "import assert from 'node:assert/strict';\nimport fs from 'node:fs';\nconst body = fs.readFileSync('src/math.ts', 'utf8');\nassert.match(body, /a\\s*\\+\\s*b/);\n"
+          },
+          sourceRefs: ['src/math.ts', 'src/app.ts'],
+          handoffSummary: 'sum subtracts instead of adding',
+          nextAction: 'Change a - b to a + b in src/math.ts',
+          decisions: ['Keep sum signature unchanged'],
+          testCommand: { argv: [process.execPath, 'test/sum.test.mjs'] },
+          arms: ['summary-note', 'full']
+        },
+        {
+          taskId: 'py-discount',
+          repoId: 'repo-nonjs',
+          language: nonJsLang,
+          blockId: 'b2',
+          seed: 2,
+          prompt: 'Fix discount calculation so 100 returns 90',
+          snapshotFiles: nonJsFiles,
+          sourceRefs: [pythonExe ? 'calc.py' : 'calc.txt'],
+          handoffSummary: 'discount subtracts wrong amount',
+          nextAction: 'Return 10% off price',
+          testCommand: { argv: nonJsCmd },
+          arms: ['summary-note', 'full']
+        }
+      ]
+    };
+    const manifestHash = computeRealRepoManifestHash(baseManifest);
+    const manifest: RealRepoManifest = { ...baseManifest, manifestHash };
+
+    // Tampered hash MUST fail closed
+    await expect(
+      runRealRepoBenchmark({ ...manifest, manifestHash: '0'.repeat(64) }, outDir)
+    ).rejects.toThrow(/manifest hash mismatch/i);
+
+    const seenContexts: Record<string, string> = {};
+    const result = await runRealRepoBenchmark(manifest, outDir, {
+      bootstrapSeed: 1700,
+      bootstrapResamples: 500,
+      armRunner: async (req) => {
+        expect(req.env.CODEX_HOME).toBeDefined();
+        seenContexts[`${req.task.taskId}:${req.arm}`] = req.context;
+        if (req.task.taskId === 'ts-esm-sum') {
+          fs.writeFileSync(
+            path.join(req.cwd, 'src', 'math.ts'),
+            'export function sum(a: number, b: number): number { return a + b; }\n',
+            'utf8'
+          );
+        } else if (pythonExe) {
+          fs.writeFileSync(
+            path.join(req.cwd, 'calc.py'),
+            'def discount(price):\n    return price - 10\n',
+            'utf8'
+          );
+        } else {
+          fs.writeFileSync(path.join(req.cwd, 'calc.txt'), '90\n', 'utf8');
+        }
+        const total = req.arm === 'full' ? 8000 : 12000;
+        return {
+          model: 'mock-deterministic-model',
+          answer: 'Fixed cleanly api_key=sk-shouldneverpersist12345',
+          tokens: total,
+          tools: [],
+          responses: [{ inputTokens: total - 200, cachedInputTokens: 0, outputTokens: 200, calls: [] }]
+        };
+      }
+    });
+
+    expect(result.records).toHaveLength(4);
+    expect(result.failedAttempts).toBe(0);
+    expect(result.records.every((r) => r.passed && r.failBeforeExitCode !== 0 && r.passAfterExitCode === 0)).toBe(true);
+    expect(result.records.every((r) => r.isolatedCodexHomeUsed)).toBe(true);
+    // Verify summary-note stays plain prose while full slice runs AST/fallback cleanly
+    expect(seenContexts['ts-esm-sum:summary-note']).not.toMatch(/[a-f0-9]{64}/);
+    expect(seenContexts['ts-esm-sum:full'].length).toBeGreaterThan(0);
+    expect(seenContexts['py-discount:full'].length).toBeGreaterThan(0);
+
+    // Clustered bootstrap CIs (seed 1700)
+    expect(result.bootstrap).toHaveLength(1);
+    expect(result.bootstrap[0].comparator).toBe('summary-note');
+    expect(result.bootstrap[0].blockClustered.seed).toBe(1700);
+    expect(result.bootstrap[0].blockClustered.clusterBy).toBe('block');
+    expect(result.bootstrap[0].blockClustered.clusters).toBe(2);
+    expect(result.bootstrap[0].repoClustered.clusterBy).toBe('repo');
+    expect(result.bootstrap[0].repoClustered.clusters).toBe(2);
+    expect(result.bootstrap[0].repoClustered.ratioOfSumsSaving).toBeCloseTo(1 / 3, 4);
+
+    // Persisted JSONL traces are redacted
+    const jsonl = fs.readFileSync(path.join(outDir, 'real-repo-results.jsonl'), 'utf8');
+    expect(jsonl).not.toContain('sk-shouldneverpersist12345');
+    expect(jsonl).toContain('[REDACTED]');
+    expect(fs.existsSync(path.join(outDir, 'real-repo-summary.json'))).toBe(true);
+
+    // Re-running skips all 4 completed trials cleanly
+    const resumed = await runRealRepoBenchmark(manifest, outDir, {
+      bootstrapSeed: 1700,
+      bootstrapResamples: 500,
+      armRunner: async () => {
+        throw new Error('Should not rerun completed trials');
+      }
+    });
+    expect(resumed.skipped).toBe(4);
+  }, 30_000);
 });
