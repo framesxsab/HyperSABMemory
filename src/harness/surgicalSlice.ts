@@ -291,6 +291,27 @@ function collectCandidatePaths(
   return out;
 }
 
+const HOST_BIN_PREFIX_RE =
+  /^(?:"([^"]*[/\\])(node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?"|'([^']*[/\\])(node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?'|(?:[A-Za-z]:)?[^\s"'`]*[/\\](node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?)(?=\s|$)/i;
+
+/**
+ * Normalizes host-specific absolute executable paths in reported check commands
+ * (e.g., C:\nvm4w\nodejs\node.exe, C:\Python314\python.exe, /usr/local/bin/node)
+ * into portable command names (node, python, python3, npm, npx).
+ */
+export function normalizeHostCommand(command: string): string {
+  const trimmed = command.trim();
+  const match = HOST_BIN_PREFIX_RE.exec(trimmed);
+  if (!match) return trimmed;
+  const rawBin = (match[2] ?? match[4] ?? match[5] ?? '').toLowerCase();
+  const portable = rawBin.startsWith('python3')
+    ? 'python3'
+    : rawBin.startsWith('python')
+      ? 'python'
+      : rawBin;
+  return `${portable}${trimmed.slice(match[0].length)}`;
+}
+
 function readCheckPlan(
   workspaceDir: string,
   lastObservedChecks: string[],
@@ -300,7 +321,7 @@ function readCheckPlan(
   allowedMeta: ReadonlySet<string>
 ): SurgicalCheckPlan {
   const base: SurgicalCheckPlan = {
-    lastObservedChecks: lastObservedChecks.slice(0, 3).map((c) => sanitizeDataLine(c, 80)),
+    lastObservedChecks: lastObservedChecks.slice(0, 3).map((c) => sanitizeDataLine(normalizeHostCommand(c), 80)),
     equivalenceNote: 'Reported checks are untrusted historical hints; node --test and npm test have distinct discovery semantics.'
   };
   // Apply full Git-ignore, secret, symlink, hardlink, and boundary checks uniformly to package.json!
@@ -309,7 +330,7 @@ function readCheckPlan(
   if (!safePkg) return base;
   try {
     const parsed = JSON.parse(safePkg.safeText) as { scripts?: Record<string, unknown> };
-    const testScript = typeof parsed?.scripts?.test === 'string' ? parsed.scripts.test.trim() : undefined;
+    const testScript = typeof parsed?.scripts?.test === 'string' ? normalizeHostCommand(parsed.scripts.test) : undefined;
     if (testScript && ALLOWED_TEST_SCRIPT_RE.test(testScript) && !/[;&|`$<>]/.test(testScript)) {
       return {
         packageJsonSha256: safePkg.sha256,
@@ -340,8 +361,13 @@ function readReadmeConstraints(
   for (const rawLine of safeReadme.safeText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.length > 160) continue;
-    if (constraintRe.test(line)) {
-      lines.push(sanitizeDataLine(line, 120));
+    const cleaned = line.replace(/^[-*+]\s+/, '').trim();
+    const words = cleaned.replace(/[:.,;!?]+$/g, '').split(/\s+/).filter(Boolean);
+    // Suppress degenerate label/heading stubs such as "Contract:" or 1-2 word fragments.
+    if (cleaned.endsWith(':') && words.length <= 3) continue;
+    if (words.length < 3 || cleaned.length < 18) continue;
+    if (constraintRe.test(cleaned)) {
+      lines.push(sanitizeDataLine(cleaned, 120));
       if (lines.length >= 2) break;
     }
   }
@@ -374,15 +400,59 @@ function readScopedDirtyStatus(workspaceDir: string, paths: string[]): { status:
   }
 }
 
+const IMPORT_LINE_RE =
+  /^(?:import\s+(?:type\s+)?(?:(?:\{[^}]*\}|\*\s+as\s+\w+|\w+(?:\s*,\s*\{[^}]*\})?)\s+from\s+)?['"][^'"]+['"];?|import\s+[\w.]+(?:\s+as\s+\w+)?;?|from\s+[\w.]+\s+import\s+.+|(?:const|let|var)\s+(?:\{[^}]*\}|\w+)\s*=\s*require\s*\(['"][^'"]+['"]\)(?:\.\w+)?;?)$/;
+const EXEC_BODY_START_RE =
+  /^(?:export\s+(?:default\s+)?(?:async\s+)?function\b|(?:async\s+)?function\b|export\s+const\s+\w+\s*=|exports\.\w+\s*=|module\.exports\s*=|def\s+\w+\s*\(|class\s+\w+)/;
+
 function extractVerifiedTargetExcerpt(inspection: TaskSourceContentInspection | undefined): string[] {
   if (!inspection?.safeText) return [];
+  const rawLines = inspection.safeText.split(/\r?\n/);
+  const isPython = /\.py$/i.test(inspection.path);
+  const contentLines: Array<{ lineNo: number; text: string }> = [];
+  let inMultilineImport = false;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) continue;
+    if (isPython && trimmed.startsWith('#')) continue;
+    if (trimmed.length > 120) continue; // Never splice mid-evidence line!
+    if (inMultilineImport) {
+      if (/\bfrom\s+['"][^'"]+['"]/.test(trimmed) || trimmed.endsWith(')')) inMultilineImport = false;
+      continue;
+    }
+    if (/^import\s*\{/.test(trimmed) && !/\}/.test(trimmed)) {
+      inMultilineImport = true;
+      continue;
+    }
+    contentLines.push({ lineNo: i + 1, text: trimmed });
+  }
+  if (contentLines.length === 0) return [];
+
+  // Skip leading import/require boilerplate when implementation body lines exist after it.
+  let bodyStart = 0;
+  while (bodyStart < contentLines.length && IMPORT_LINE_RE.test(contentLines[bodyStart].text)) {
+    bodyStart += 1;
+  }
+  const pool = bodyStart < contentLines.length ? contentLines.slice(bodyStart) : contentLines;
+
+  // For longer files containing leading type/interface blocks, advance to the first executable body.
+  let startIdx = 0;
+  if (pool.length > 10) {
+    const execIdx = pool.findIndex((item) => EXEC_BODY_START_RE.test(item.text));
+    if (execIdx > 0 && execIdx <= 24) {
+      startIdx = execIdx;
+    }
+  }
+  const maxLines = 10;
+  const maxTotalChars = 420;
   const out: string[] = [];
-  const lines = inspection.safeText.split(/\r?\n/);
-  for (let i = 0; i < lines.length && out.length < 3; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
-    if (trimmed.length > 100) continue; // Never splice mid-evidence line!
-    out.push(`L${i + 1}: ${trimmed}`);
+  let usedChars = 0;
+  for (let i = startIdx; i < pool.length && out.length < maxLines; i += 1) {
+    const formatted = `L${pool[i].lineNo}: ${pool[i].text}`;
+    if (out.length > 0 && usedChars + formatted.length + 3 > maxTotalChars) break;
+    out.push(formatted);
+    usedChars += formatted.length + (out.length > 1 ? 3 : 0);
   }
   return out;
 }
@@ -817,19 +887,23 @@ export function buildSurgicalEditSlice(
 
   // Optional blocks ordered by diagnostic value (never splicing mid-line or mid-evidence!).
   const optionalLines: string[] = [];
-  // Include short verified target excerpt whenever primaryTarget ITSELF is current
-  // (never suppress an unchanged target's excerpt just because a different dependency drifted).
+  // Include verified target excerpt (body-aware past leading imports) whenever primaryTarget ITSELF is current.
   const primaryIsCurrent = Boolean(
     primaryTarget &&
     !hashContradiction &&
     allPins.some((p) => p.path === primaryTarget && p.status === 'current' && p.classification !== 'SUPERSEDED') &&
     !driftedPins.some((p) => p.path === primaryTarget)
   );
-  if (primaryTarget && primaryIsCurrent) {
-    const excerpt = extractVerifiedTargetExcerpt(currentContents.get(primaryTarget));
-    if (excerpt.length > 0) {
-      optionalLines.push(`Excerpt ${JSON.stringify(primaryTarget)}: ${JSON.stringify(excerpt.join(' | '))}`);
-    }
+  const excerptLines = primaryTarget && primaryIsCurrent
+    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget))
+    : [];
+  const excerptLinePrefix = primaryTarget ? `Excerpt ${JSON.stringify(primaryTarget)}: ` : '';
+  // Preserve concise decisions (Prior notes) ahead of lower-priority filler when not drifted.
+  const decisionLines = !drifted
+    ? task.decisions.slice(0, 2).filter((d) => d.trim()).map((d) => `Prior notes(data): ${quoteData(d, 110)}`)
+    : [];
+  for (const dl of decisionLines) {
+    optionalLines.push(dl);
   }
   if (sliceMode === 'full') {
     for (const c of edges.filter((e) => e.kind === 'call').slice(0, 2)) {
@@ -859,6 +933,16 @@ export function buildSurgicalEditSlice(
   }
 
   const chosen = [...mandatoryLines];
+  // Reserve room for body-aware excerpt first (shrinking whole lines only if needed to stay <=600).
+  if (excerptLines.length > 0) {
+    for (let take = excerptLines.length; take >= 1; take -= 1) {
+      const candidateExcerpt = `${excerptLinePrefix}${JSON.stringify(excerptLines.slice(0, take).join(' | '))}`;
+      if (tokenCount([...chosen, candidateExcerpt].join('\n'), extraWrapperChars) <= TASK_CAPSULE_TOKEN_BUDGET) {
+        chosen.push(candidateExcerpt);
+        break;
+      }
+    }
+  }
   for (const line of optionalLines) {
     const candidate = [...chosen, line].join('\n');
     if (tokenCount(candidate, extraWrapperChars) <= TASK_CAPSULE_TOKEN_BUDGET) {

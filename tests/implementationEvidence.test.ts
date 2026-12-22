@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { collectImplementationEvidence, parseModuleForSurgicalSlice, resolveRelativeModulePath, SURGICAL_SLICE_LIMITS } from '../src/memory/implementationEvidence.js';
-import { buildSurgicalEditSlice } from '../src/harness/surgicalSlice.js';
+import { buildSurgicalEditSlice, normalizeHostCommand } from '../src/harness/surgicalSlice.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
@@ -529,6 +529,79 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       expect(slice.coverage.totalBytesRead).toBeLessThanOrEqual(SURGICAL_SLICE_LIMITS.maxTotalBytes);
       expect(slice.coverage.truncated || slice.coverage.deadlineExceeded).toBe(true);
       expect(slice.incomplete).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('v1.7.0 polish: shows body lines past imports, preserves decisions, drops stubby README labels, normalizes host paths, and holds <=600 CLI/MCP caps', () => {
+    expect(normalizeHostCommand('C:\\nvm4w\\nodejs\\node.exe --experimental-strip-types --test test/invoice.test.ts'))
+      .toBe('node --experimental-strip-types --test test/invoice.test.ts');
+    expect(normalizeHostCommand('"C:\\Python314\\python.exe" -m unittest discover -s tests'))
+      .toBe('python -m unittest discover -s tests');
+    expect(normalizeHostCommand('/usr/local/bin/node --test')).toBe('node --test');
+    expect(normalizeHostCommand('/usr/bin/python3 -m pytest')).toBe('python3 -m pytest');
+    expect(normalizeHostCommand('npx vitest run')).toBe('npx vitest run');
+
+    const dir = makeTempRepo({
+      'package.json': JSON.stringify({ name: 'polish-demo', scripts: { test: 'C:\\nvm4w\\nodejs\\node.exe --test test/*.test.js' } }),
+      'README.md': [
+        '# Demo',
+        'Contract:',
+        'Preserve integer minor-unit invariants across all settlement callers.'
+      ].join('\n') + '\n',
+      'src/credit.js': [
+        "const { quote } = require('./clearing');",
+        "const { entry } = require('./entry');",
+        'exports.credit = claim => {',
+        '  const result = quote(claim);',
+        '  return entry(result.reference, claim.grossMinor);',
+        '};'
+      ].join('\n') + '\n',
+      'src/clearing.js': 'exports.quote = claim => ({ reference: claim.id, total: claim.grossMinor });\n',
+      'src/entry.js': 'exports.entry = (ref, amt) => ({ ref, amt });\n'
+    });
+    try {
+      const ledger = new TaskLedger(dir);
+      const created = ledger.createAndClaim({
+        goal: 'Fix credit rounding path',
+        acceptanceCriteria: ['Checks pass'],
+        sourceRefs: ['src/credit.js'],
+        agentId: 'a'
+      });
+      ledger.checkpointAndRelease({
+        taskId: created.id,
+        agentId: 'a',
+        expectedRevision: created.revision,
+        leaseGeneration: created.leaseGeneration,
+        decisions: ['Apply discount before tax using integer minor units.'],
+        checks: ['C:\\nvm4w\\nodejs\\node.exe --test test/*.test.js']
+      });
+      const task = ledger.get(created.id);
+      const slice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full' });
+      expect(slice.estimatedTokens).toBeLessThanOrEqual(600);
+      // Body lines past leading require boilerplate (shows buggy L5!)
+      expect(slice.text).toContain('L5: return entry(result.reference, claim.grossMinor);');
+      expect(slice.text).not.toContain('L1: const { quote } = require');
+      // Decisions preserved ahead of filler
+      expect(slice.text).toContain('Prior notes(data): "Apply discount before tax using integer minor units."');
+      // Degenerate "Contract:" README stub omitted; substantive constraint kept
+      expect(slice.text).not.toContain('README(data): "Contract:"');
+      expect(slice.text).toContain('Preserve integer minor-unit invariants');
+      // Host executable path normalized cleanly
+      expect(slice.text).not.toMatch(/nvm4w|node\.exe/i);
+      expect(slice.text).toContain('Reported check: npm test ("node --test test/*.test.js")');
+
+      // Extreme wrapper caps remain strictly <= 600 tokens
+      const wrap2350 = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2350 });
+      expect(wrap2350.estimatedTokens).toBeLessThanOrEqual(600);
+      const wrap2400 = buildSurgicalEditSlice(dir, task, { extraWrapperChars: 2400 });
+      expect(wrap2400.estimatedTokens).toBeLessThanOrEqual(600);
+
+      // MCP wrapper parity check
+      const mcpRes = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: task.id, surgical: true, sliceMode: 'full' });
+      expect(mcpRes?.isError).not.toBe(true);
+      expect((mcpRes?.structuredContent?.estimatedTokens as number)).toBeLessThanOrEqual(600);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
