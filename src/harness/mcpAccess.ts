@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { formatCliInvocation, formatNpxPackageSpec, getPackageVersion } from '../version.js';
+import type { McpProfile } from '../mcp/toolSchemas.js';
 import { checkContainedWorkspacePath } from './gitWorktree.js';
 import { decodeStrictUtf8, hasJsoncSyntax, parseJsonc, upsertJsoncServerEntry } from './jsonc.js';
 import { recordManagedFiles } from './managedFiles.js';
@@ -29,12 +30,15 @@ export interface ResolveMcpLaunchOptions {
   nodeExecutable?: string;
   /** Override the package version used when formatting `online_npx` fallback args. */
   packageVersion?: string;
+  /** Optional MCP profile (`full` default, `relay` appends `--mcp-profile relay`). */
+  mcpProfile?: McpProfile;
 }
 
 export interface McpConnectOptions {
   hosts?: McpHost[];
   packageVersion?: string;
   trackManagedFiles?: boolean;
+  mcpProfile?: McpProfile;
 }
 
 export interface McpConnectResult {
@@ -113,21 +117,22 @@ function readPackageVersion(packageRoot: string | null | undefined): string | nu
 
 export function resolveMcpLaunch(workspaceDir: string, options: ResolveMcpLaunchOptions = {}): McpLaunch {
   const nodeExecutable = options.nodeExecutable ?? process.execPath;
+  const profileArgs = options.mcpProfile === 'relay' ? ['--mcp-profile', 'relay'] : [];
 
   if (validatePackageCliEntry(workspaceDir)) {
-    return { command: 'node', args: ['dist/cli/index.js', 'mcp'], mode: 'workspace' };
+    return { command: 'node', args: ['dist/cli/index.js', 'mcp', ...profileArgs], mode: 'workspace' };
   }
 
   const consumerLocalEntry = validatePackageCliEntry(path.join(workspaceDir, 'node_modules', 'hypersabmemory'));
   if (consumerLocalEntry) {
-    return { command: nodeExecutable, args: [consumerLocalEntry, 'mcp'], mode: 'installed' };
+    return { command: nodeExecutable, args: [consumerLocalEntry, 'mcp', ...profileArgs], mode: 'installed' };
   }
 
   const packageRoot = options.packageRoot === undefined ? DEFAULT_PACKAGE_ROOT : options.packageRoot;
   if (packageRoot && !isEphemeralNpxCache(packageRoot)) {
     const installedEntry = validatePackageCliEntry(packageRoot);
     if (installedEntry) {
-      return { command: nodeExecutable, args: [installedEntry, 'mcp'], mode: 'installed' };
+      return { command: nodeExecutable, args: [installedEntry, 'mcp', ...profileArgs], mode: 'installed' };
     }
   }
 
@@ -142,9 +147,9 @@ export function resolveMcpLaunch(workspaceDir: string, options: ResolveMcpLaunch
   const pkgSpec = formatNpxPackageSpec(resolvedVersion);
 
   if (process.platform === 'win32') {
-    return { command: 'cmd', args: ['/c', 'npx', '-y', pkgSpec, 'mcp'], mode: 'online_npx' };
+    return { command: 'cmd', args: ['/c', 'npx', '-y', pkgSpec, 'mcp', ...profileArgs], mode: 'online_npx' };
   }
-  return { command: 'npx', args: ['-y', pkgSpec, 'mcp'], mode: 'online_npx' };
+  return { command: 'npx', args: ['-y', pkgSpec, 'mcp', ...profileArgs], mode: 'online_npx' };
 }
 
 export function inspectMcpConfigFile(
@@ -257,7 +262,10 @@ export class McpAccessEngine {
   } {
     const launch = resolveMcpLaunch(
       this.workspaceDir,
-      options.packageVersion ? { packageVersion: options.packageVersion } : {}
+      {
+        ...(options.packageVersion ? { packageVersion: options.packageVersion } : {}),
+        ...(options.mcpProfile ? { mcpProfile: options.mcpProfile } : {})
+      }
     );
     const selectedTargets = options.hosts
       ? MCP_HOST_TARGETS.filter((target) => options.hosts!.includes(target.host))

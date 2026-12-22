@@ -49,7 +49,13 @@ import {
   sourceContainsIdentifier,
   sourceKey
 } from '../memory/groundedSearch.js';
-import { TASK_TOOLS, TASK_LIST_RESOURCE, executeTaskTool, listActiveTasks } from './taskTools.js';
+import { executeTaskTool, listActiveTasks } from './taskTools.js';
+import {
+  getToolsForProfile,
+  RELAY_TOOL_NAMES,
+  STATIC_MCP_RESOURCES,
+  type McpProfile
+} from './toolSchemas.js';
 import { MemoryEvidenceRef, MemoryRecord, MemoryStoreIntegrityError, StructuredMemory } from '../memory/sqliteStore.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from '../hooks/autoCommit.js';
@@ -225,10 +231,15 @@ export class HyperSABMemoryMcpServer {
   public readonly lifecycle: RelayLifecycleEngine;
   private workspaceDir: string;
   private privateStateRoot?: string;
+  public readonly profile: McpProfile;
 
-  constructor(workspaceDir: string = process.cwd(), options: { privateStateRoot?: string } = {}) {
+  constructor(
+    workspaceDir: string = process.cwd(),
+    options: { privateStateRoot?: string; profile?: McpProfile } = {}
+  ) {
     this.workspaceDir = workspaceDir;
     this.privateStateRoot = options.privateStateRoot;
+    this.profile = options.profile ?? 'full';
     // Validate workspace existence first so non-existent paths fail closed before mkdirSync side effects.
     this.tasks = new TaskLedger(workspaceDir);
     this.memory = new TemporalMemoryEngine(workspaceDir);
@@ -265,192 +276,41 @@ export class HyperSABMemoryMcpServer {
   }
 
   private setupHandlers(): void {
-    // List available MCP tools
+    // List available MCP tools (profile-scoped: full=18, relay=4)
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
-        tools: [
-          {
-            name: 'hypersabmemory_get_context',
-            description: 'Idle turns return only a precise query match or empty text. Request full for the complete context header.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'Specific phrase or file name for idle context' },
-                full: { type: 'boolean', description: 'Explicitly request the workspace header' },
-                activeFile: { type: 'string', description: 'Currently focused file path' },
-                cursorLine: { type: 'number', description: 'Cursor line position' }
-              }
-            }
-          },
-          {
-            name: 'hypersabmemory_remember',
-            description: 'Save a persistent architectural memory or key decision into the temporal memory store. Optional structured dimensions: intent (why it happened), artifacts (files/modules involved), errorsAndFixes (what broke and the fix), nextSteps (what remains open).',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                category: {
-                  type: 'string',
-                  enum: ['architecture', 'decision', 'bug', 'symbol', 'general'],
-                  description: 'Memory category'
-                },
-                content: { type: 'string', description: 'Insight or decision content' },
-                tags: { type: 'array', items: { type: 'string' }, description: 'Searchable tags' },
-                intent: { type: 'string', description: 'Why the work/decision happened' },
-                artifacts: { type: 'array', items: { type: 'string' }, description: 'Files/modules involved' },
-                evidence: {
-                  type: 'array',
-                  description: 'Optional immutable creation-time file evidence references pinned when the memory is recorded',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      path: { type: 'string', description: 'Workspace-relative file path' },
-                      sha256: { type: 'string', description: '64-char hex SHA-256 captured at memory creation time (or empty string if unreadable)' },
-                      capturedAt: { type: 'string', description: 'ISO-8601 capture timestamp' },
-                      sourceKind: {
-                        type: 'string',
-                        enum: ['task_source', 'task_evidence', 'workspace_capture', 'caller_pinned'],
-                        description: 'Origin of the evidence capture'
-                      }
-                    },
-                    required: ['path', 'sha256', 'capturedAt']
-                  }
-                },
-                supersedesIds: { type: 'array', items: { type: 'string' }, description: 'Optional prior active memory IDs explicitly replaced by this memory' },
-                invalidationReason: { type: 'string', description: 'Optional reason recorded in invalidation history for replaced memory IDs' },
-                errorsAndFixes: { type: 'string', description: 'What broke and how it was fixed' },
-                nextSteps: { type: 'string', description: 'What remains open' }
-              },
-              required: ['category', 'content']
-            }
-          },
-          {
-            name: 'hypersabmemory_checkpoint',
-            description: 'Trigger an immediate hyperfrequent git checkpoint commit.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                reason: { type: 'string', description: 'Reason or summary of changes checkpointed' }
-              }
-            }
-          },
-          {
-            name: 'hypersabmemory_query',
-            description: 'Search the persistent temporal memory store for relevant decisions or symbols.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', description: 'Search terms' },
-                limit: { type: 'number', description: 'Max results (default 10)' },
-                source: {
-                  type: 'string',
-                  enum: ['memory', 'graph', 'all'],
-                  description: 'Which result legs to include (default all: memories first, then graph symbols)'
-                }
-              },
-              required: ['query']
-            }
-          },
-          {
-            name: 'hypersabmemory_query_evidence',
-            description: 'Retrieve bounded active memory records and hash-checked excerpts from their referenced files for a project question. Recorded memory is not proof; assertions appear only for existing deterministic verification rules. Other relationships and conclusions remain unverified.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: { type: 'string', minLength: 1 },
-                limit: { type: 'integer', minimum: 1, maximum: 5 }
-              },
-              required: ['query'],
-              additionalProperties: false
-            }
-          },
-          {
-            name: 'hypersabmemory_forget',
-            description: 'Invalidate a memory by id (merge/forget). Forgotten facts drop out of Context Block.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                id: { type: 'string', description: 'Memory record id' }
-              },
-              required: ['id']
-            }
-          },
-          {
-            name: 'hypersabmemory_context_block',
-            description: 'Return the authoritative token-packed Context Block of dated active facts for the context harness header.',
-            inputSchema: {
-              type: 'object',
-              properties: {}
-            }
-          },
-          {
-            name: 'hypersabmemory_inject_adapters',
-            description: 'Ingest native IDE rule files and safely inject HyperSABMemory plus a non-authoritative point-in-time Context Block snapshot (preserves Git-tracked instruction files by default).',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                injectTracked: { type: 'boolean', description: 'Set true to opt in to updating Git-tracked instruction files' }
-              }
-            }
-          },
-          {
-            name: 'hypersabmemory_broadcast',
-            description: 'Broadcast a fact or finding to the shared swarm mesh so parallel subagents stop duplicating work.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                message: { type: 'string', description: 'The finding or fact to share' },
-                category: { type: 'string', description: 'Optional category tag' }
-              },
-              required: ['message']
-            }
-          },
-          {
-            name: 'hypersabmemory_claim_task',
-            description: 'Acquire or release an exclusive lock on a file so concurrent agents do not edit it simultaneously.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                filePath: { type: 'string', description: 'File path relative to workspace' },
-                action: { type: 'string', enum: ['acquire', 'release'], description: 'acquire (default) or release the lock' },
-                ttlMinutes: { type: 'number', description: 'Lock lifetime in minutes (default 10)' }
-              },
-              required: ['filePath']
-            }
-          },
-          {
-            name: 'hypersabmemory_sync_swarm',
-            description: 'Return active swarm state: live file locks, recent broadcasts, and this caller session id.',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                sessionId: { type: 'string', description: 'Optional explicit caller session id' }
-              }
-            }
-          },
-          {
-            name: LIFECYCLE_MCP_TOOL_NAME,
-            description: 'Warm local host lifecycle hook receiver (Codex mcp_tool contract).',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                channelId: { type: 'string' },
-                channelToken: { type: 'string' },
-                overrideToken: { type: 'string' },
-                taskId: { type: 'string' },
-                event: { type: 'object' }
-              },
-              required: ['event']
-            }
-          },
-          ...TASK_TOOLS
-        ]
+        tools: getToolsForProfile(this.profile)
       };
     });
 
     // Handle tool execution
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
+      return this.dispatchToolCall(name, args);
+    });
 
+    // List exposed MCP resources (additive capability; tool responses unchanged)
+    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      return {
+        resources: STATIC_MCP_RESOURCES
+      };
+    });
+
+    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      return this.dispatchReadResource(request.params.uri);
+    });
+  }
+
+  public async dispatchToolCall(
+    name: string,
+    args: Record<string, unknown> | undefined
+  ): Promise<{ content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean }> {
+      if (this.profile === 'relay' && !RELAY_TOOL_NAMES.has(name)) {
+        return {
+          content: [{ type: 'text', text: `Error: Tool "${name}" is not available in --mcp-profile relay.` }],
+          isError: true
+        };
+      }
       try {
         const taskResult = executeTaskTool(this.workspaceDir, this.tasks, name, args);
         if (taskResult) {
@@ -914,36 +774,12 @@ export class HyperSABMemoryMcpServer {
         }
         return { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true };
       }
-    });
+  }
 
-    // List exposed MCP resources (additive capability; tool responses unchanged)
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
-      return {
-        resources: [
-          {
-            uri: 'hypersabmemory://context-block',
-            name: 'Context Block',
-            description: 'Authoritative live token-packed Context Block of dated active facts (same content as the hypersabmemory_context_block tool).',
-            mimeType: 'text/plain'
-          },
-          {
-            uri: 'hypersabmemory://memory-log',
-            name: 'Memory Log',
-            description:
-              'Historical or potentially outdated workspace notes from Memory.md (automatic projection retired; generated or ambiguous index sections withheld; query hypersabmemory://context-block for authoritative current memory).',
-            mimeType: 'text/markdown'
-          },
-          TASK_LIST_RESOURCE
-        ]
-      };
-    });
-
-    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-      const { uri } = request.params;
-
-      if (uri === TASK_LIST_RESOURCE.uri) {
+  public async dispatchReadResource(uri: string): Promise<{ contents: Array<{ uri: string; mimeType: string; text: string }> }> {
+      if (uri === 'hypersabmemory://tasks') {
         return {
-          contents: [{ uri, mimeType: TASK_LIST_RESOURCE.mimeType, text: JSON.stringify(listActiveTasks(this.tasks), null, 2) }]
+          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(listActiveTasks(this.tasks), null, 2) }]
         };
       }
 
@@ -981,7 +817,6 @@ export class HyperSABMemoryMcpServer {
       }
 
       throw new Error(`Unknown resource: ${uri}`);
-    });
   }
 
   public bindLifecycleSession(binding: SessionBinding): void {

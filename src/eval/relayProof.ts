@@ -20,6 +20,7 @@ import * as path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { OneShotSetupEngine } from '../cli/oneShotSetup.js';
+import type { McpProfile } from '../mcp/toolSchemas.js';
 import { buildSurgicalEditSlice, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import {
@@ -122,6 +123,7 @@ export interface ProofManifest {
 
 export interface ConnectedMcpIdleStats {
   status: 'measured' | 'unavailable';
+  profile?: McpProfile;
   reason?: string;
   startupHandshakeMs: number;
   toolCount: number;
@@ -152,6 +154,7 @@ export interface DeterministicProofReport {
   defaultSetupZeroColdHooks: DefaultSetupColdHookCheck;
   idle: {
     connectedMcp: ConnectedMcpIdleStats;
+    connectedMcpRelay: ConnectedMcpIdleStats;
     warmDispatchPassed: boolean;
     unconditionalZeroTaxPassed: boolean;
     warmGatePassed: boolean;
@@ -677,14 +680,16 @@ async function checkDefaultSetupZeroColdHooksAsync(baseDir: string): Promise<Def
 }
 
 export async function measureConnectedMcpIdle(
-  options: { calls?: number; cliPath?: string; workspaceDir?: string } = {}
+  options: { calls?: number; cliPath?: string; workspaceDir?: string; profile?: McpProfile } = {}
 ): Promise<ConnectedMcpIdleStats> {
   const calls = options.calls ?? 1000;
+  const profile: McpProfile = options.profile ?? 'full';
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   const cliPath = options.cliPath ?? path.join(repoRoot, 'dist', 'cli', 'index.js');
   if (!fs.existsSync(cliPath)) {
     return {
       status: 'unavailable',
+      profile,
       reason: `Compiled CLI missing at ${cliPath}; run npm run build first.`,
       startupHandshakeMs: 0,
       toolCount: 0,
@@ -703,7 +708,8 @@ export async function measureConnectedMcpIdle(
 
   const ownsWs = !options.workspaceDir;
   const ws = options.workspaceDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'hsm-mcp-idle-'));
-  const child = spawn(process.execPath, [cliPath, 'mcp'], {
+  const mcpArgs = profile === 'relay' ? [cliPath, 'mcp', '--mcp-profile', 'relay'] : [cliPath, 'mcp'];
+  const child = spawn(process.execPath, mcpArgs, {
     cwd: ws,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore']
@@ -783,6 +789,7 @@ export async function measureConnectedMcpIdle(
       : `Unconditional zero-tax FAILED (startupHandshakeMs=${startupHandshakeMs}ms, estimatedSchemaTokens=${estimatedSchemaTokens}); zero-tax requires persistent warm connection + host-deferred schema discovery.`;
     return {
       status: 'measured',
+      profile,
       startupHandshakeMs,
       toolCount: tools.length,
       toolsListBytes,
@@ -799,6 +806,7 @@ export async function measureConnectedMcpIdle(
   } catch (err) {
     return {
       status: 'unavailable',
+      profile,
       reason: err instanceof Error ? err.message : String(err),
       startupHandshakeMs: 0,
       toolCount: 0,
@@ -999,7 +1007,8 @@ export async function runDeterministicProofSuite(
   let report: DeterministicProofReport | undefined;
   try {
     const defaultSetupZeroColdHooks = await checkDefaultSetupZeroColdHooksAsync(base);
-    const connectedMcp = await measureConnectedMcpIdle({ calls: options.idleCalls ?? 1000 });
+    const connectedMcp = await measureConnectedMcpIdle({ calls: options.idleCalls ?? 1000, profile: 'full' });
+    const connectedMcpRelay = await measureConnectedMcpIdle({ calls: options.idleCalls ?? 1000, profile: 'relay' });
     const codec = measureCodecGate();
 
     // Compaction check
@@ -1116,9 +1125,10 @@ export async function runDeterministicProofSuite(
       defaultSetupZeroColdHooks,
       idle: {
         connectedMcp,
-        warmDispatchPassed: connectedMcp.warmDispatchPassed,
+        connectedMcpRelay,
+        warmDispatchPassed: connectedMcp.warmDispatchPassed && connectedMcpRelay.warmDispatchPassed,
         unconditionalZeroTaxPassed: connectedMcp.unconditionalZeroTaxPassed,
-        warmGatePassed: connectedMcp.warmDispatchPassed
+        warmGatePassed: connectedMcp.warmDispatchPassed && connectedMcpRelay.warmDispatchPassed
       },
       codec,
       compaction,
@@ -1129,6 +1139,7 @@ export async function runDeterministicProofSuite(
       allDeterministicPassed:
         defaultSetupZeroColdHooks.passed &&
         connectedMcp.warmDispatchPassed &&
+        connectedMcpRelay.warmDispatchPassed &&
         codec.passed &&
         compaction.passed &&
         walClaims.passed &&

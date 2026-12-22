@@ -21,7 +21,8 @@ import {
   type ConfigEdit
 } from '../hooks/relayLifecycle.js';
 import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
-import { McpAccessEngine, MCP_TOOL_FLOW, type McpHost } from '../harness/mcpAccess.js';
+import { McpAccessEngine, type McpHost } from '../harness/mcpAccess.js';
+import { getProfileSchemaStats, parseMcpProfile, type McpProfile } from '../mcp/toolSchemas.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { canonicalPath, isPathContained, resolveVerifiedGitWorktree } from '../harness/gitWorktree.js';
 import { computeBytesSha256, recordManagedFiles } from '../harness/managedFiles.js';
@@ -87,6 +88,7 @@ async function containStoreInGit(targetDir: string): Promise<boolean> {
 export interface SetupOverheadReport {
   staticRuleTokens: number;
   staticRuleFiles: string[];
+  mcpProfile: McpProfile;
   mcpToolCount: number;
   estimatedMcpSchemaTokens: number;
   coldHooksInstalled: number;
@@ -125,10 +127,12 @@ export interface ExecuteSetupOptions {
   all?: boolean;
   /** Override private local inverse state root (for isolated tests). */
   privateStateRoot?: string;
+  /** MCP tool profile: `relay` (4 tools, <750 est. tokens) or `full` (18 tools). Defaults to `relay` with --zero-tax, else `full`. */
+  mcpProfile?: McpProfile;
 }
 
-// Baseline estimate matching live 18-tool tools/list measurement (~13,143 B / 3,286 est. tokens).
-export const ESTIMATED_MCP_SCHEMA_TOKENS = 3286;
+// Dynamically computed from the exact tool schemas (zero hardcoded drift).
+export const ESTIMATED_MCP_SCHEMA_TOKENS = getProfileSchemaStats('full').estimatedSchemaTokens;
 
 export class OneShotSetupEngine {
   private targetDir: string;
@@ -162,10 +166,13 @@ export class OneShotSetupEngine {
       const mcpOnly = options.mcpOnly === true;
       const zeroTax = options.zeroTax === true;
       const skipRuleAdapters = mcpOnly || zeroTax;
+      const mcpProfile: McpProfile = options.mcpProfile !== undefined
+        ? parseMcpProfile(options.mcpProfile)
+        : (zeroTax ? 'relay' : 'full');
 
       // 1. Plan MCP config edits (span-preserving JSON/JSONC, rejecting duplicate keys/invalid UTF-8).
       const access = new McpAccessEngine(this.targetDir);
-      const plannedMcp = access.planConfigs({ hosts: mcpHosts });
+      const plannedMcp = access.planConfigs({ hosts: mcpHosts, mcpProfile });
       const edits: ConfigEdit[] = plannedMcp.configs.map((cfg) => ({
         relativePath: cfg.rel,
         locator: `hypersabmemory.mcp.${cfg.host}`,
@@ -280,16 +287,19 @@ export class OneShotSetupEngine {
         .filter((e) => e.locator.startsWith('hypersabmemory.rule.'))
         .reduce((sum, e) => sum + TokenCompressor.estimateTokens(e.intendedBytes.toString('utf-8')), 0);
       const hasMcp = plannedMcp.hosts.length > 0;
-      const mcpToolCount = hasMcp ? MCP_TOOL_FLOW.length + 1 : 0; // +1 warm hypersabmemory_lifecycle_event
+      const schemaStats = hasMcp ? getProfileSchemaStats(mcpProfile) : null;
+      const mcpToolCount = schemaStats ? schemaStats.toolCount : 0;
+      const estimatedMcpSchemaTokens = schemaStats ? schemaStats.estimatedSchemaTokens : 0;
       const overhead: SetupOverheadReport = {
         staticRuleTokens,
         staticRuleFiles,
+        mcpProfile,
         mcpToolCount,
-        estimatedMcpSchemaTokens: hasMcp ? ESTIMATED_MCP_SCHEMA_TOKENS : 0,
+        estimatedMcpSchemaTokens,
         coldHooksInstalled: 0,
         zeroTaxMode: zeroTax,
         notes: hasMcp
-          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; ${mcpToolCount} MCP tools (~${ESTIMATED_MCP_SCHEMA_TOKENS} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).${nativeHooksWired ? ' Warm mcp_tool Codex lifecycle hooks wired (no plaintext channelToken in .codex/hooks.json; private 0o600 secret stored outside the repo — hypersabmemory_lifecycle_event is advisory/no-op when channelToken is absent; no automatic hook ledger mutation).' : ''}`
+          ? `0 cold hooks; ${staticRuleTokens} est. static rule tokens; profile=${mcpProfile} (${mcpToolCount} MCP tools, ~${estimatedMcpSchemaTokens} est. schema tokens on hosts that inject full MCP schemas instead of deferring them).${nativeHooksWired ? ' Warm mcp_tool Codex lifecycle hooks wired (no plaintext channelToken in .codex/hooks.json; private 0o600 secret stored outside the repo — hypersabmemory_lifecycle_event is advisory/no-op when channelToken is absent; no automatic hook ledger mutation).' : ''}`
           : `0 cold hooks; ${staticRuleTokens} est. static rule tokens; 0 MCP tools wired.`
       };
 
@@ -357,7 +367,7 @@ export function printSetupOutcome(outcome: SetupOutcome, workspaceDir: string = 
     if (outcome.overhead) {
       console.log(
         picocolors.cyan(
-          `[i] Context overhead: ${outcome.overhead.staticRuleTokens} est. static rule tokens, ${outcome.overhead.mcpToolCount} MCP tools (~${outcome.overhead.estimatedMcpSchemaTokens} est. schema tokens if not host-deferred), ${outcome.overhead.coldHooksInstalled} cold hooks.`
+          `[i] Context overhead: ${outcome.overhead.staticRuleTokens} est. static rule tokens, profile=${outcome.overhead.mcpProfile} (${outcome.overhead.mcpToolCount} MCP tools, ~${outcome.overhead.estimatedMcpSchemaTokens} est. schema tokens if not host-deferred), ${outcome.overhead.coldHooksInstalled} cold hooks.`
         )
       );
     }
