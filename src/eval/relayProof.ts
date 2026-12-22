@@ -1623,6 +1623,38 @@ export interface RealRepoBenchmarkResult {
   warnings: string[];
 }
 
+function hashSortedFiles(files?: Record<string, string>): Array<[string, string]> | null {
+  if (!files) return null;
+  return Object.entries(files)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([rel, content]) => [rel.replace(/\\/g, '/'), createHash('sha256').update(content, 'utf8').digest('hex')]);
+}
+
+function hashOracleFiles(t: RealRepoTaskSpec): Array<[string, string | null]> | null {
+  if (!t.oracleFiles || t.oracleFiles.length === 0) return null;
+  const sorted = [...new Set(t.oracleFiles)].sort((a, b) => a.localeCompare(b));
+  return sorted.map((rel) => {
+    const norm = rel.replace(/\\/g, '/');
+    if (t.injectFiles && Object.prototype.hasOwnProperty.call(t.injectFiles, rel)) {
+      return [norm, createHash('sha256').update(t.injectFiles[rel], 'utf8').digest('hex')];
+    }
+    if (t.snapshotFiles && Object.prototype.hasOwnProperty.call(t.snapshotFiles, rel)) {
+      return [norm, createHash('sha256').update(t.snapshotFiles[rel], 'utf8').digest('hex')];
+    }
+    if (t.repoDir) {
+      const abs = path.join(t.repoDir, rel);
+      try {
+        if (fs.existsSync(abs) && fs.lstatSync(abs).isFile()) {
+          return [norm, createHash('sha256').update(fs.readFileSync(abs)).digest('hex')];
+        }
+      } catch {
+        // Leave null if unreadable on this host
+      }
+    }
+    return [norm, null];
+  });
+}
+
 export function computeRealRepoManifestHash(manifest: Omit<RealRepoManifest, 'manifestHash' | 'signatureSha256'>): string {
   const canonical = {
     schemaVersion: manifest.schemaVersion,
@@ -1639,7 +1671,19 @@ export function computeRealRepoManifestHash(manifest: Omit<RealRepoManifest, 'ma
         baseCommit: t.baseCommit ?? null,
         sourceRefs: [...t.sourceRefs].sort(),
         arms: [...t.arms].sort(),
-        testCommand: t.testCommand.argv
+        testCommand: t.testCommand.argv,
+        oracleFiles: t.oracleFiles ? [...t.oracleFiles].sort() : null,
+        oracleSensitiveTerms: t.oracleSensitiveTerms ? [...t.oracleSensitiveTerms].sort() : null,
+        snapshotFilesDigest: hashSortedFiles(t.snapshotFiles),
+        injectFilesDigest: hashSortedFiles(t.injectFiles),
+        oracleFilesDigest: hashOracleFiles(t),
+        handoff: {
+          acceptanceCriteria: t.acceptanceCriteria ?? null,
+          handoffSummary: t.handoffSummary ?? null,
+          nextAction: t.nextAction ?? null,
+          decisions: t.decisions ?? null,
+          rejectedApproaches: t.rejectedApproaches ?? null
+        }
       }))
       .sort((a, b) => a.repoId.localeCompare(b.repoId) || a.taskId.localeCompare(b.taskId) || a.seed - b.seed)
   };
@@ -1766,6 +1810,7 @@ function copyTreeExcludingOracle(src: string, dest: string, oracleSet: ReadonlyS
 
 function screenTaskHintsAgainstOracle(checkoutDir: string, taskSpec: RealRepoTaskSpec, oraclePaths: string[]): void {
   const hintParts: string[] = [];
+  if (taskSpec.acceptanceCriteria) hintParts.push(...taskSpec.acceptanceCriteria);
   if (taskSpec.handoffSummary) hintParts.push(taskSpec.handoffSummary);
   if (taskSpec.nextAction) hintParts.push(taskSpec.nextAction);
   if (taskSpec.decisions) hintParts.push(...taskSpec.decisions);
@@ -1953,6 +1998,15 @@ export async function runRealRepoBenchmark(
             `Task ${taskSpec.taskId} (${taskSpec.repoId}) fail-before setup failed ` +
             `(exitCode=${String(failBefore.exitCode)}, signal=${String(failBefore.signal)}, ` +
             `timedOut=${String(failBefore.timedOut)}, error=${failBefore.error ?? 'none'}).`
+          );
+        }
+        const setupOutput = `${failBefore.stdout}\n${failBefore.stderr}`;
+        const setupMatch = setupOutput.match(
+          /\b(?:MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ModuleNotFoundError|ImportError|SyntaxError)\b|Cannot find module|command not found|not recognized as an internal or external command/i
+        );
+        if (setupMatch) {
+          throw new Error(
+            `Task ${taskSpec.taskId} (${taskSpec.repoId}) fail-before hit environment/setup failure signature "${setupMatch[0]}" (not a valid failing test assertion).`
           );
         }
         if (failBefore.exitCode === 0) {

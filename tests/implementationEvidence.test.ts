@@ -542,6 +542,12 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
     expect(normalizeHostCommand('/usr/local/bin/node --test')).toBe('node --test');
     expect(normalizeHostCommand('/usr/bin/python3 -m pytest')).toBe('python3 -m pytest');
     expect(normalizeHostCommand('npx vitest run')).toBe('npx vitest run');
+    expect(normalizeHostCommand('node --test /Users/alice/dev/app/test/a.test.js /opt/tools/runner.mjs', '/Users/alice/dev/app'))
+      .toBe('node --test <repo>/test/a.test.js runner.mjs');
+    expect(normalizeHostCommand('python -m unittest D:\\work\\proj\\tests\\t.py C:\\Users\\alice\\cfg.ini', 'D:\\work\\proj'))
+      .toBe('python -m unittest <repo>/tests/t.py cfg.ini');
+    expect(normalizeHostCommand('node --test /home/dev/repo/test/x.test.js /usr/share/foo.js'))
+      .toBe('node --test x.test.js foo.js');
 
     const dir = makeTempRepo({
       'package.json': JSON.stringify({ name: 'polish-demo', scripts: { test: 'C:\\nvm4w\\nodejs\\node.exe --test test/*.test.js' } }),
@@ -580,6 +586,8 @@ describe('surgical edit slice (Phase 1 / Pillar 1)', () => {
       const task = ledger.get(created.id);
       const slice = buildSurgicalEditSlice(dir, task, { sliceMode: 'full' });
       expect(slice.estimatedTokens).toBeLessThanOrEqual(600);
+      const sliceWords = slice.text.trim() ? slice.text.trim().split(/\s+/).length : 0;
+      expect(Math.max(Math.ceil(slice.text.length / 3.2), Math.ceil(sliceWords * 1.35))).toBeLessThanOrEqual(600);
       // Body lines past leading require boilerplate (shows buggy L5!)
       expect(slice.text).toContain('L5: return entry(result.reference, claim.grossMinor);');
       expect(slice.text).not.toContain('L1: const { quote } = require');

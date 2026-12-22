@@ -586,5 +586,73 @@ describe('Phase 4: Versioned Proof Harness (relayProof)', () => {
     });
     expect(res2.skipped).toBe(6);
     expect(res2.failedAttempts).toBe(1);
+
+    // 5. Final Astra edge cases: acceptanceCriteria leak screening, setup-failure fail-before rejection,
+    //    and content-sensitive manifest hashing (oracle/injected/handoff edits invalidate hash).
+    const acLeakDir = makeTmp('hm-real-ac-leak-');
+    const acLeakManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r1',
+      model: 'mock-m',
+      tasks: [{
+        taskId: 'ac-leak',
+        repoId: 'repo-ac-leak',
+        blockId: 'b1',
+        seed: 1,
+        prompt: 'Fix bug',
+        snapshotFiles: { 'src/a.js': 'export const a = 1;\n', 'test/a.test.mjs': 'process.exit(1);\n' },
+        sourceRefs: ['src/a.js'],
+        acceptanceCriteria: ['Ensure SECRET_ORACLE_EXPECTED_77 is satisfied'],
+        oracleSensitiveTerms: ['SECRET_ORACLE_EXPECTED_77'],
+        testCommand: { argv: [process.execPath, 'test/a.test.mjs'] },
+        arms: ['summary-note']
+      }]
+    };
+    await expect(runRealRepoBenchmark(acLeakManifest, acLeakDir)).rejects.toThrow(/SECRET_ORACLE_EXPECTED_77/);
+
+    const modNotFoundDir = makeTmp('hm-real-mnf-');
+    const modNotFoundManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r1',
+      model: 'mock-m',
+      tasks: [{
+        taskId: 'mnf-task',
+        repoId: 'repo-mnf',
+        blockId: 'b1',
+        seed: 1,
+        prompt: 'Fix bug',
+        snapshotFiles: {
+          'src/a.js': 'export const a = 1;\n',
+          'test/a.test.mjs': "import 'nonexistent-pkg-hsm-xyz';\n"
+        },
+        sourceRefs: ['src/a.js'],
+        testCommand: { argv: [process.execPath, 'test/a.test.mjs'] },
+        arms: ['full']
+      }]
+    };
+    await expect(runRealRepoBenchmark(modNotFoundManifest, modNotFoundDir)).rejects.toThrow(/setup failure signature/i);
+
+    const hBase = computeRealRepoManifestHash(multiManifest);
+    const changedOracle: RealRepoManifest = {
+      ...multiManifest,
+      tasks: multiManifest.tasks.map((t, i) =>
+        i === 0 ? { ...t, snapshotFiles: { ...t.snapshotFiles, 'test/val.test.mjs': 'if (1 !== 2) process.exit(1);\n' } } : t
+      )
+    };
+    const changedInject: RealRepoManifest = {
+      ...multiManifest,
+      tasks: multiManifest.tasks.map((t, i) =>
+        i === 0 ? { ...t, injectFiles: { 'extra.txt': 'changed' } } : t
+      )
+    };
+    const changedHandoff: RealRepoManifest = {
+      ...multiManifest,
+      tasks: multiManifest.tasks.map((t, i) =>
+        i === 0 ? { ...t, handoffSummary: 'different summary text' } : t
+      )
+    };
+    expect(computeRealRepoManifestHash(changedOracle)).not.toBe(hBase);
+    expect(computeRealRepoManifestHash(changedInject)).not.toBe(hBase);
+    expect(computeRealRepoManifestHash(changedHandoff)).not.toBe(hBase);
   }, 30_000);
 });

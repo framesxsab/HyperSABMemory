@@ -293,23 +293,53 @@ function collectCandidatePaths(
 
 const HOST_BIN_PREFIX_RE =
   /^(?:"([^"]*[/\\])(node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?"|'([^']*[/\\])(node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?'|(?:[A-Za-z]:)?[^\s"'`]*[/\\](node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))?)(?=\s|$)/i;
+const ABS_ARG_PATH_RE =
+  /(^|[\s"'`=])((?:[A-Za-z]:(?:\\+|\/+)[^\s"'`]+)|(?:\/(?:Users|home|usr|opt|var|tmp|private|etc|root)\/[^\s"'`]+))/gi;
+
+function toPortablePathToken(rawPath: string, workspaceDir?: string): string {
+  const normRaw = rawPath.replace(/\\+/g, '/');
+  if (workspaceDir) {
+    const isAbsPosix = workspaceDir.startsWith('/');
+    const isAbsWin = /^[A-Za-z]:[\\/]/.test(workspaceDir);
+    const normWs = (isAbsPosix || isAbsWin ? workspaceDir : path.resolve(workspaceDir))
+      .replace(/\\+/g, '/')
+      .replace(/\/+$/, '');
+    const cmpRaw = process.platform === 'win32' ? normRaw.toLowerCase() : normRaw;
+    const cmpWs = process.platform === 'win32' ? normWs.toLowerCase() : normWs;
+    if (cmpRaw === cmpWs) return '<repo>';
+    if (cmpRaw.startsWith(`${cmpWs}/`)) {
+      return `<repo>/${normRaw.slice(normWs.length + 1)}`;
+    }
+  }
+  const base = path.posix.basename(normRaw.replace(/\/+$/, ''));
+  if (/^(?:node|python3?(?:\.\d+)?|npm|npx)(?:\.(?:exe|cmd))$/i.test(base)) {
+    const stripped = base.replace(/\.(?:exe|cmd)$/i, '').toLowerCase();
+    return stripped.startsWith('python3') ? 'python3' : stripped.startsWith('python') ? 'python' : stripped;
+  }
+  return base || normRaw;
+}
 
 /**
- * Normalizes host-specific absolute executable paths in reported check commands
- * (e.g., C:\nvm4w\nodejs\node.exe, C:\Python314\python.exe, /usr/local/bin/node)
- * into portable command names (node, python, python3, npm, npx).
+ * Normalizes host-specific absolute executable paths AND absolute path arguments
+ * (Windows C:\..., D:\... and POSIX /Users/..., /home/..., /usr/..., /opt/...)
+ * into portable command names, <repo>/... relative paths, or basenames.
  */
-export function normalizeHostCommand(command: string): string {
-  const trimmed = command.trim();
-  const match = HOST_BIN_PREFIX_RE.exec(trimmed);
-  if (!match) return trimmed;
-  const rawBin = (match[2] ?? match[4] ?? match[5] ?? '').toLowerCase();
-  const portable = rawBin.startsWith('python3')
-    ? 'python3'
-    : rawBin.startsWith('python')
-      ? 'python'
-      : rawBin;
-  return `${portable}${trimmed.slice(match[0].length)}`;
+export function normalizeHostCommand(command: string, workspaceDir?: string): string {
+  let out = command.trim();
+  const match = HOST_BIN_PREFIX_RE.exec(out);
+  if (match) {
+    const rawBin = (match[2] ?? match[4] ?? match[5] ?? '').toLowerCase();
+    const portable = rawBin.startsWith('python3')
+      ? 'python3'
+      : rawBin.startsWith('python')
+        ? 'python'
+        : rawBin;
+    out = `${portable}${out.slice(match[0].length)}`;
+  }
+  out = out.replace(ABS_ARG_PATH_RE, (_full, prefix: string, rawPath: string) => {
+    return `${prefix}${toPortablePathToken(rawPath, workspaceDir)}`;
+  });
+  return out;
 }
 
 function readCheckPlan(
@@ -321,7 +351,7 @@ function readCheckPlan(
   allowedMeta: ReadonlySet<string>
 ): SurgicalCheckPlan {
   const base: SurgicalCheckPlan = {
-    lastObservedChecks: lastObservedChecks.slice(0, 3).map((c) => sanitizeDataLine(normalizeHostCommand(c), 80)),
+    lastObservedChecks: lastObservedChecks.slice(0, 3).map((c) => sanitizeDataLine(normalizeHostCommand(c, workspaceDir), 80)),
     equivalenceNote: 'Reported checks are untrusted historical hints; node --test and npm test have distinct discovery semantics.'
   };
   // Apply full Git-ignore, secret, symlink, hardlink, and boundary checks uniformly to package.json!
@@ -330,7 +360,7 @@ function readCheckPlan(
   if (!safePkg) return base;
   try {
     const parsed = JSON.parse(safePkg.safeText) as { scripts?: Record<string, unknown> };
-    const testScript = typeof parsed?.scripts?.test === 'string' ? normalizeHostCommand(parsed.scripts.test) : undefined;
+    const testScript = typeof parsed?.scripts?.test === 'string' ? normalizeHostCommand(parsed.scripts.test, workspaceDir) : undefined;
     if (testScript && ALLOWED_TEST_SCRIPT_RE.test(testScript) && !/[;&|`$<>]/.test(testScript)) {
       return {
         packageJsonSha256: safePkg.sha256,
@@ -457,8 +487,16 @@ function extractVerifiedTargetExcerpt(inspection: TaskSourceContentInspection | 
   return out;
 }
 
+function conservativeTokens(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const words = trimmed.split(/\s+/).length;
+  return Math.max(Math.ceil(text.length / 3.2), Math.ceil(words * 1.35));
+}
+
 function tokenCount(text: string, extraWrapperChars: number): number {
-  return TokenCompressor.estimateTokens(text) + Math.ceil(Math.max(0, extraWrapperChars) / 4);
+  return conservativeTokens(text) + Math.ceil(Math.max(0, extraWrapperChars) / 4);
 }
 
 /**
@@ -836,10 +874,10 @@ export function buildSurgicalEditSlice(
   // If mandatory hazards/constraints/drift overflow <=600 tokens (including wrappers), emit guaranteed bounded INCOMPLETE fallback!
   if (tokenCount(mandatoryText, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET) {
     const wrapperTokens = Math.ceil(Math.max(0, extraWrapperChars) / 4);
-    const maxTextChars = Math.max(0, TASK_CAPSULE_TOKEN_BUDGET - wrapperTokens) * 4;
+    const maxTextChars = Math.floor(Math.max(0, TASK_CAPSULE_TOKEN_BUDGET - wrapperTokens) * 3.2);
     const readTarget = primaryTarget ?? task.sourceRefs[0]?.path ?? 'task-context';
     let baseLine = `INCOMPLETE: mandatory context exceeds 600-token budget. Read target: ${JSON.stringify(readTarget)}`;
-    if (baseLine.length > maxTextChars) {
+    if (baseLine.length > maxTextChars || tokenCount(baseLine, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET) {
       if (maxTextChars === 0) {
         baseLine = '';
       } else if (maxTextChars <= 10) {
@@ -847,6 +885,9 @@ export function buildSurgicalEditSlice(
       } else {
         const prefix = 'INCOMPLETE: budget exceeded';
         baseLine = maxTextChars >= prefix.length ? prefix : `${'INCOMPLETE'.slice(0, Math.max(0, maxTextChars - 3))}...`;
+      }
+      while (baseLine && tokenCount(baseLine, extraWrapperChars) > TASK_CAPSULE_TOKEN_BUDGET) {
+        baseLine = baseLine.slice(0, -1);
       }
     }
     const fallbackLines = baseLine ? [baseLine] : [];
