@@ -3,15 +3,17 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.7.0",
-  "evaluatedAt": "2026-12-22T07:44:00.000Z",
-  "candidateCommit": "a80680ba50769e71d4b1498f4e0d212e2075672b",
-  "artifactId": "sha256:e12307d302148080cc19d480dbdec89eaa94208ad902266a15ac3f49c80bd7ea",
-  "tarballSha256": "e12307d302148080cc19d480dbdec89eaa94208ad902266a15ac3f49c80bd7ea",
-  "tarballIntegrity": "sha512-SHis6xGIrAudVr+9jkQkD32Jv/MPPkVFHlXrf8WVeiq5u7w4SscByZlKsGBSBBsVUVtQ/35pYyo8YvDtDdtF4w==",
-  "contentManifestSha256": "725f7277941b7d7e8465d0e71e7de002381a9d82242bdccfe4b55d469569667e",
+  "evaluatedAt": "2026-12-22T08:27:27.000Z",
+  "qualifiedArtifactRunId": "51009644042",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/51009644042",
+  "candidateCommit": "35dc4147b44fb678cb0dc9bd9297a5e2edf59c4e",
+  "artifactId": "sha256:cd7cb03d817ada5339d21f7e6ed107f3daf1141a8310b621e285d2f6068c2ad3",
+  "tarballSha256": "cd7cb03d817ada5339d21f7e6ed107f3daf1141a8310b621e285d2f6068c2ad3",
+  "tarballIntegrity": "sha512-0otrvGPKIgcmQcyZgOAmJAeWlNt6z6gR7RMK+ao9A47IQW18Pfl9E/Kqcm71su95kRetdgtrWpunmBM8jZOtOA==",
+  "contentManifestSha256": "8aff01f203a423a0a92a97f3c87072f62328cb81bc2b581849e33683154d756e",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 68,
   "srcTreeSha256": "74eb12d497095762f79f611d1f1680717706f05d8f78358b6524e4404d66ff48",
   "previewBaseline": {
@@ -50,11 +52,11 @@
     "upgradeSafety": {
       "passed": true,
       "fromVersion": "1.5.0-preview.1",
-      "candidateIntegrity": "sha512-SHis6xGIrAudVr+9jkQkD32Jv/MPPkVFHlXrf8WVeiq5u7w4SscByZlKsGBSBBsVUVtQ/35pYyo8YvDtDdtF4w=="
+      "candidateIntegrity": "sha512-0otrvGPKIgcmQcyZgOAmJAeWlNt6z6gR7RMK+ao9A47IQW18Pfl9E/Kqcm71su95kRetdgtrWpunmBM8jZOtOA=="
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Fast zero-dep MCP stdio (fastStdio.ts) and --mcp-profile relay verified against official @modelcontextprotocol/sdk Client+StdioClientTransport (relay 4 tools, full 18 tools) plus Mission Control /api/tasks/traces UI, ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 immutable-oracle runs (6/6, oracleModified: false); Research Radar 45s relay replay merged on main (4a0b642)."
+      "evidence": "Fast zero-dep MCP stdio (fastStdio.ts) and --mcp-profile relay verified against official @modelcontextprotocol/sdk Client+StdioClientTransport (relay 4 tools, full 18 tools) plus Mission Control /api/tasks/traces UI, ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 immutable-oracle runs (6/6, oracleModified: false); Research Radar 45s relay replay merged on main (4a0b642); 3/3 OS lanes (ubuntu-latest, windows-latest, macos-latest, node 24) passed in run 51009644042."
     },
     "matchedBenchmark": {
       "commit": "6f43f67",
