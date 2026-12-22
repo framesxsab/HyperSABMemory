@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.7.0-preview.1",
+  "evaluatedAt": "2026-12-22T04:10:04.000Z",
+  "qualifiedArtifactRunId": "50964734345",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/50964734345",
+  "candidateCommit": "42dcbee05a53531f63c716823e8636a42dc6131d",
+  "artifactId": "sha256:93a5f95f8c897b77410cc45ea7fadda59ac89b19819c53ccdd5fb2204139cff8",
+  "tarballSha256": "93a5f95f8c897b77410cc45ea7fadda59ac89b19819c53ccdd5fb2204139cff8",
+  "tarballIntegrity": "sha512-sG3M/VAPiLe22Ji4Q3njOe0AgOxjABZAqSUbal8mFI7MaI3Jmmf+GoqspRwP+Ylb/hsT9QJpklJMY5ugJGNVeA==",
+  "contentManifestSha256": "6094dd60bb68c0fae93d9fd24f976b8c82f6863a35be2ddd52d66eb7e2328823",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 65,
+  "srcTreeSha256": "99078ed8f7f15919f01defb7e5f598daf864ae35c4c1ff7b09ab7b679177803b",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ]
+    },
+    "localPreflight": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "74/74 files, 612/612 tests",
+      "memoryBench": "8/8 tests",
+      "retrievalBaseline": "p95 1.83 ms, staleLeaks 0, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.7.0-preview.1",
+      "upgradeSafety": "1.5.0 passed",
+      "cleanExport": "8/8 files, 96/96 tests"
+    },
+    "developmentSliceBenchmark": {
+      "id": "dev-blocks-r3",
+      "blocks": 2,
+      "trials": 16,
+      "model": "gpt-6.3-astra",
+      "oraclePass": "16/16",
+      "note": "Held-out multi-repo validation scheduled before stable v1.7.0"
+    }
+  }
+}
