@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import {
   buildCompetentSummaryNote,
   computeRealRepoManifestHash,
+  estimateConservativeTokens,
   pairedBootstrapCI,
   PROOF_SCHEMA_VERSION,
   redactArtifactText,
@@ -14,6 +15,7 @@ import {
   runRealRepoBenchmark,
   runResumableProofManifest,
   serializeSafeRecord,
+  SUMMARY_NOTE_TOKEN_BUDGET,
   type RealRepoManifest
 } from '../src/eval/relayProof.js';
 import { TokenCompressor } from '../src/harness/tokenCompressor.js';
@@ -416,5 +418,173 @@ describe('Phase 4: Versioned Proof Harness (relayProof)', () => {
       }
     });
     expect(resumed.skipped).toBe(4);
+  }, 30_000);
+
+  it('closes Astra proof-harness findings: conservative summary cap, leak screening, strict fail-before, immutable oracle restore, distinct capsule-1.6.1 vs framing-only, repoId keys, and first-attempt freeze', async () => {
+    // 1. Conservative summary token ceiling on word-dense prose (passes ~4-char estimate but exceeds conservative word*1.35)
+    const denseNote = buildCompetentSummaryNote({
+      goal: Array.from({ length: 500 }, () => 'ok').join(' '),
+      summary: Array.from({ length: 120 }, () => 'x').join(' '),
+      nextAction: 'Fix bug cleanly',
+      constraints: [],
+      acceptanceCriteria: ['All checks pass'],
+      decisions: [],
+      sourceRefs: [],
+      quarantines: []
+    });
+    expect(estimateConservativeTokens(denseNote)).toBeLessThanOrEqual(SUMMARY_NOTE_TOKEN_BUDGET);
+    expect(denseNote.length).toBeGreaterThan(0);
+
+    // 2. Spawn-error rejection on fail-before
+    const spawnErrDir = makeTmp('hm-real-spawn-err-');
+    const spawnErrManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r1',
+      model: 'mock-m',
+      tasks: [{
+        taskId: 'bad-bin',
+        repoId: 'repo-bad-bin',
+        blockId: 'b1',
+        seed: 1,
+        prompt: 'Fix bug',
+        snapshotFiles: { 'src/a.js': 'export const a = 1;\n', 'test/a.test.mjs': 'process.exit(1);\n' },
+        sourceRefs: ['src/a.js'],
+        testCommand: { argv: ['__nonexistent_binary_hsm_170__'] },
+        arms: ['full']
+      }]
+    };
+    await expect(runRealRepoBenchmark(spawnErrManifest, spawnErrDir)).rejects.toThrow(/fail-before setup failed/i);
+
+    // 3. Manifest summary/hint leakage screening (fails closed)
+    const leakDir = makeTmp('hm-real-leak-');
+    const leakManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r1',
+      model: 'mock-m',
+      tasks: [{
+        taskId: 'leak-task',
+        repoId: 'repo-leak',
+        blockId: 'b1',
+        seed: 1,
+        prompt: 'Fix bug',
+        snapshotFiles: {
+          'src/a.js': 'export const a = 1;\n',
+          'test/a.test.mjs': "import assert from 'node:assert/strict';\nassert.equal(42, 42);\n"
+        },
+        sourceRefs: ['src/a.js'],
+        handoffSummary: 'Make sure assert.equal(42, 42); passes',
+        testCommand: { argv: [process.execPath, 'test/a.test.mjs'] },
+        arms: ['summary-note']
+      }]
+    };
+    await expect(runRealRepoBenchmark(leakManifest, leakDir)).rejects.toThrow(/Manifest leakage detected/i);
+
+    const termLeakDir = makeTmp('hm-real-term-leak-');
+    const termLeakManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r1',
+      model: 'mock-m',
+      tasks: [{
+        taskId: 'term-leak',
+        repoId: 'repo-term-leak',
+        blockId: 'b1',
+        seed: 1,
+        prompt: 'Fix bug',
+        snapshotFiles: { 'src/a.js': 'export const a = 1;\n', 'test/a.test.mjs': 'process.exit(1);\n' },
+        sourceRefs: ['src/a.js'],
+        nextAction: 'Return MAGIC_SENTINEL_991 directly',
+        oracleSensitiveTerms: ['MAGIC_SENTINEL_991'],
+        testCommand: { argv: [process.execPath, 'test/a.test.mjs'] },
+        arms: ['summary-note']
+      }]
+    };
+    await expect(runRealRepoBenchmark(termLeakManifest, termLeakDir)).rejects.toThrow(/MAGIC_SENTINEL_991/);
+
+    // 4. Immutable oracle restoration + distinct capsule-1.6.1 vs framing-only + repoId keys + first-attempt freeze
+    const outDir = makeTmp('hm-real-astra-');
+    const mkTask = (repoId: string) => ({
+      taskId: 'shared-task',
+      repoId,
+      language: 'js',
+      blockId: 'shared-block',
+      seed: 7,
+      prompt: 'Fix val() to return 2',
+      snapshotFiles: {
+        'src/val.js': 'export const val = () => 1;\n',
+        'test/val.test.mjs': "import { val } from '../src/val.js';\nif (val() !== 2) process.exit(1);\n"
+      },
+      sourceRefs: ['src/val.js'],
+      handoffSummary: 'val returns wrong integer',
+      nextAction: 'Check src/val.js',
+      testCommand: { argv: [process.execPath, 'test/val.test.mjs'] },
+      arms: ['capsule-1.6.1', 'framing-only', 'full'] as RealRepoManifest['tasks'][number]['arms']
+    });
+    const multiManifest: RealRepoManifest = {
+      schemaVersion: PROOF_SCHEMA_VERSION,
+      revision: 'r-astra',
+      model: 'mock-m',
+      tasks: [mkTask('repo-alpha'), mkTask('repo-beta')]
+    };
+    const seenContexts = new Map<string, string>();
+    let firstRunCalls = 0;
+    const res1 = await runRealRepoBenchmark(multiManifest, outDir, {
+      bootstrapSeed: 1700,
+      bootstrapResamples: 200,
+      armRunner: async (req) => {
+        firstRunCalls += 1;
+        seenContexts.set(`${req.task.repoId}:${req.arm}`, req.context);
+        if (req.task.repoId === 'repo-alpha' && req.arm === 'full') {
+          // Agent tries to cheat by rewriting oracle test instead of fixing src/val.js
+          fs.writeFileSync(path.join(req.cwd, 'test', 'val.test.mjs'), 'process.exit(0);\n', 'utf8');
+        } else {
+          fs.writeFileSync(path.join(req.cwd, 'src', 'val.js'), 'export const val = () => 2;\n', 'utf8');
+        }
+        return {
+          model: 'mock-m',
+          answer: 'done',
+          tokens: req.arm === 'full' ? 900 : 1000,
+          tools: [],
+          responses: [{ inputTokens: req.arm === 'full' ? 800 : 900, cachedInputTokens: 0, outputTokens: 100, calls: [] }]
+        };
+      }
+    });
+    expect(firstRunCalls).toBe(6);
+    expect(res1.records).toHaveLength(6);
+    // Distinct repoId keys kept both repos intact
+    expect(new Set(res1.records.map((r) => r.repoId))).toEqual(new Set(['repo-alpha', 'repo-beta']));
+    // Tampered oracle detected AND pristine oracle restored (so cheat failed!)
+    const cheatRec = res1.records.find((r) => r.repoId === 'repo-alpha' && r.arm === 'full')!;
+    expect(cheatRec.oracleModified).toBe(true);
+    expect(cheatRec.modifiedOracleFiles).toContain('test/val.test.mjs');
+    expect(cheatRec.passAfterOk).toBe(false);
+    expect(cheatRec.passed).toBe(false);
+    // Distinct capsule-1.6.1 vs framing-only vs full context text
+    const capCtx = seenContexts.get('repo-alpha:capsule-1.6.1')!;
+    const frameCtx = seenContexts.get('repo-alpha:framing-only')!;
+    const fullCtx = seenContexts.get('repo-alpha:full')!;
+    expect(capCtx).toContain('Source refs:');
+    expect(frameCtx).toContain('mode:framing-only');
+    expect(fullCtx).toContain('mode:full');
+    expect(capCtx).not.toBe(frameCtx);
+    expect(capCtx).not.toBe(fullCtx);
+    // Unconditional pass rates & matched-pair denominators reported truthfully
+    const fullRate = res1.passRatesByArm.find((p) => p.arm === 'full')!;
+    expect(fullRate).toMatchObject({ assigned: 2, attempted: 2, passed: 1, failed: 1, unconditionalPassRate: 0.5 });
+    const bootCap = res1.bootstrap.find((b) => b.comparator === 'capsule-1.6.1')!;
+    expect(bootCap.matchedPairs).toBe(1);
+    expect(bootCap.totalPairsPossible).toBe(2);
+    expect(bootCap.comparatorPassRate).toBe('2/2');
+    expect(bootCap.candidatePassRate).toBe('1/2');
+
+    // First-attempt freeze: resuming MUST NOT retry the failed repo-alpha:full attempt!
+    const res2 = await runRealRepoBenchmark(multiManifest, outDir, {
+      bootstrapSeed: 1700,
+      bootstrapResamples: 200,
+      armRunner: async () => {
+        throw new Error('Failed first attempt must stay frozen and never retry into primary results');
+      }
+    });
+    expect(res2.skipped).toBe(6);
+    expect(res2.failedAttempts).toBe(1);
   }, 30_000);
 });

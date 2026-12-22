@@ -678,12 +678,20 @@ export class DashboardServer {
     .gap-badge { color:#ffbd76; background:rgba(255,180,84,0.12); border-color:rgba(255,180,84,0.4); margin-right:6px }
     .trace-receipt { background:#06121b; border:1px dashed #2a4859; border-radius:6px; padding:8px 10px; font-size:11.5px; color:#b9d0e2; margin-top:6px }
     .trace-receipt code { color:#69e7c1 }
+    .refresh-controls { display:inline-flex; align-items:center; gap:10px }
+    #refresh-now { background:transparent; color:var(--fg-dim); border:1px solid var(--border); border-radius:4px; padding:2px 8px; font:11px var(--mono); cursor:pointer }
+    #refresh-now:hover { color:var(--accent); border-color:var(--accent) }
+    .auto-refresh-toggle { display:inline-flex; align-items:center; gap:5px; font:11px var(--mono); color:var(--fg-faint); cursor:pointer }
   </style>
 </head>
 <body>
   <div class="header">
     <div><span class="wordmark">HyperSABMemory</span><span class="cursor">▮</span></div>
-    <span class="badge">local · no telemetry</span>
+    <div class="refresh-controls">
+      <button type="button" id="refresh-now">Refresh</button>
+      <label class="auto-refresh-toggle"><input type="checkbox" id="auto-refresh-toggle"> Auto-refresh (10s)</label>
+      <span class="badge">local · no telemetry</span>
+    </div>
   </div>
   <main class="card-grid">
     <section class="card">
@@ -901,7 +909,9 @@ export class DashboardServer {
       var chosen = selectedShortId
         ? traceData.traces.filter(function (t) { return t.shortId === selectedShortId; })
         : traceData.traces;
-      if (chosen.length === 0) chosen = traceData.traces.slice(0, 1);
+      if (selectedShortId && chosen.length === 0) {
+        return heading + statusNote + '<small>No trace recorded for this task.</small>';
+      }
       return heading + statusNote + chosen.map(function (t) {
         var meta = '<div class="trace-meta">' +
           '<code>' + esc(t.shortId) + '</code>' +
@@ -948,7 +958,7 @@ export class DashboardServer {
       var res = await fetch('/api/tasks/traces');
       latestTraces = await res.json();
       var picker = document.getElementById('relay-task');
-      var selected = picker && !picker.hidden ? picker.value : (latestTraces && latestTraces.traces && latestTraces.traces[0] ? latestTraces.traces[0].shortId : '');
+      var selected = picker && picker.value ? picker.value : (latestTraces && latestTraces.traces && latestTraces.traces[0] ? latestTraces.traces[0].shortId : '');
       document.getElementById('relay-trace-timeline').innerHTML = renderTraceTimeline(latestTraces, selected);
     }
     function relay(t) {
@@ -996,15 +1006,23 @@ export class DashboardServer {
     loadTasks();
     loadTraces();
     var pollTimer = null;
-    function pollIfVisible() {
-      if (document.hidden) return;
+    var autoRefreshToggle = document.getElementById('auto-refresh-toggle');
+    var refreshBtn = document.getElementById('refresh-now');
+    function isAutoRefreshEnabled() {
+      return Boolean(autoRefreshToggle && autoRefreshToggle.checked);
+    }
+    function refreshDashboard() {
       loadTasks();
       loadTraces();
       loadContext();
       loadSwarm();
     }
+    function pollIfVisible() {
+      if (document.hidden || !isAutoRefreshEnabled()) return;
+      refreshDashboard();
+    }
     function syncPolling() {
-      if (document.hidden) {
+      if (document.hidden || !isAutoRefreshEnabled()) {
         if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
         return;
       }
@@ -1012,10 +1030,11 @@ export class DashboardServer {
         pollTimer = setInterval(pollIfVisible, 10000);
       }
     }
-    syncPolling();
+    if (refreshBtn) refreshBtn.addEventListener('click', refreshDashboard);
+    if (autoRefreshToggle) autoRefreshToggle.addEventListener('change', syncPolling);
     document.addEventListener('visibilitychange', function () {
       syncPolling();
-      if (!document.hidden) pollIfVisible();
+      if (!document.hidden && isAutoRefreshEnabled()) pollIfVisible();
     });
   </script>
 </body>

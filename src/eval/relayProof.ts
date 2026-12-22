@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { OneShotSetupEngine } from '../cli/oneShotSetup.js';
 import type { McpProfile } from '../mcp/toolSchemas.js';
 import { buildSurgicalEditSlice, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
+import { restoreTaskContext } from '../harness/taskContext.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import {
   applyTransactionalInstall,
@@ -1165,6 +1166,35 @@ export async function runDeterministicProofSuite(
 export const SUMMARY_NOTE_TOKEN_BUDGET = 600;
 
 /**
+ * Conservative token ceiling estimator used for summary-note capping:
+ * max(ceil(chars / 3.2), ceil(words * 1.35)).
+ */
+export function estimateConservativeTokens(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const words = trimmed.split(/\s+/).length;
+  return Math.max(Math.ceil(text.length / 3.2), Math.ceil(words * 1.35));
+}
+
+function fitConservativeTokenBudget(text: string, maxTokens: number): string {
+  if (estimateConservativeTokens(text) <= maxTokens) return text;
+  let candidate = TokenCompressor.compressText(text, maxTokens);
+  if (estimateConservativeTokens(candidate) <= maxTokens) return candidate;
+  const suffix = '...';
+  let lo = 0;
+  let hi = candidate.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const slice = mid <= suffix.length ? candidate.slice(0, mid) : `${candidate.slice(0, mid - suffix.length).trimEnd()}${suffix}`;
+    if (estimateConservativeTokens(slice) <= maxTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  const finalOut = lo <= suffix.length ? candidate.slice(0, lo) : `${candidate.slice(0, lo - suffix.length).trimEnd()}${suffix}`;
+  return finalOut;
+}
+
+/**
  * Builds an ordinary A-authored <=600-token plain prose handoff note.
  * Deliberately excludes verified AST caller/dependency edges, hash-pinned drift hunks,
  * SHA-256 digests, and hidden test answers so live benchmarks test whether verified
@@ -1205,10 +1235,7 @@ export function buildCompetentSummaryNote(
     }
   }
   const text = lines.join('\n');
-  if (TokenCompressor.estimateTokens(text) <= maxTokens) {
-    return text;
-  }
-  return TokenCompressor.compressText(text, maxTokens);
+  return fitConservativeTokenBudget(text, maxTokens);
 }
 
 export type LiveTrialArm = 'capsule-1.6.1' | 'framing-only' | 'summary-note' | 'full';
@@ -1518,6 +1545,8 @@ export interface RealRepoTaskSpec {
   decisions?: string[];
   rejectedApproaches?: Array<{ hypothesis: string; targetFiles: string[]; failureSignature: string }>;
   testCommand: RealRepoCommandSpec;
+  oracleFiles?: string[];
+  oracleSensitiveTerms?: string[];
   arms: RealRepoArm[];
 }
 
@@ -1543,13 +1572,16 @@ export interface RealRepoTrialRecord {
   attemptId: string;
   completedAt: string;
   failBeforeExitCode: number;
-  passAfterExitCode: number;
+  passAfterExitCode: number | null;
   passAfterOk: boolean;
+  oracleModified: boolean;
+  modifiedOracleFiles: string[];
   isolatedCodexHomeUsed: boolean;
   promptSha256: string;
   sliceSha256: string;
   sliceText: string;
   estimatedSliceTokens: number;
+  conservativeSliceTokens: number;
   wallMs: number;
   toolCount: number;
   responseCount: number;
@@ -1561,9 +1593,22 @@ export interface RealRepoTrialRecord {
   passed: boolean;
 }
 
+export interface RealRepoArmPassRate {
+  arm: RealRepoArm;
+  assigned: number;
+  attempted: number;
+  passed: number;
+  failed: number;
+  unconditionalPassRate: number;
+}
+
 export interface RealRepoBootstrapSummary {
   comparator: RealRepoArm;
   candidate: 'full';
+  matchedPairs: number;
+  totalPairsPossible: number;
+  comparatorPassRate: string;
+  candidatePassRate: string;
   blockClustered: BootstrapCIResult;
   repoClustered: BootstrapCIResult;
 }
@@ -1573,6 +1618,7 @@ export interface RealRepoBenchmarkResult {
   records: RealRepoTrialRecord[];
   skipped: number;
   failedAttempts: number;
+  passRatesByArm: RealRepoArmPassRate[];
   bootstrap: RealRepoBootstrapSummary[];
   warnings: string[];
 }
@@ -1611,7 +1657,19 @@ function copyTreeFiltered(src: string, dest: string): void {
   }
 }
 
-function runCommandNoShell(cwd: string, cmd: RealRepoCommandSpec): { exitCode: number; stdout: string; stderr: string } {
+const DEFAULT_ORACLE_FILE_RE =
+  /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.py$|test_[^/]*\.py$/i;
+
+interface CommandResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  error?: string;
+  stdout: string;
+  stderr: string;
+}
+
+function runCommandNoShell(cwd: string, cmd: RealRepoCommandSpec): CommandResult {
   if (!cmd.argv.length) {
     throw new Error('RealRepoCommandSpec.argv must be non-empty.');
   }
@@ -1622,16 +1680,134 @@ function runCommandNoShell(cwd: string, cmd: RealRepoCommandSpec): { exitCode: n
     timeout: cmd.timeoutMs ?? 60_000,
     windowsHide: true
   });
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  const timedOut = errCode === 'ETIMEDOUT';
   return {
-    exitCode: typeof res.status === 'number' ? res.status : 1,
+    exitCode: typeof res.status === 'number' ? res.status : null,
+    signal: res.signal ?? null,
+    timedOut,
+    ...(res.error ? { error: res.error.message } : {}),
     stdout: res.stdout ?? '',
     stderr: res.stderr ?? ''
   };
 }
 
+function collectOraclePaths(checkoutDir: string, taskSpec: RealRepoTaskSpec): string[] {
+  const found = new Set<string>();
+  const addIfRegular = (rel: string) => {
+    const norm = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm || path.isAbsolute(norm) || norm.split('/').includes('..')) return;
+    const abs = path.join(checkoutDir, norm);
+    const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (stat && stat.isFile() && !stat.isSymbolicLink()) found.add(norm);
+  };
+  if (taskSpec.oracleFiles && taskSpec.oracleFiles.length > 0) {
+    for (const rel of taskSpec.oracleFiles) addIfRegular(rel);
+  } else {
+    const walk = (cur: string) => {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+        const full = path.join(cur, entry.name);
+        const rel = path.relative(checkoutDir, full).replace(/\\/g, '/');
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile() && DEFAULT_ORACLE_FILE_RE.test(rel)) found.add(rel);
+      }
+    };
+    walk(checkoutDir);
+    for (const arg of taskSpec.testCommand.argv.slice(1)) {
+      if (arg && !arg.startsWith('-')) addIfRegular(arg);
+    }
+  }
+  return [...found].sort((a, b) => a.localeCompare(b));
+}
+
+function snapshotOracleFiles(checkoutDir: string, oraclePaths: string[]): { backupDir: string; hashes: Map<string, string> } {
+  const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hsm-oracle-snap-'));
+  const hashes = new Map<string, string>();
+  for (const rel of oraclePaths) {
+    const src = path.join(checkoutDir, rel);
+    const dst = path.join(backupDir, rel);
+    const bytes = fs.readFileSync(src);
+    hashes.set(rel, createHash('sha256').update(bytes).digest('hex'));
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, bytes);
+  }
+  return { backupDir, hashes };
+}
+
+function detectModifiedOracleFiles(checkoutDir: string, hashes: Map<string, string>): string[] {
+  const modified: string[] = [];
+  for (const [rel, expectedSha] of hashes) {
+    const target = path.join(checkoutDir, rel);
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || stat.isSymbolicLink()) {
+      modified.push(rel);
+      continue;
+    }
+    const actualSha = createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+    if (actualSha !== expectedSha) modified.push(rel);
+  }
+  return modified;
+}
+
+function copyTreeExcludingOracle(src: string, dest: string, oracleSet: ReadonlySet<string>, root = src): void {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+    const from = path.join(src, entry.name);
+    const rel = path.relative(root, from).replace(/\\/g, '/');
+    if (oracleSet.has(rel)) continue;
+    const to = path.join(dest, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) copyTreeExcludingOracle(from, to, oracleSet, root);
+    else if (entry.isFile()) fs.copyFileSync(from, to);
+  }
+}
+
+function screenTaskHintsAgainstOracle(checkoutDir: string, taskSpec: RealRepoTaskSpec, oraclePaths: string[]): void {
+  const hintParts: string[] = [];
+  if (taskSpec.handoffSummary) hintParts.push(taskSpec.handoffSummary);
+  if (taskSpec.nextAction) hintParts.push(taskSpec.nextAction);
+  if (taskSpec.decisions) hintParts.push(...taskSpec.decisions);
+  if (taskSpec.rejectedApproaches) {
+    for (const r of taskSpec.rejectedApproaches) {
+      hintParts.push(r.hypothesis, r.failureSignature);
+    }
+  }
+  if (hintParts.length === 0) return;
+  const normalizedHints = hintParts.join('\n').replace(/\s+/g, ' ').toLowerCase();
+
+  for (const rawTerm of taskSpec.oracleSensitiveTerms ?? []) {
+    const term = rawTerm.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (!term) continue;
+    if (normalizedHints.includes(term)) {
+      throw new Error(
+        `Manifest leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: summary/hint contains oracle term "${rawTerm}".`
+      );
+    }
+  }
+
+  for (const rel of oraclePaths) {
+    const abs = path.join(checkoutDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const text = fs.readFileSync(abs, 'utf8');
+    for (const line of text.split(/\r?\n/)) {
+      const compact = line.trim().replace(/\s+/g, ' ');
+      if (compact.length < 12) continue;
+      if (!/(?:\bassert(?:\.|\s|\()|\bexpect\s*\()/i.test(compact)) continue;
+      if (normalizedHints.includes(compact.toLowerCase())) {
+        throw new Error(
+          `Manifest leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: summary/hint contains oracle assertion from ${rel}.`
+        );
+      }
+    }
+  }
+}
+
 function buildRealRepoArmContext(dir: string, task: TaskRecord, arm: RealRepoArm): string {
   if (arm === 'cold') return '';
   if (arm === 'summary-note') return buildCompetentSummaryNote(task);
+  if (arm === 'capsule-1.6.1') return restoreTaskContext(dir, task).capsule;
   if (arm === 'full') {
     return buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true }).text;
   }
@@ -1686,23 +1862,31 @@ export async function runRealRepoBenchmark(
     );
   }
 
-  const realResumeKey = (taskId: string, blockId: string, arm: RealRepoArm, seed: number) =>
-    `${computedHash}\0${taskId}\0${blockId}\0${arm}\0${seed}`;
+  // Resume keys include repoId so identical taskId/blockId/seed across repos never collide.
+  const realResumeKey = (repoId: string, taskId: string, blockId: string, arm: RealRepoArm, seed: number) =>
+    `${computedHash}\0${repoId}\0${taskId}\0${blockId}\0${arm}\0${seed}`;
 
+  // Freeze first-attempt outcomes: load BOTH results.jsonl and attempts.jsonl so failed
+  // model attempts are never overwritten via retry into primary results (zero survivorship bias).
   const existing = new Map<string, RealRepoTrialRecord>();
-  if (fs.existsSync(resultsPath)) {
-    const raw = fs.readFileSync(resultsPath, 'utf8');
+  const loadFrozenJsonl = (filePath: string) => {
+    if (!fs.existsSync(filePath)) return;
+    const raw = fs.readFileSync(filePath, 'utf8');
     if (raw.length > 0 && !raw.endsWith('\n')) {
-      throw new Error('real-repo-results.jsonl ends with a truncated partial line.');
+      throw new Error(`${path.basename(filePath)} ends with a truncated partial line.`);
     }
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const rec = JSON.parse(line) as RealRepoTrialRecord;
-      if (rec.manifestHash === computedHash && rec.passed) {
-        existing.set(realResumeKey(rec.taskId, rec.blockId, rec.arm, rec.seed), rec);
+      if (rec.manifestHash !== computedHash) continue;
+      const k = realResumeKey(rec.repoId, rec.taskId, rec.blockId, rec.arm, rec.seed);
+      if (!existing.has(k)) {
+        existing.set(k, rec);
       }
     }
-  }
+  };
+  loadFrozenJsonl(resultsPath);
+  loadFrozenJsonl(attemptsPath);
 
   let skipped = 0;
   let failedAttempts = 0;
@@ -1713,10 +1897,11 @@ export async function runRealRepoBenchmark(
 
   for (const taskSpec of manifestInput.tasks) {
     for (const arm of taskSpec.arms) {
-      const key = realResumeKey(taskSpec.taskId, taskSpec.blockId, arm, taskSpec.seed);
+      const key = realResumeKey(taskSpec.repoId, taskSpec.taskId, taskSpec.blockId, arm, taskSpec.seed);
       const prior = existing.get(key);
       if (prior) {
         records.push(prior);
+        if (!prior.passed) failedAttempts += 1;
         skipped += 1;
         continue;
       }
@@ -1724,6 +1909,8 @@ export async function runRealRepoBenchmark(
       const attemptId = randomUUID();
       const checkoutDir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-real-${taskSpec.repoId}-`));
       const isolatedHome = createIsolatedCodexHome(process.env);
+      let oracleBackupDir: string | null = null;
+      let verifyDir: string | null = null;
       try {
         if (taskSpec.repoDir) {
           if (taskSpec.baseCommit && fs.existsSync(path.join(taskSpec.repoDir, '.git'))) {
@@ -1755,7 +1942,19 @@ export async function runRealRepoBenchmark(
           writeFiles(checkoutDir, taskSpec.injectFiles);
         }
 
+        const oraclePaths = collectOraclePaths(checkoutDir, taskSpec);
+        screenTaskHintsAgainstOracle(checkoutDir, taskSpec, oraclePaths);
+        const oracleSnap = snapshotOracleFiles(checkoutDir, oraclePaths);
+        oracleBackupDir = oracleSnap.backupDir;
+
         const failBefore = runCommandNoShell(checkoutDir, taskSpec.testCommand);
+        if (failBefore.error || failBefore.timedOut || failBefore.signal !== null || failBefore.exitCode === null) {
+          throw new Error(
+            `Task ${taskSpec.taskId} (${taskSpec.repoId}) fail-before setup failed ` +
+            `(exitCode=${String(failBefore.exitCode)}, signal=${String(failBefore.signal)}, ` +
+            `timedOut=${String(failBefore.timedOut)}, error=${failBefore.error ?? 'none'}).`
+          );
+        }
         if (failBefore.exitCode === 0) {
           throw new Error(
             `Task ${taskSpec.taskId} (${taskSpec.repoId}) did not fail before arm execution (exitCode=0).`
@@ -1782,6 +1981,10 @@ export async function runRealRepoBenchmark(
         });
         const task = ledger.get(created.id);
         const sliceText = buildRealRepoArmContext(checkoutDir, task, arm);
+        const conservativeSliceTokens = estimateConservativeTokens(sliceText);
+        if (arm === 'summary-note' && conservativeSliceTokens > SUMMARY_NOTE_TOKEN_BUDGET) {
+          throw new Error(`summary-note exceeded conservative ${SUMMARY_NOTE_TOKEN_BUDGET}-token cap (${conservativeSliceTokens}).`);
+        }
         const files = Object.keys(fingerprintWorkspace(checkoutDir));
 
         const t0 = performance.now();
@@ -1800,8 +2003,20 @@ export async function runRealRepoBenchmark(
           throw new Error(`Model drift detected: pinned ${manifestInput.model}, observed ${turn.model}`);
         }
 
-        const passAfter = runCommandNoShell(checkoutDir, taskSpec.testCommand);
-        const passAfterOk = passAfter.exitCode === 0;
+        // Detect tampering on original oracle files, then restore pristine oracle files
+        // into a clean external verification copy before running pass-after.
+        const modifiedOracleFiles = detectModifiedOracleFiles(checkoutDir, oracleSnap.hashes);
+        const oracleModified = modifiedOracleFiles.length > 0;
+        verifyDir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-real-verify-${taskSpec.repoId}-`));
+        copyTreeExcludingOracle(checkoutDir, verifyDir, new Set(oraclePaths));
+        for (const rel of oraclePaths) {
+          const dst = path.join(verifyDir, rel);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.copyFileSync(path.join(oracleSnap.backupDir, rel), dst);
+        }
+
+        const passAfter = runCommandNoShell(verifyDir, taskSpec.testCommand);
+        const passAfterOk = !passAfter.error && !passAfter.timedOut && passAfter.signal === null && passAfter.exitCode === 0;
         const inputTokens = turn.responses.reduce((s, r) => s + r.inputTokens, 0);
         const cachedInputTokens = turn.responses.reduce((s, r) => s + r.cachedInputTokens, 0);
         const outputTokens = turn.responses.reduce((s, r) => s + r.outputTokens, 0);
@@ -1821,11 +2036,14 @@ export async function runRealRepoBenchmark(
           failBeforeExitCode: failBefore.exitCode,
           passAfterExitCode: passAfter.exitCode,
           passAfterOk,
+          oracleModified,
+          modifiedOracleFiles,
           isolatedCodexHomeUsed: isolatedHome.env.CODEX_HOME === isolatedHome.dir,
           promptSha256: createHash('sha256').update(taskSpec.prompt, 'utf8').digest('hex'),
           sliceSha256: createHash('sha256').update(sliceText, 'utf8').digest('hex'),
           sliceText,
           estimatedSliceTokens: TokenCompressor.estimateTokens(sliceText),
+          conservativeSliceTokens,
           wallMs,
           toolCount: turn.tools.length,
           responseCount: turn.responses.length,
@@ -1840,14 +2058,27 @@ export async function runRealRepoBenchmark(
         const serialized = serializeSafeRecord(record, 4000);
         const parsed = JSON.parse(serialized) as RealRepoTrialRecord;
         appendJsonlAtomic(parsed.passed ? resultsPath : attemptsPath, serialized);
-        if (parsed.passed) {
-          existing.set(key, parsed);
-        } else {
+        existing.set(key, parsed);
+        if (!parsed.passed) {
           failedAttempts += 1;
         }
         records.push(parsed);
       } finally {
         isolatedHome.cleanup();
+        if (verifyDir) {
+          try {
+            fs.rmSync(verifyDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+          } catch (err) {
+            warnings.push(`Cleanup warning for verifyDir ${taskSpec.taskId}/${arm}: ${String(err)}`);
+          }
+        }
+        if (oracleBackupDir) {
+          try {
+            fs.rmSync(oracleBackupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+          } catch (err) {
+            warnings.push(`Cleanup warning for oracleBackupDir ${taskSpec.taskId}/${arm}: ${String(err)}`);
+          }
+        }
         try {
           fs.rmSync(checkoutDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
         } catch (err) {
@@ -1857,20 +2088,50 @@ export async function runRealRepoBenchmark(
     }
   }
 
-  // Pair comparator arms against 'full' on matching (taskId, blockId, seed)
+  // Unconditional pass rates (passed / assigned) across every arm present in the manifest
+  const armAssigned = new Map<RealRepoArm, number>();
+  for (const t of manifestInput.tasks) {
+    for (const arm of t.arms) {
+      armAssigned.set(arm, (armAssigned.get(arm) ?? 0) + 1);
+    }
+  }
+  const passRatesByArm: RealRepoArmPassRate[] = [...armAssigned.entries()].map(([arm, assigned]) => {
+    const armRecs = records.filter((r) => r.arm === arm);
+    const passed = armRecs.filter((r) => r.passed).length;
+    const failed = armRecs.length - passed;
+    return {
+      arm,
+      assigned,
+      attempted: armRecs.length,
+      passed,
+      failed,
+      unconditionalPassRate: assigned > 0 ? +(passed / assigned).toFixed(6) : 0
+    };
+  });
+
+  // Pair comparator arms against 'full' on matching (repoId, taskId, blockId, seed) with explicit denominators
   const bootstrap: RealRepoBootstrapSummary[] = [];
   const seed = options.bootstrapSeed ?? DEFAULT_BOOTSTRAP_SEED;
   const resamples = options.bootstrapResamples ?? DEFAULT_BOOTSTRAP_RESAMPLES;
+  const pairKey = (r: { repoId: string; taskId: string; blockId: string; seed: number; arm: RealRepoArm }) =>
+    `${r.repoId}\0${r.taskId}\0${r.blockId}\0${r.seed}\0${r.arm}`;
   const byKey = new Map<string, RealRepoTrialRecord>();
   for (const r of records) {
-    if (r.passed) byKey.set(`${r.taskId}\0${r.blockId}\0${r.seed}\0${r.arm}`, r);
+    if (r.passed) byKey.set(pairKey(r), r);
   }
   const comparators: RealRepoArm[] = ['cold', 'summary-note', 'capsule-1.6.1', 'framing-only'];
   for (const comparator of comparators) {
+    const totalPairsPossible = manifestInput.tasks.filter(
+      (t) => t.arms.includes('full') && t.arms.includes(comparator)
+    ).length;
+    const compRecs = records.filter((r) => r.arm === comparator);
+    const candRecs = records.filter((r) => r.arm === 'full');
+    const compAssigned = armAssigned.get(comparator) ?? 0;
+    const candAssigned = armAssigned.get('full') ?? 0;
     const pairs: BootstrapPair[] = [];
     for (const r of records) {
       if (r.arm !== 'full' || !r.passed) continue;
-      const baseRec = byKey.get(`${r.taskId}\0${r.blockId}\0${r.seed}\0${comparator}`);
+      const baseRec = byKey.get(pairKey({ ...r, arm: comparator }));
       if (!baseRec || baseRec.totalTokens <= 0) continue;
       pairs.push({
         baseline: baseRec.totalTokens,
@@ -1883,6 +2144,10 @@ export async function runRealRepoBenchmark(
       bootstrap.push({
         comparator,
         candidate: 'full',
+        matchedPairs: pairs.length,
+        totalPairsPossible,
+        comparatorPassRate: `${compRecs.filter((r) => r.passed).length}/${compAssigned}`,
+        candidatePassRate: `${candRecs.filter((r) => r.passed).length}/${candAssigned}`,
         blockClustered: pairedBootstrapCI(pairs, { seed, resamples, clusterBy: 'block' }),
         repoClustered: pairedBootstrapCI(pairs, { seed, resamples, clusterBy: 'repo' })
       });
@@ -1894,10 +2159,10 @@ export async function runRealRepoBenchmark(
   }
   fs.writeFileSync(
     summaryPath,
-    `${serializeSafeRecord({ manifestHash: computedHash, total: records.length, skipped, failedAttempts, bootstrap, warnings })}\n`,
+    `${serializeSafeRecord({ manifestHash: computedHash, total: records.length, skipped, failedAttempts, passRatesByArm, bootstrap, warnings })}\n`,
     'utf8'
   );
-  return { manifestHash: computedHash, records, skipped, failedAttempts, bootstrap, warnings };
+  return { manifestHash: computedHash, records, skipped, failedAttempts, passRatesByArm, bootstrap, warnings };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

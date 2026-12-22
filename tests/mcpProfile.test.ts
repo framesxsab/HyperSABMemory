@@ -1,11 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough, Writable } from 'node:stream';
 import { OneShotSetupEngine, ESTIMATED_MCP_SCHEMA_TOKENS } from '../src/cli/oneShotSetup.js';
 import { measureConnectedMcpIdle } from '../src/eval/relayProof.js';
+import {
+  DEFAULT_MCP_PROTOCOL_VERSION,
+  startFastMcpStdio
+} from '../src/mcp/fastStdio.js';
 import { getProfileSchemaStats, parseMcpProfile, RELAY_TOOL_SCHEMAS } from '../src/mcp/toolSchemas.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 
@@ -205,5 +212,119 @@ describe('Zero-Tax MCP Profiles & Fast Lazy Startup', () => {
       mcpServers: { hypersabmemory: { args: string[] } };
     };
     expect(defMcp.mcpServers.hypersabmemory.args).not.toContain('relay');
+  });
+
+  it('passes official @modelcontextprotocol/sdk Client + StdioClientTransport interop for relay and full profiles', async () => {
+    const cli = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+    for (const [profile, expectedTools] of [['relay', 4], ['full', 18]] as const) {
+      const ws = makeTmp(`hm-sdk-interop-${profile}-`);
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [cli, 'mcp', '--mcp-profile', profile],
+        cwd: ws,
+        stderr: 'pipe'
+      });
+      const client = new Client({ name: 'vitest-sdk-interop', version: '1.0.0' });
+      try {
+        await client.connect(transport);
+        const tools = await client.listTools();
+        expect(tools.tools).toHaveLength(expectedTools);
+        const resources = await client.listResources();
+        expect(resources.resources.length).toBeGreaterThanOrEqual(3);
+        const idle = await client.callTool({ name: 'hypersabmemory_get_context', arguments: { query: 'idle' } });
+        expect(idle.isError).toBeUndefined();
+        const idleText = ((idle.content ?? []) as Array<{ type?: string; text?: string }>)
+          .filter((c) => c.type === 'text')
+          .map((c) => c.text ?? '')
+          .join('')
+          .trim();
+        expect(idleText).toBe('');
+        const invalid = await client.callTool({ name: 'nonexistent_tool_xyz', arguments: {} });
+        expect(invalid.isError).toBe(true);
+
+        fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(ws, 'src', 'a.js'), 'export function a() { return 1; }\n', 'utf8');
+        const ledger = new TaskLedger(ws);
+        const task = ledger.createAndClaim({
+          goal: 'SDK surgical task check',
+          agentId: 'sdk',
+          sourceRefs: ['src/a.js'],
+          acceptanceCriteria: ['passes']
+        });
+        ledger.checkpointAndRelease({
+          taskId: task.id,
+          agentId: 'sdk',
+          expectedRevision: task.revision,
+          leaseGeneration: task.leaseGeneration,
+          nextAction: 'Keep a() pure',
+          rejectedApproaches: [{ hypothesis: 'return 2', targetFiles: ['src/a.js'], failureSignature: 'E_BAD' }]
+        });
+        const surg = await client.callTool({
+          name: 'hypersabmemory_task_context',
+          arguments: { taskId: task.id, surgical: true, sliceMode: 'full' }
+        });
+        expect(surg.isError).toBeUndefined();
+        const surgText = ((surg.content ?? []) as Array<{ type?: string; text?: string }>)
+          .map((c) => c.text ?? '')
+          .join('\n');
+        expect(surgText).toContain('return 2');
+      } finally {
+        await client.close();
+      }
+    }
+  }, 30_000);
+
+  it('validates JSON-RPC 2.0, negotiates initialize.protocolVersion, and preserves FIFO order under stdout backpressure', async () => {
+    const ws = makeTmp('hm-fast-stdio-spec-');
+    const input = new PassThrough();
+    const lines: string[] = [];
+    let backpressureHits = 0;
+    const output = new Writable({
+      write(chunk, _enc, cb) {
+        lines.push(chunk.toString('utf8').trim());
+        cb();
+      }
+    });
+    // Force Node's stream write return value check cleanly by wrapping write() directly
+    const origWrite = output.write.bind(output);
+    let simulatedFull = true;
+    (output as unknown as { write: (chunk: string) => boolean }).write = (chunk: string) => {
+      if (simulatedFull) {
+        simulatedFull = false;
+        backpressureHits += 1;
+        lines.push(chunk.trim());
+        setTimeout(() => output.emit('drain'), 20);
+        return false;
+      }
+      return origWrite(chunk);
+    };
+
+    const done = startFastMcpStdio(ws, { profile: 'relay', input, output });
+    const send = (obj: unknown) => input.write(`${JSON.stringify(obj)}\n`);
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+    send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
+    send({ jsonrpc: '1.0', id: 3, method: 'ping' });
+    send({ jsonrpc: '2.0', id: { bad: true }, method: 'ping' });
+    send({ jsonrpc: '2.0', id: 4 });
+    send({ jsonrpc: '2.0', id: 5, method: 'ping', params: ['bad'] });
+    send({ jsonrpc: '2.0', id: 6, method: 'unknown/method' });
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    send({ jsonrpc: '2.0', id: 7, method: 'ping' });
+    input.write('{not-json\n');
+    input.end();
+    await done;
+
+    expect(backpressureHits).toBeGreaterThanOrEqual(1);
+    const msgs = lines.map((l) => JSON.parse(l) as { id: string | number | null; result?: { protocolVersion?: string }; error?: { code: number } });
+    expect(msgs.map((m) => m.id)).toEqual([1, 2, 3, null, 4, 5, 6, 7, null]);
+    expect(msgs[0].result?.protocolVersion).toBe(DEFAULT_MCP_PROTOCOL_VERSION);
+    expect(msgs[1].result?.protocolVersion).toBe('2024-11-05');
+    expect(msgs[2].error?.code).toBe(-32600);
+    expect(msgs[3].error?.code).toBe(-32600);
+    expect(msgs[4].error?.code).toBe(-32600);
+    expect(msgs[5].error?.code).toBe(-32602);
+    expect(msgs[6].error?.code).toBe(-32601);
+    expect(msgs[7].result).toEqual({});
+    expect(msgs[8].error?.code).toBe(-32700);
   });
 });

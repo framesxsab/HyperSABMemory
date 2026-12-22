@@ -441,8 +441,11 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       const html = await htmlRes.text();
       expect(html).toContain('id="relay-trace-timeline"');
       expect(html).toContain("fetch('/api/tasks/traces')");
+      expect(html).toContain('id="refresh-now"');
+      expect(html).toContain('id="auto-refresh-toggle"');
       expect(html).toContain('clearInterval(pollTimer)');
       expect(html).toContain('visibilitychange');
+      expect(html).not.toMatch(/syncPolling\(\);\s*document\.addEventListener\('visibilitychange'/);
       expect(html).not.toMatch(/\$\s*\d+/);
 
       // 3. Extract the real client-side helpers (esc, provClass, fmtMetricOrNa, renderTraceTimeline) and test in vm sandbox
@@ -462,6 +465,12 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       // Empty state
       const emptyHtml = render({ schemaVersion: 2, historyStatus: 'ok', traces: [] });
       expect(emptyHtml).toContain('No task traces recorded yet.');
+
+      // Unmatched selected task MUST show explicit empty state, never substitute another task's trace
+      const missingSelectedHtml = render(tracesPayload, 'task_other_missing');
+      expect(missingSelectedHtml).toContain('No trace recorded for this task.');
+      expect(missingSelectedHtml).not.toContain(started.shortId);
+      expect(missingSelectedHtml).not.toContain('worker-b');
 
       // Persisted trace rendering (actor/parent lineage, observed/reported pills, n/a for null wallMs, no fabricated $)
       const liveHtml = render(tracesPayload, started.shortId);
