@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.8.0] - 2026-12-26
+## [1.8.0-preview.1] - 2026-12-26
+
+> **Developer Preview (`--tag preview`)**: Pre-release qualification candidate for `1.8.0`; stable `latest` remains `1.7.0`.
 
 Adds opt-in native Python AST dependency resolution inside `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal with dependency-chain prioritization, exact per-edge oracle provenance validation, sanitized per-tool telemetry, and hardened sandbox preflight teardown. Python 3 is **optional** with graceful fallback. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the 600-token handoff ceiling are preserved.
 

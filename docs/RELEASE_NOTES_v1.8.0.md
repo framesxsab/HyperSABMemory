@@ -1,6 +1,8 @@
-# HyperSABMemory v1.8.0 Release Notes
+# HyperSABMemory v1.8.0-preview.1 Release Notes
 
-Release `1.8.0` adds **optional native Python AST resolution**, **bounded 4-hop bidirectional traversal**, **exact per-edge provenance validation**, **sanitized per-tool telemetry**, and **hardened sandbox preflight teardown** — while preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling.
+> **Developer Preview (`--tag preview`)**: Qualification preview for `v1.8.0`. Stable `latest` remains `1.7.0`.
+
+Release `1.8.0-preview.1` adds **optional native Python AST resolution**, **bounded 4-hop bidirectional traversal**, **exact per-edge provenance validation**, **sanitized per-tool telemetry**, and **hardened sandbox preflight teardown** — while preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling.
 
 ## Highlights
 

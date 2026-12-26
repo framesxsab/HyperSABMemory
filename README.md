@@ -16,9 +16,9 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
-## What's new in 1.8.0
+## What's new in 1.8.0-preview.1
 
-Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget.
+Opt-in developer preview (`--tag preview`; stable `latest` remains `1.7.0`). Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget.
 
 - **Safe optional Python AST (`src/harness/pythonAst.ts`)**: Uses Python's stdlib `ast` module in an isolated `python -I -B -S` subprocess (never executes or imports repository code). Supports `def`, `async def`, `class`, absolute/relative/aliased imports, `__all__` and `__init__.py` re-exports, scoped call shadowing checks, and syntax-error isolation. Python 3 is **optional** — if missing, disabled (`pythonExecutable: null`), or timed out (`800 ms`), slices fall back gracefully to source-pinned framing with a warning.
 - **Bounded 4-hop bidirectional traversal & chain ranking**: Traverses forward and reverse dependencies up to `MAX_PYTHON_HOPS = 4` with cycle detection and cross-package discovery (existence-checked before batched git-ignore checks). Ranks active non-leaf call chains ahead of direct imports, facade re-exports, and redundant `__init__.py` re-exports, with deduplicated rendered lines. Existing `SURGICAL_SLICE_LIMITS` are unchanged (`maxCandidatePaths: 64`, `maxParsedFiles: 20`, `maxFileBytes: 256 KiB`, `maxTotalBytes: 1 MiB`, `maxImportDepth: 2` for JS/TS, `deadlineMs: 150`).
