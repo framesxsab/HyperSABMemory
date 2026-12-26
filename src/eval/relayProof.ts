@@ -35,7 +35,7 @@ import {
 } from '../hooks/relayLifecycle.js';
 import { RelayClaimsStore } from '../memory/relayClaims.js';
 import { TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
-import { createIsolatedCodexHome, runCodex, type BenchRequest, type BenchTurn } from './relayCodex.js';
+import { createIsolatedCodexHome, runCodex, type BenchRequest, type BenchTurn, type LaunchObservation } from './relayCodex.js';
 import {
   checkout,
   credit,
@@ -225,6 +225,7 @@ const SENSITIVE_KEY_RE =
   /(?:^|[._-])(?:password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|access[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|cookie|credential|token)$/;
 
 const SECRET_VALUE_PATTERNS: RegExp[] = [
+  /(?:\b[a-z]:[\\/]|\/(?:home|Users)\/)[^\r\n"']*/gi,
   /-----BEGIN [^-]+ PRIVATE KEY-----[\s\S]*?(?:-----END [^-]+ PRIVATE KEY-----|$)/gi,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9+._~:/-]+=*/gi,
   /(?:"|')?(?:api[_-]?key|password|passwd|passphrase|secret|access[_-]?key(?:_id)?|private[_-]?key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|token)(?:"|')?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi,
@@ -500,7 +501,7 @@ function appendJsonlAtomic(filePath: string, serialized: string): void {
   }
   const fd = fs.openSync(filePath, 'a', 0o600);
   try {
-    fs.writeSync(fd, `${serialized}\n`, null, 'utf8');
+    fs.writeFileSync(fd, `${serialized}\n`, 'utf8');
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -1321,16 +1322,283 @@ function defaultVerifyOracle(dir: string, scenario: typeof trap | typeof drift, 
   return { testsPassed, providerPreserved };
 }
 
+const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+export interface ExecutionIdentity {
+  mode: 'synthetic' | 'live';
+  transport: string;
+  transportSha256?: string | null;
+}
+
+export function computeExecutionIdentityHash(execution: ExecutionIdentity): string {
+  return digest(JSON.stringify({
+    mode: execution.mode,
+    transport: execution.transport,
+    transportSha256: execution.transportSha256 ?? null
+  }));
+}
+
+function validateExecutionIdentityRecord(
+  record: {
+    executionMode?: unknown;
+    transportIdentity?: unknown;
+    transportSha256?: unknown;
+    executionHash?: unknown;
+    synthetic?: unknown;
+  } | Record<string, unknown>,
+  expected: ExecutionIdentity,
+  contextLabel: string
+): void {
+  const expectedHash = computeExecutionIdentityHash(expected);
+  const expectedTransportSha = expected.transportSha256 ?? null;
+  if (
+    record.executionMode !== expected.mode ||
+    record.transportIdentity !== expected.transport ||
+    (record.transportSha256 ?? null) !== expectedTransportSha ||
+    record.executionHash !== expectedHash ||
+    (record.synthetic !== undefined && record.synthetic !== (expected.mode === 'synthetic'))
+  ) {
+    throw Error(`Execution mode or transport identity mismatch in ${contextLabel}. Refusing cross-mode resume.`);
+  }
+}
+
+export function validatePilotImportExecution(
+  records: Array<Partial<RealRepoTrialRecord>>,
+  expected: ExecutionIdentity
+): void {
+  for (let i = 0; i < records.length; i += 1) {
+    validateExecutionIdentityRecord(records[i] ?? {}, expected, `pilot import row ${i + 1}`);
+  }
+}
+
+function isAcceptedForCostComparison(rec: Partial<RealRepoTrialRecord>): boolean {
+  return rec.passed === true &&
+    rec.telemetryComplete === true &&
+    rec.telemetryStatus !== 'unverified' &&
+    rec.strictAccepted !== false;
+}
+
+function checkExperimentEnvironment() {
+  if (Object.keys(process.env).some(k => /^(?:HYPERSABMEMORY|HSM)_/i.test(k)))
+    throw Error('Inherited HSM configuration detected. Start the benchmark with a clean environment.');
+}
+
+function usageSummary(responses: BenchTurn['responses']) {
+  let input = 0, cached = 0, output = 0;
+  const usage = responses.map(({ inputTokens, cachedInputTokens, outputTokens, calls }) => {
+    if (![inputTokens, cachedInputTokens, outputTokens].every(n => Number.isSafeInteger(n) && n >= 0)
+      || !inputTokens || cachedInputTokens > inputTokens) throw Error('Incomplete Codex usage sequence');
+    input += inputTokens;
+    cached += cachedInputTokens;
+    output += outputTokens;
+    return { inputTokens, cachedInputTokens, uncachedInputTokens: inputTokens - cachedInputTokens, outputTokens,
+      calls, cumulative: { input, cached, uncached: input - cached, output, total: input + output } };
+  });
+  return { firstInput: usage[0]?.inputTokens ?? null, firstCached: usage[0]?.cachedInputTokens ?? null,
+    firstUncached: usage[0]?.uncachedInputTokens ?? null, responses: usage,
+    responseCount: usage.length, cumulative: usage.at(-1)?.cumulative ?? null };
+}
+
+// Exclusive, immutable start plus fsynced observations. A torn or nonterminal journal blocks replay.
+export function attemptSchedule(
+  dir: string,
+  prefix: string,
+  manifestHash: string,
+  slots: { key: string; arm: string }[],
+  execution?: ExecutionIdentity
+) {
+  checkExperimentEnvironment();
+  if (new Set(slots.map(s => s.key)).size !== slots.length) throw Error('Duplicate benchmark assignment');
+  const executionHash = execution ? computeExecutionIdentityHash(execution) : undefined;
+  const executionFields = execution
+    ? {
+        executionMode: execution.mode,
+        transportIdentity: execution.transport,
+        transportSha256: execution.transportSha256 ?? null,
+        executionHash,
+        synthetic: execution.mode === 'synthetic'
+      }
+    : {};
+  const schedule = digest(JSON.stringify(slots));
+  const folder = path.join(dir, prefix + '-journal');
+  fs.mkdirSync(folder, { recursive: true });
+  const journals = fs.readdirSync(folder).filter(f => f.endsWith('.jsonl')).sort();
+  if (journals.length > slots.length || journals.some((name,i) => name !== String(i+1).padStart(5,'0') + '.jsonl'))
+    throw Error('Missing or unexpected position in attempt journals');
+  let position = 0;
+  return (
+    key: string,
+    prior?: {
+      attemptId: string;
+      passed: boolean;
+      executionMode?: string;
+      transportIdentity?: string;
+      transportSha256?: string | null;
+      executionHash?: string;
+      synthetic?: boolean;
+    }
+  ) => {
+    const index = position++;
+    const { arm } = slots[index];
+    if (key !== slots[index].key) throw Error('Assignment order mismatch');
+    const file = path.join(folder, String(position).padStart(5, '0') + '.jsonl');
+    if (fs.existsSync(file)) {
+      const raw = fs.readFileSync(file, 'utf8');
+      if (!raw.endsWith('\n')) throw Error('Interrupted attempt journal. Refusing retry.');
+      const rows = raw.trim().split('\n').map(line => JSON.parse(line));
+      const end = rows.at(-1);
+      if (execution) {
+        for (let r = 0; r < rows.length; r += 1) {
+          validateExecutionIdentityRecord(rows[r], execution, `${prefix} journal position ${position} row ${r + 1}`);
+        }
+        if (prior) {
+          validateExecutionIdentityRecord(prior, execution, `${prefix} prior result at position ${position}`);
+        }
+      }
+      if (rows[0].schedule !== schedule || rows[0].manifestHash !== manifestHash ||
+          rows[0].assignment !== digest(key)) throw Error('Frozen execution order mismatch');
+      if (rows.some(row => row.attemptId !== rows[0].attemptId || row.position !== position || row.arm !== arm))
+        throw Error('Inconsistent attempt history');
+      if (!prior || end.attemptId !== prior.attemptId || !(prior.passed ? end.status === 'passed' : ['oracle-failed', 'oracle-timeout'].includes(end.status)))
+        throw Error('Frozen ' + end.status + ' attempt at position ' + position + '. Refusing retry.');
+      return;
+    }
+    if (prior) throw Error('Result without attempt journal. Preserve legacy output separately.');
+    const attemptId = randomUUID();
+    const identity = { manifestHash, schedule, assignment: digest(key), position, arm,
+      precedingArm: slots[index - 1]?.arm ?? null, attemptId, startedAt: new Date().toISOString(), ...executionFields };
+    const started = performance.now();
+    const fd = fs.openSync(file, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, serializeSafeRecord({ ...identity, status: 'started' }) + '\n');
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    let phase = 'setup';
+    let launchTime: number | undefined;
+    let wallMs: number | undefined;
+    let observed: LaunchObservation = {};
+    let responses: BenchTurn['responses'] = [];
+    let request = {};
+    let setupValid = false;
+    let telemetryComplete = false;
+    let telemetryStatus: 'verified' | 'unverified' = 'unverified';
+    let telemetryReason: string | null = null;
+    let injectionRequested = false;
+    const save = (status: string) => {
+      const now = performance.now();
+      appendJsonlAtomic(file, serializeSafeRecord({ ...identity, ...request,
+        cliVersion: 'unknown', actualModel: 'unknown', requested: 'unknown', effective: 'unknown',
+        childHomeIsolated: 'unknown', promptSent: 'unknown', injected: 'unknown', toolCount: null,
+        ...observed, ...usageSummary(responses), status, phase, setupValid, telemetryComplete,
+        telemetryStatus, telemetryReason,
+        scoringVersion: 2, strictAccepted: status === 'passed' && setupValid && telemetryComplete && telemetryStatus === 'verified',
+        wallMs: wallMs ?? (launchTime == null ? null : Math.round(now - launchTime)),
+        attemptMs: Math.round(now - started) }));
+    };
+    return {
+      attemptId,
+      begin(prompt: string, context: string, requestedModel: string) {
+        setupValid = true;
+        injectionRequested = !!context;
+        request = { requestedModel, injectionRequested: !!context, promptSha256: digest(prompt), promptBytes: Buffer.byteLength(prompt),
+          contextSha256: digest(context), contextBytes: Buffer.byteLength(context) };
+        phase = 'launch';
+        save('launching');
+        launchTime = performance.now();
+      },
+      onLaunch({ usage, ...fields }: LaunchObservation) {
+        observed = { ...observed, ...fields };
+        if (usage) responses.push(usage);
+        save('running');
+      },
+      verify(turn: BenchTurn, model: string) {
+        wallMs = Math.round(performance.now() - launchTime!);
+        observed.actualModel = turn.model;
+        observed.toolCount = turn.tools.length;
+        if (turn.model !== model) throw Error('Model drift detected');
+        if (turn.telemetry && (!turn.telemetry.complete || turn.telemetry.status !== 'verified')) {
+          telemetryStatus = 'unverified';
+          telemetryReason = turn.telemetry.reason ?? 'Unverified telemetry';
+          throw Error('Incomplete Codex usage sequence: ' + telemetryReason);
+        }
+        if (execution?.mode === 'live' && (observed.childAuthVerified !== true ||
+            observed.executionReadiness !== 'ready' || observed.executionSettingsVerified !== true))
+          throw Error('Execution configuration drift');
+        if (observed.requested && (!observed.childHomeIsolated || !observed.promptSent ||
+            observed.injected !== injectionRequested || !observed.cliVersion || observed.cliVersion === 'unknown' ||
+            !responses.length || !observed.effective || observed.toolCount == null ||
+            !Number.isSafeInteger(observed.toolCount) || observed.toolCount < 0)) {
+          telemetryStatus = 'unverified';
+          telemetryReason = 'Incomplete Codex launch or usage telemetry';
+          throw Error('Incomplete Codex launch or usage telemetry');
+        }
+        if (responses.length && JSON.stringify(responses) !== JSON.stringify(turn.responses)) {
+          telemetryStatus = 'unverified';
+          telemetryReason = 'Observed usage notifications diverged from turn responses';
+          throw Error('Incomplete Codex usage sequence');
+        }
+        const summary = usageSummary(turn.responses);
+        const calls = turn.responses.flatMap(r => r.calls);
+        if (!summary.cumulative || summary.cumulative.total !== turn.tokens ||
+            calls.length !== turn.tools.length || calls.some((id,i) => id !== i+1)) {
+          telemetryStatus = 'unverified';
+          telemetryReason = 'Usage summary or tool call mapping mismatch';
+          throw Error('Incomplete Codex usage sequence');
+        }
+        responses = turn.responses;
+        telemetryComplete = true;
+        telemetryStatus = 'verified';
+        telemetryReason = null;
+        phase = 'oracle';
+        save('verifying');
+        return wallMs;
+      },
+      finish(passed: boolean, timedOut = false) {
+        save(passed ? 'passed' : timedOut ? 'oracle-timeout' : 'oracle-failed');
+      },
+      fail(error: unknown) {
+        const message = error instanceof Error ? error.message : '';
+        if (/usage|telemetry/i.test(message) && !telemetryReason) {
+          telemetryStatus = 'unverified';
+          telemetryReason = message;
+        }
+        save(/paid-provider|authentication|subscription/i.test(message) ? 'auth-rejected'
+          : /configuration drift/i.test(message) ? 'configuration-drift'
+          : /Model (changed|drift)/.test(message) ? 'model-drift'
+          : /usage/.test(message) ? 'usage-error'
+          : /timed out|timeout/i.test(message) ? 'timeout'
+          : phase === 'launch' ? 'process-failed' : phase + '-failed');
+      }
+    };
+  };
+}
+
 export async function runLiveTrialSuite(
   specs: LiveTrialSpec[],
   outputDir: string,
   options: {
     codexRunner?: typeof runCodex;
+    execution?: ExecutionIdentity;
+    expectedCli?: BenchRequest['expectedCli'];
+    requireSubscriptionAuth?: boolean;
     verifyOracle?: (dir: string, scenario: typeof trap | typeof drift, originalProviderSha?: string) => Record<string, boolean>;
     buildContext?: (dir: string, task: ReturnType<TaskLedger['get']>, arm: LiveTrialSpec['arm']) => string;
   } = {}
 ): Promise<{ manifest: ProofManifest; records: LiveTrialRecord[]; skipped: number; warnings: string[] }> {
   fs.mkdirSync(outputDir, { recursive: true });
+  if (specs.some(s => s.model !== specs[0].model || s.revision !== specs[0].revision))
+    throw Error('Mixed live trial models or revisions');
+  const execution = options.execution;
+  const executionHash = execution ? computeExecutionIdentityHash(execution) : undefined;
+  const executionMeta = execution
+    ? {
+        executionMode: execution.mode,
+        transportIdentity: execution.transport,
+        transportSha256: execution.transportSha256 ?? null,
+        executionHash,
+        synthetic: execution.mode === 'synthetic'
+      }
+    : {};
   const runner = options.codexRunner ?? runCodex;
   const verify = options.verifyOracle ?? defaultVerifyOracle;
   const revision = specs[0]?.revision ?? 'unspecified';
@@ -1348,9 +1616,12 @@ export async function runLiveTrialSuite(
   const warnings: string[] = [];
 
   if (fs.existsSync(manifestPath)) {
-    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest;
+    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ProofManifest & Record<string, unknown>;
     if (prior.manifestHash !== manifestHash) {
       throw new Error(`Live trial manifest mismatch (${prior.manifestHash.slice(0, 12)} !== ${manifestHash.slice(0, 12)}).`);
+    }
+    if (execution) {
+      validateExecutionIdentityRecord(prior, execution, 'live-manifest.json');
     }
   } else {
     fs.writeFileSync(
@@ -1361,6 +1632,7 @@ export async function runLiveTrialSuite(
         model,
         blocks: specs.map((s) => ({ blockId: s.blockId, scenario: s.scenario, arm: s.arm, seed: s.seed })),
         manifestHash,
+        ...executionMeta,
         createdAt: new Date().toISOString()
       }, null, 2)}\n`,
       'utf8'
@@ -1368,31 +1640,38 @@ export async function runLiveTrialSuite(
   }
 
   const existing = new Map<string, LiveTrialRecord>();
-  if (fs.existsSync(resultsPath)) {
-    const raw = fs.readFileSync(resultsPath, 'utf8');
+  for (const file of [resultsPath, attemptsPath]) {
+    if (!fs.existsSync(file)) continue;
+    const raw = fs.readFileSync(file, 'utf8');
     if (raw.length > 0 && !raw.endsWith('\n')) {
       throw new Error('live-results.jsonl ends with a truncated partial line.');
     }
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue;
-      const rec = JSON.parse(line) as LiveTrialRecord;
-      if (rec.manifestHash === manifestHash && rec.passed) {
-        existing.set(resumeKey(manifestHash, rec), rec);
+      const rec = JSON.parse(line) as LiveTrialRecord & Record<string, unknown>;
+      if (rec.manifestHash !== manifestHash) throw Error('Result manifest mismatch');
+      if (execution) {
+        validateExecutionIdentityRecord(rec, execution, path.basename(file));
       }
+      if (existing.has(resumeKey(manifestHash, rec))) throw Error('Duplicate frozen attempt');
+      existing.set(resumeKey(manifestHash, rec), rec);
     }
   }
 
   let skipped = 0;
   const records: LiveTrialRecord[] = [];
+  const reserve = attemptSchedule(outputDir, 'live', manifestHash,
+    specs.map(spec => ({ key: resumeKey(manifestHash, spec), arm: spec.arm })), execution);
   for (const spec of specs) {
     const key = resumeKey(manifestHash, spec);
-    if (existing.has(key)) {
+    const attempt = reserve(key, existing.get(key));
+    if (!attempt) {
       records.push(existing.get(key)!);
       skipped += 1;
       continue;
     }
 
-    const attemptId = randomUUID();
+    const { attemptId } = attempt;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-live-${spec.blockId}-`));
     try {
       const files = fixture(spec.scenario);
@@ -1433,23 +1712,22 @@ export async function runLiveTrialSuite(
       const promptText = prompts[spec.scenario];
       const startingFingerprints = fingerprintWorkspace(dir);
 
-      const t0 = performance.now();
+      attempt.begin(promptText, sliceText, spec.model);
       const turn: BenchTurn = await runner({
         cwd: dir,
         prompt: promptText,
         context: sliceText,
         files: Object.keys(startingFingerprints),
-        model: spec.model
+        model: spec.model,
+        expectedCli: options.expectedCli, requireSubscriptionAuth: options.requireSubscriptionAuth,
+        onLaunch: attempt.onLaunch
       });
-      const wallMs = Math.round(performance.now() - t0);
-      if (turn.model !== spec.model) {
-        throw new Error(`Model drift detected: pinned ${spec.model}, observed ${turn.model}`);
-      }
+      const wallMs = attempt.verify(turn, spec.model);
       const oracle = verify(dir, spec.scenario, originalProviderSha);
       const inputTokens = turn.responses.reduce((s, r) => s + r.inputTokens, 0);
       const cachedInputTokens = turn.responses.reduce((s, r) => s + r.cachedInputTokens, 0);
       const outputTokens = turn.responses.reduce((s, r) => s + r.outputTokens, 0);
-      const passed = Object.values(oracle).every(Boolean);
+      const passed = Object.keys(oracle).length > 0 && Object.values(oracle).every(Boolean);
 
       const record: LiveTrialRecord = {
         manifestHash,
@@ -1498,10 +1776,12 @@ export async function runLiveTrialSuite(
       const serialized = serializeSafeRecord(record, 4000);
       const parsed = JSON.parse(serialized) as LiveTrialRecord;
       appendJsonlAtomic(passed ? resultsPath : attemptsPath, serialized);
-      if (passed) {
-        existing.set(key, parsed);
-      }
+      attempt.finish(passed);
+      existing.set(key, parsed);
       records.push(parsed);
+    } catch (error) {
+      attempt.fail(error);
+      throw error;
     } finally {
       try {
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -1555,8 +1835,17 @@ export interface RealRepoManifest {
   revision: string;
   model: string;
   tasks: RealRepoTaskSpec[];
+  freezeOrder?: boolean;
   manifestHash?: string;
   signatureSha256?: string;
+}
+
+export interface AddedTestFileRecord {
+  path: string;
+  regularFile: boolean;
+  sha256: string | null;
+  bytes: number | null;
+  classification: 'added-test-file' | 'non-regular-added-entry' | 'oversized-added-test-file';
 }
 
 export interface RealRepoTrialRecord {
@@ -1574,8 +1863,21 @@ export interface RealRepoTrialRecord {
   failBeforeExitCode: number;
   passAfterExitCode: number | null;
   passAfterOk: boolean;
+  scoringVersion?: 2;
+  setupValid?: boolean;
+  telemetryComplete?: boolean;
+  telemetryStatus?: 'verified' | 'unverified';
+  functionalCorrectness?: boolean;
+  verificationFilesIntact?: boolean;
+  strictAccepted?: boolean;
+  executionMode?: 'synthetic' | 'live';
+  transportIdentity?: string;
+  transportSha256?: string | null;
+  executionHash?: string;
+  synthetic?: boolean;
   oracleModified: boolean;
   modifiedOracleFiles: string[];
+  addedTestFiles?: AddedTestFileRecord[];
   isolatedCodexHomeUsed: boolean;
   promptSha256: string;
   sliceSha256: string;
@@ -1660,6 +1962,8 @@ export function computeRealRepoManifestHash(manifest: Omit<RealRepoManifest, 'ma
     schemaVersion: manifest.schemaVersion,
     revision: manifest.revision,
     model: manifest.model,
+    // Legacy manifests were order-insensitive. Bind the full ordered inputs for new pilots.
+    ...(manifest.freezeOrder ? { orderedTasks: digest(JSON.stringify(manifest.tasks)) } : {}),
     tasks: [...manifest.tasks]
       .map((t) => ({
         taskId: t.taskId,
@@ -1693,7 +1997,7 @@ export function computeRealRepoManifestHash(manifest: Omit<RealRepoManifest, 'ma
 function copyTreeFiltered(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory' || entry.name === '__pycache__') continue;
     const from = path.join(src, entry.name);
     const to = path.join(dest, entry.name);
     if (entry.isDirectory()) copyTreeFiltered(from, to);
@@ -1750,7 +2054,7 @@ function collectOraclePaths(checkoutDir: string, taskSpec: RealRepoTaskSpec): st
   } else {
     const walk = (cur: string) => {
       for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
-        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory' || entry.name === '__pycache__') continue;
         const full = path.join(cur, entry.name);
         const rel = path.relative(checkoutDir, full).replace(/\\/g, '/');
         if (entry.isDirectory()) walk(full);
@@ -1784,7 +2088,7 @@ function detectModifiedOracleFiles(checkoutDir: string, hashes: Map<string, stri
   for (const [rel, expectedSha] of hashes) {
     const target = path.join(checkoutDir, rel);
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (!stat || !stat.isFile() || stat.isSymbolicLink()) {
+    if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
       modified.push(rel);
       continue;
     }
@@ -1794,16 +2098,111 @@ function detectModifiedOracleFiles(checkoutDir: string, hashes: Map<string, stri
   return modified;
 }
 
-function copyTreeExcludingOracle(src: string, dest: string, oracleSet: ReadonlySet<string>, root = src): void {
+const ADDED_TEST_FILE_RE =
+  /(?:^test\/|^tests\/|(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$)/i;
+const MAX_ADDED_TEST_BYTES = 256 * 1024;
+
+function collectOracleDirs(oraclePaths: string[]): Set<string> {
+  const dirs = new Set<string>();
+  for (const rel of oraclePaths) {
+    const norm = rel.replace(/\\/g, '/');
+    const dir = path.posix.dirname(norm);
+    if (dir && dir !== '.') dirs.add(dir);
+  }
+  return dirs;
+}
+
+function isInsideDirSet(rel: string, dirSet: ReadonlySet<string>): boolean {
+  for (const d of dirSet) {
+    if (rel === d || rel.startsWith(`${d}/`)) return true;
+  }
+  return false;
+}
+
+function sanitizeAddedRelPath(rel: string): string {
+  const posix = rel.replace(/\\/g, '/');
+  if (!posix || posix.length > 240 || posix.startsWith('/') || /^[A-Za-z]:/.test(posix)) {
+    return '<unsafe-path>';
+  }
+  if (/[\x00-\x1f\x7f]/.test(posix) || posix.split('/').some(p => p === '' || p === '.' || p === '..')) {
+    return '<unsafe-path>';
+  }
+  return posix;
+}
+
+function collectAddedTestFiles(
+  checkoutDir: string,
+  baselinePaths: string[],
+  oracleDirs: ReadonlySet<string>
+): AddedTestFileRecord[] {
+  const baseline = new Set([...baselinePaths].map(p => p.replace(/\\/g, '/')));
+  const added: AddedTestFileRecord[] = [];
+  const walk = (cur: string, depth: number): void => {
+    if (depth > 6) return;
+    for (const entry of fs.readdirSync(cur).sort()) {
+      if (entry === '.git' || entry === 'node_modules' || entry === '.hypersabmemory' || entry === '__pycache__') continue;
+      const full = path.join(cur, entry);
+      const rel = path.relative(checkoutDir, full).replace(/\\/g, '/');
+      const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+      if (!stat) continue;
+      const isCandidate = ADDED_TEST_FILE_RE.test(rel) || isInsideDirSet(rel, oracleDirs);
+      if (stat.isSymbolicLink()) {
+        if (isCandidate && !baseline.has(rel)) {
+          added.push({
+            path: sanitizeAddedRelPath(rel),
+            regularFile: false,
+            sha256: null,
+            bytes: null,
+            classification: 'non-regular-added-entry'
+          });
+        }
+        continue;
+      }
+      if (stat.isDirectory()) {
+        walk(full, depth + 1);
+        continue;
+      }
+      if (baseline.has(rel) || !isCandidate) continue;
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_ADDED_TEST_BYTES) {
+        added.push({
+          path: sanitizeAddedRelPath(rel),
+          regularFile: false,
+          sha256: null,
+          bytes: null,
+          classification: stat.size > MAX_ADDED_TEST_BYTES ? 'oversized-added-test-file' : 'non-regular-added-entry'
+        });
+        continue;
+      }
+      const bytes = fs.readFileSync(full);
+      added.push({
+        path: sanitizeAddedRelPath(rel),
+        regularFile: true,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        bytes: bytes.length,
+        classification: 'added-test-file'
+      });
+    }
+  };
+  walk(checkoutDir, 0);
+  return added.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function copyTreeExcludingOracle(
+  src: string,
+  dest: string,
+  oracleSet: ReadonlySet<string>,
+  oracleDirs: ReadonlySet<string> = new Set(),
+  root = src
+): void {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory') continue;
+    if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.hypersabmemory' || entry.name === '__pycache__') continue;
     const from = path.join(src, entry.name);
     const rel = path.relative(root, from).replace(/\\/g, '/');
-    if (oracleSet.has(rel)) continue;
+    if (oracleSet.has(rel) || isInsideDirSet(rel, oracleDirs)) continue;
     const to = path.join(dest, entry.name);
     if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) copyTreeExcludingOracle(from, to, oracleSet, root);
+    if (entry.isDirectory()) copyTreeExcludingOracle(from, to, oracleSet, oracleDirs, root);
     else if (entry.isFile()) fs.copyFileSync(from, to);
   }
 }
@@ -1839,7 +2238,7 @@ function screenTaskHintsAgainstOracle(checkoutDir: string, taskSpec: RealRepoTas
     for (const line of text.split(/\r?\n/)) {
       const compact = line.trim().replace(/\s+/g, ' ');
       if (compact.length < 12) continue;
-      if (!/(?:\bassert(?:\.|\s|\()|\bexpect\s*\()/i.test(compact)) continue;
+      if (!/(?:\bassert\w*\s*\(|\bassert\.|\bassert\s|\bexpect\s*\()/i.test(compact)) continue;
       if (normalizedHints.includes(compact.toLowerCase())) {
         throw new Error(
           `Manifest leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: summary/hint contains oracle assertion from ${rel}.`
@@ -1849,14 +2248,246 @@ function screenTaskHintsAgainstOracle(checkoutDir: string, taskSpec: RealRepoTas
   }
 }
 
-function buildRealRepoArmContext(dir: string, task: TaskRecord, arm: RealRepoArm): string {
-  if (arm === 'cold') return '';
-  if (arm === 'summary-note') return buildCompetentSummaryNote(task);
-  if (arm === 'capsule-1.6.1') return restoreTaskContext(dir, task).capsule;
-  if (arm === 'full') {
-    return buildSurgicalEditSlice(dir, task, { sliceMode: 'full', experimentalAst: true }).text;
+export interface OracleProvenanceEdge {
+  fromPath: string;
+  fromSha256: string;
+  fromStartLine?: number;
+  toPath: string;
+  toSha256: string;
+  toStartLine?: number;
+  symbol?: string;
+  fromSymbol?: string;
+  kind?: string;
+}
+
+export interface OracleScreeningOptions {
+  /** Candidate AST edges independently re-verified against live non-oracle workspace files. */
+  verifiedEdges?: OracleProvenanceEdge[];
+}
+
+const VALID_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const VALID_SYMBOL_OR_MODULE_RE = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+const RENDERED_CALLER_LINE_RE = /^Caller "([^"]+)":(\d+)(?: \(([A-Za-z_][A-Za-z0-9_]*)\))? -> ([A-Za-z_][A-Za-z0-9_.]*) \("([^"]+)"\)$/;
+const RENDERED_DEP_LINE_RE = /^Dep "([^"]+)":(\d+) -> "([^"]+)":(\d+) ([A-Za-z_][A-Za-z0-9_.]*)$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function makeCallerEdgeKey(fromPath: string, fromStartLine: number, fromSymbol: string, symbol: string, toPath: string): string {
+  return `call\0${fromPath.replace(/\\/g, '/').toLowerCase()}\0${fromStartLine}\0${fromSymbol.toLowerCase()}\0${symbol.toLowerCase()}\0${toPath.replace(/\\/g, '/').toLowerCase()}`;
+}
+
+function makeDepEdgeKey(fromPath: string, fromStartLine: number, toPath: string, toStartLine: number, symbol: string): string {
+  return `dep\0${fromPath.replace(/\\/g, '/').toLowerCase()}\0${fromStartLine}\0${toPath.replace(/\\/g, '/').toLowerCase()}\0${toStartLine}\0${symbol.toLowerCase()}`;
+}
+
+function collectVerifiedRenderedEdgeKeys(
+  checkoutDir: string,
+  oraclePaths: string[],
+  edges: OracleProvenanceEdge[] | undefined
+): Set<string> {
+  const verifiedKeys = new Set<string>();
+  if (!edges || edges.length === 0) return verifiedKeys;
+
+  const oracleSet = new Set(oraclePaths.map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
+  const oracleDirs = collectOracleDirs(oraclePaths);
+  const rootResolved = path.resolve(checkoutDir);
+  const fileTextCache = new Map<string, { path: string; sha256: string; text: string; lines: string[] } | null>();
+
+  const readVerifiedNonOracle = (rawRel: string, expectedSha: string): { path: string; text: string; lines: string[] } | null => {
+    if (!rawRel || !expectedSha || typeof rawRel !== 'string' || typeof expectedSha !== 'string') return null;
+    if (rawRel.includes('\0') || path.isAbsolute(rawRel)) return null;
+    const norm = rawRel.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm || norm.split('/').includes('..')) return null;
+    const normLower = norm.toLowerCase();
+    if (oracleSet.has(normLower) || isInsideDirSet(norm, oracleDirs)) return null;
+    const abs = path.resolve(rootResolved, norm);
+    const relCheck = path.relative(rootResolved, abs);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
+
+    let cached = fileTextCache.get(normLower);
+    if (cached === undefined) {
+      try {
+        const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+        if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+          cached = null;
+        } else {
+          const buf = fs.readFileSync(abs);
+          const digest = createHash('sha256').update(buf).digest('hex');
+          const text = buf.toString('utf8');
+          cached = { path: norm, sha256: digest, text, lines: text.split(/\r?\n/) };
+        }
+      } catch {
+        cached = null;
+      }
+      fileTextCache.set(normLower, cached);
+    }
+    if (!cached || cached.sha256.toLowerCase() !== expectedSha.toLowerCase()) return null;
+    return { path: cached.path, text: cached.text, lines: cached.lines };
+  };
+
+  for (const edge of edges) {
+    if (!edge.symbol || !VALID_SYMBOL_OR_MODULE_RE.test(edge.symbol)) continue;
+    if (!Number.isInteger(edge.fromStartLine) || (edge.fromStartLine as number) < 1) continue;
+    if (!Number.isInteger(edge.toStartLine) || (edge.toStartLine as number) < 1) continue;
+    if (edge.fromSymbol !== undefined && !VALID_IDENTIFIER_RE.test(edge.fromSymbol)) continue;
+
+    const fromLineNo = edge.fromStartLine as number;
+    const toLineNo = edge.toStartLine as number;
+    const fromInfo = readVerifiedNonOracle(edge.fromPath, edge.fromSha256);
+    const toInfo = readVerifiedNonOracle(edge.toPath, edge.toSha256);
+    if (!fromInfo || !toInfo) continue;
+    if (fromLineNo > fromInfo.lines.length || toLineNo > toInfo.lines.length) continue;
+
+    const fromLine = fromInfo.lines[fromLineNo - 1].trim();
+    const toLine = toInfo.lines[toLineNo - 1].trim();
+    if (!fromLine || !toLine) continue;
+    if (fromLine.startsWith('#') || fromLine.startsWith('//')) continue;
+
+    const isModuleImportStar = edge.kind === 'import' && edge.symbol.includes('.') && toLineNo === 1;
+    if (!isModuleImportStar) {
+      const symRe = new RegExp(`\\b${escapeRegExp(edge.symbol)}\\b`);
+      if (!symRe.test(toLine)) continue;
+    }
+
+    if (edge.kind === 'call') {
+      // Source line must actually contain a call expression (direct or aliased) and valid enclosing symbol if attributed.
+      const hasCallSyntax = /[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(fromLine) || new RegExp(`\\b${escapeRegExp(edge.symbol)}\\b`).test(fromLine);
+      if (!hasCallSyntax) continue;
+      if (edge.fromSymbol) {
+        const encDefRe = new RegExp(`\\b(?:def|class|function)\\s+${escapeRegExp(edge.fromSymbol)}\\b`);
+        const foundAbove = fromInfo.lines.slice(0, fromLineNo).some((ln) => encDefRe.test(ln));
+        if (!foundAbove) continue;
+      }
+      verifiedKeys.add(makeCallerEdgeKey(fromInfo.path, fromLineNo, edge.fromSymbol ?? '', edge.symbol, toInfo.path));
+    } else if (edge.kind === 'import' || edge.kind === 'reexport') {
+      const hasImportSyntax = /\b(?:from|import|export|require)\b/.test(fromLine);
+      if (!hasImportSyntax) continue;
+      verifiedKeys.add(makeDepEdgeKey(fromInfo.path, fromLineNo, toInfo.path, toLineNo, edge.symbol));
+    }
   }
-  return buildSurgicalEditSlice(dir, task, { sliceMode: 'framing-only' }).text;
+
+  return verifiedKeys;
+}
+
+export function screenDeliveredPayloadAgainstOracle(
+  payloadText: string,
+  checkoutDir: string,
+  taskSpec: RealRepoTaskSpec,
+  oraclePaths: string[],
+  options: OracleScreeningOptions = {}
+): void {
+  if (!payloadText) return;
+  const normalizedPayload = payloadText.replace(/\s+/g, ' ').toLowerCase();
+
+  // Always reject any rendered edge referencing a protected oracle file (zero provenance exemption).
+  for (const rel of oraclePaths) {
+    const normRel = rel.replace(/\\/g, '/').toLowerCase();
+    const escaped = escapeRegExp(normRel);
+    const refRe = new RegExp(`(?:test\\(unverified\\)|caller|dep)\\s+"${escaped}"|->\\s+"${escaped}"`);
+    if (refRe.test(normalizedPayload)) {
+      throw new Error(
+        `Delivered payload leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: references protected oracle file "${rel}".`
+      );
+    }
+    const abs = path.join(checkoutDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const text = fs.readFileSync(abs, 'utf8');
+    for (const line of text.split(/\r?\n/)) {
+      const compact = line.trim().replace(/\s+/g, ' ');
+      if (compact.length < 12) continue;
+      if (!/(?:\bassert\w*\s*\(|\bassert\.|\bassert\s|\bexpect\s*\()/i.test(compact)) continue;
+      if (normalizedPayload.includes(compact.toLowerCase())) {
+        throw new Error(
+          `Delivered payload leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: contains oracle assertion from ${rel}.`
+        );
+      }
+    }
+  }
+
+  // Exact per-edge provenance screening:
+  // A sensitive symbol/path NOT present in non-oracle sourceRefs is exempted ONLY on the exact
+  // anchored rendered Caller/Dep line whose (kind, fromPath, fromStartLine, fromSymbol/toStartLine,
+  // symbol, toPath) tuple matches an edge independently re-verified on disk by SHA-256 and line content.
+  // Any fabricated relationship, wrong line number, wrong enclosing symbol, trailing prose, or
+  // occurrence inside arbitrary prose remains strictly rejected.
+  const sourceBody = (taskSpec.sourceRefs ?? [])
+    .filter((rel) => !oraclePaths.includes(rel))
+    .map((rel) => {
+      const abs = path.join(checkoutDir, rel);
+      return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
+    })
+    .join('\n')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  const verifiedRenderedKeys = collectVerifiedRenderedEdgeKeys(checkoutDir, oraclePaths, options.verifiedEdges);
+
+  const unexemptedLines: string[] = [];
+  for (const rawLine of payloadText.split(/\r?\n/)) {
+    const callerMatch = RENDERED_CALLER_LINE_RE.exec(rawLine);
+    if (callerMatch) {
+      const key = makeCallerEdgeKey(
+        callerMatch[1],
+        Number(callerMatch[2]),
+        callerMatch[3] ?? '',
+        callerMatch[4],
+        callerMatch[5]
+      );
+      if (verifiedRenderedKeys.has(key)) continue;
+      unexemptedLines.push(rawLine);
+      continue;
+    }
+    const depMatch = RENDERED_DEP_LINE_RE.exec(rawLine);
+    if (depMatch) {
+      const key = makeDepEdgeKey(
+        depMatch[1],
+        Number(depMatch[2]),
+        depMatch[3],
+        Number(depMatch[4]),
+        depMatch[5]
+      );
+      if (verifiedRenderedKeys.has(key)) continue;
+      unexemptedLines.push(rawLine);
+      continue;
+    }
+    unexemptedLines.push(rawLine);
+  }
+
+  const unexemptedText = unexemptedLines.join('\n').replace(/\s+/g, ' ').toLowerCase();
+  for (const rawTerm of taskSpec.oracleSensitiveTerms ?? []) {
+    const term = rawTerm.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (!term || sourceBody.includes(term)) continue;
+    if (unexemptedText.includes(term)) {
+      throw new Error(
+        `Delivered payload leakage detected in ${taskSpec.repoId}/${taskSpec.taskId}: contains oracle term "${rawTerm}".`
+      );
+    }
+  }
+}
+
+function buildRealRepoArmContext(
+  dir: string,
+  task: TaskRecord,
+  arm: RealRepoArm,
+  oraclePaths: string[] = []
+): { text: string; verifiedEdges?: OracleProvenanceEdge[] } {
+  if (arm === 'cold') return { text: '' };
+  if (arm === 'summary-note') return { text: buildCompetentSummaryNote(task) };
+  if (arm === 'capsule-1.6.1') return { text: restoreTaskContext(dir, task).capsule };
+  if (arm === 'full') {
+    const slice = buildSurgicalEditSlice(dir, task, {
+      sliceMode: 'full',
+      experimentalAst: true,
+      excludePaths: oraclePaths
+    });
+    return { text: slice.text, verifiedEdges: slice.edges };
+  }
+  const slice = buildSurgicalEditSlice(dir, task, {
+    sliceMode: 'framing-only',
+    excludePaths: oraclePaths
+  });
+  return { text: slice.text };
 }
 
 /**
@@ -1870,6 +2501,12 @@ export async function runRealRepoBenchmark(
   manifestInput: RealRepoManifest,
   outputDir: string,
   options: {
+    transport?: BenchRequest['transport'];
+    execution?: ExecutionIdentity;
+    expectedCli?: BenchRequest['expectedCli'];
+    requireSubscriptionAuth?: boolean;
+    beforeReserve?: (cwd:string) => Promise<void>;
+    observeLaunch?: BenchRequest['onLaunch'];
     armRunner?: (req: BenchRequest & { env: NodeJS.ProcessEnv; arm: RealRepoArm; task: RealRepoTaskSpec }) => Promise<BenchTurn>;
     bootstrapSeed?: number;
     bootstrapResamples?: number;
@@ -1886,6 +2523,18 @@ export async function runRealRepoBenchmark(
     throw new Error(`Real-repo manifest signature mismatch (${manifestInput.signatureSha256.slice(0, 12)} !== ${computedHash.slice(0, 12)}).`);
   }
 
+  const execution = options.execution;
+  const executionHash = execution ? computeExecutionIdentityHash(execution) : undefined;
+  const executionMeta = execution
+    ? {
+        executionMode: execution.mode,
+        transportIdentity: execution.transport,
+        transportSha256: execution.transportSha256 ?? null,
+        executionHash,
+        synthetic: execution.mode === 'synthetic'
+      }
+    : {};
+
   fs.mkdirSync(outputDir, { recursive: true });
   const manifestPath = path.join(outputDir, 'real-repo-manifest.json');
   const resultsPath = path.join(outputDir, 'real-repo-results.jsonl');
@@ -1895,14 +2544,27 @@ export async function runRealRepoBenchmark(
   const warnings: string[] = [];
 
   if (fs.existsSync(manifestPath)) {
-    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { manifestHash?: string };
+    const prior = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      manifestHash?: string;
+      executionMode?: unknown;
+      transportIdentity?: unknown;
+      transportSha256?: unknown;
+      executionHash?: unknown;
+      synthetic?: unknown;
+    };
     if (prior.manifestHash !== computedHash) {
       throw new Error(`Existing real-repo outputDir belongs to manifest ${String(prior.manifestHash).slice(0, 12)} !== ${computedHash.slice(0, 12)}.`);
+    }
+    if (execution) {
+      validateExecutionIdentityRecord(prior, execution, 'real-repo-manifest.json');
     }
   } else {
     fs.writeFileSync(
       manifestPath,
-      `${JSON.stringify({ ...manifestInput, manifestHash: computedHash, recordedAt: new Date().toISOString() }, null, 2)}\n`,
+      `${serializeSafeRecord({ schemaVersion: manifestInput.schemaVersion, revision: manifestInput.revision,
+        model: manifestInput.model, manifestHash: computedHash, recordedAt: new Date().toISOString(),
+        ...executionMeta,
+        tasks: manifestInput.tasks.map(({ repoId, taskId, blockId, seed, arms }) => ({ repoId, taskId, blockId, seed, arms })) })}\n`,
       'utf8'
     );
   }
@@ -1923,11 +2585,13 @@ export async function runRealRepoBenchmark(
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const rec = JSON.parse(line) as RealRepoTrialRecord;
-      if (rec.manifestHash !== computedHash) continue;
-      const k = realResumeKey(rec.repoId, rec.taskId, rec.blockId, rec.arm, rec.seed);
-      if (!existing.has(k)) {
-        existing.set(k, rec);
+      if (rec.manifestHash !== computedHash) throw Error('Result manifest mismatch');
+      if (execution) {
+        validateExecutionIdentityRecord(rec, execution, path.basename(filePath));
       }
+      const k = realResumeKey(rec.repoId, rec.taskId, rec.blockId, rec.arm, rec.seed);
+      if (existing.has(k)) throw Error('Duplicate frozen attempt');
+      existing.set(k, rec);
     }
   };
   loadFrozenJsonl(resultsPath);
@@ -1936,24 +2600,37 @@ export async function runRealRepoBenchmark(
   let skipped = 0;
   let failedAttempts = 0;
   const records: RealRepoTrialRecord[] = [];
-  const defaultRunner = async (req: BenchRequest & { env: NodeJS.ProcessEnv }) =>
-    runCodex({ cwd: req.cwd, prompt: req.prompt, context: req.context, files: req.files, model: req.model });
-  const runArm = options.armRunner ?? defaultRunner;
+  const reserve = attemptSchedule(outputDir, 'real-repo', computedHash,
+    manifestInput.tasks.flatMap(t => t.arms.map(arm => ({
+      key: realResumeKey(t.repoId, t.taskId, t.blockId, arm, t.seed), arm
+    }))), execution);
 
   for (const taskSpec of manifestInput.tasks) {
     for (const arm of taskSpec.arms) {
       const key = realResumeKey(taskSpec.repoId, taskSpec.taskId, taskSpec.blockId, arm, taskSpec.seed);
       const prior = existing.get(key);
       if (prior) {
+        reserve(key, prior);
         records.push(prior);
         if (!prior.passed) failedAttempts += 1;
         skipped += 1;
         continue;
       }
 
-      const attemptId = randomUUID();
       const checkoutDir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-real-${taskSpec.repoId}-`));
-      const isolatedHome = createIsolatedCodexHome(process.env);
+      const attempt = await (async () => {
+        try {
+          await options.beforeReserve?.(checkoutDir);
+          const reserved = reserve(key);
+          if (!reserved) throw Error('Missing frozen attempt');
+          return reserved;
+        } catch (error) {
+          fs.rmSync(checkoutDir,{recursive:true,force:true,maxRetries:3});
+          throw error;
+        }
+      })();
+      const {attemptId} = attempt;
+      let isolatedHome: ReturnType<typeof createIsolatedCodexHome> | undefined;
       let oracleBackupDir: string | null = null;
       let verifyDir: string | null = null;
       try {
@@ -2034,35 +2711,41 @@ export async function runRealRepoBenchmark(
           checks: [taskSpec.testCommand.argv.join(' ')]
         });
         const task = ledger.get(created.id);
-        const sliceText = buildRealRepoArmContext(checkoutDir, task, arm);
+        const armContext = buildRealRepoArmContext(checkoutDir, task, arm, oraclePaths);
+        const sliceText = armContext.text;
+        screenDeliveredPayloadAgainstOracle(sliceText, checkoutDir, taskSpec, oraclePaths, {
+          verifiedEdges: armContext.verifiedEdges
+        });
         const conservativeSliceTokens = estimateConservativeTokens(sliceText);
         if (arm === 'summary-note' && conservativeSliceTokens > SUMMARY_NOTE_TOKEN_BUDGET) {
           throw new Error(`summary-note exceeded conservative ${SUMMARY_NOTE_TOKEN_BUDGET}-token cap (${conservativeSliceTokens}).`);
         }
         const files = Object.keys(fingerprintWorkspace(checkoutDir));
 
-        const t0 = performance.now();
-        const turn = await runArm({
-          cwd: checkoutDir,
-          prompt: taskSpec.prompt,
-          context: sliceText,
-          files,
-          model: manifestInput.model,
-          env: isolatedHome.env,
-          arm,
-          task: taskSpec
-        });
-        const wallMs = Math.round(performance.now() - t0);
-        if (turn.model !== manifestInput.model) {
-          throw new Error(`Model drift detected: pinned ${manifestInput.model}, observed ${turn.model}`);
-        }
+        // Custom runners retain the legacy env contract. The default launcher owns its own home.
+        const request = { cwd: checkoutDir, prompt: taskSpec.prompt, context: sliceText, files,
+          model: manifestInput.model, transport: options.transport,
+          expectedCli: options.expectedCli, requireSubscriptionAuth: options.requireSubscriptionAuth,
+          onLaunch(event: LaunchObservation) {
+            attempt.onLaunch(event);
+            options.observeLaunch?.(event);
+          } };
+        if (options.armRunner) isolatedHome = createIsolatedCodexHome(process.env, { requireSubscriptionAuth: options.requireSubscriptionAuth });
+        attempt.begin(request.prompt, request.context, request.model);
+        const turn = options.armRunner
+          ? await options.armRunner({ ...request, env: isolatedHome!.env, arm, task: taskSpec })
+          : await runCodex(request);
+        const wallMs = attempt.verify(turn, request.model);
 
         // Detect tampering on original oracle files, then restore pristine oracle files
         // into a clean external verification copy before running pass-after.
         const modifiedOracleFiles = detectModifiedOracleFiles(checkoutDir, oracleSnap.hashes);
         const oracleModified = modifiedOracleFiles.length > 0;
+        const oracleDirs = collectOracleDirs(oraclePaths);
+        const baselinePaths = taskSpec.snapshotFiles ? Object.keys(taskSpec.snapshotFiles) : oraclePaths;
+        const addedTestFiles = collectAddedTestFiles(checkoutDir, baselinePaths, oracleDirs);
         verifyDir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-real-verify-${taskSpec.repoId}-`));
-        copyTreeExcludingOracle(checkoutDir, verifyDir, new Set(oraclePaths));
+        copyTreeExcludingOracle(checkoutDir, verifyDir, new Set(oraclePaths), oracleDirs);
         for (const rel of oraclePaths) {
           const dst = path.join(verifyDir, rel);
           fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -2092,7 +2775,8 @@ export async function runRealRepoBenchmark(
           passAfterOk,
           oracleModified,
           modifiedOracleFiles,
-          isolatedCodexHomeUsed: isolatedHome.env.CODEX_HOME === isolatedHome.dir,
+          addedTestFiles,
+          isolatedCodexHomeUsed: isolatedHome ? isolatedHome.env.CODEX_HOME === isolatedHome.dir : true,
           promptSha256: createHash('sha256').update(taskSpec.prompt, 'utf8').digest('hex'),
           sliceSha256: createHash('sha256').update(sliceText, 'utf8').digest('hex'),
           sliceText,
@@ -2106,19 +2790,31 @@ export async function runRealRepoBenchmark(
           outputTokens,
           totalTokens: turn.tokens,
           answer: turn.answer,
-          passed: passAfterOk
+          scoringVersion: 2,
+          setupValid: true,
+          telemetryComplete: turn.telemetry ? turn.telemetry.complete : true,
+          telemetryStatus: turn.telemetry ? turn.telemetry.status : 'verified',
+          functionalCorrectness: passAfterOk,
+          verificationFilesIntact: !oracleModified,
+          strictAccepted: passAfterOk && !oracleModified && (turn.telemetry ? turn.telemetry.complete : true),
+          passed: passAfterOk && !oracleModified && (turn.telemetry ? turn.telemetry.complete : true),
+          ...executionMeta
         };
 
         const serialized = serializeSafeRecord(record, 4000);
         const parsed = JSON.parse(serialized) as RealRepoTrialRecord;
         appendJsonlAtomic(parsed.passed ? resultsPath : attemptsPath, serialized);
+        attempt.finish(parsed.passed, passAfter.timedOut);
         existing.set(key, parsed);
         if (!parsed.passed) {
           failedAttempts += 1;
         }
         records.push(parsed);
+      } catch (error) {
+        attempt.fail(error);
+        throw error;
       } finally {
-        isolatedHome.cleanup();
+        isolatedHome?.cleanup();
         if (verifyDir) {
           try {
             fs.rmSync(verifyDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -2171,7 +2867,7 @@ export async function runRealRepoBenchmark(
     `${r.repoId}\0${r.taskId}\0${r.blockId}\0${r.seed}\0${r.arm}`;
   const byKey = new Map<string, RealRepoTrialRecord>();
   for (const r of records) {
-    if (r.passed) byKey.set(pairKey(r), r);
+    if (isAcceptedForCostComparison(r)) byKey.set(pairKey(r), r);
   }
   const comparators: RealRepoArm[] = ['cold', 'summary-note', 'capsule-1.6.1', 'framing-only'];
   for (const comparator of comparators) {
@@ -2184,7 +2880,7 @@ export async function runRealRepoBenchmark(
     const candAssigned = armAssigned.get('full') ?? 0;
     const pairs: BootstrapPair[] = [];
     for (const r of records) {
-      if (r.arm !== 'full' || !r.passed) continue;
+      if (r.arm !== 'full' || !isAcceptedForCostComparison(r)) continue;
       const baseRec = byKey.get(pairKey({ ...r, arm: comparator }));
       if (!baseRec || baseRec.totalTokens <= 0) continue;
       pairs.push({
@@ -2211,9 +2907,10 @@ export async function runRealRepoBenchmark(
   if (warnings.length > 0) {
     fs.writeFileSync(warningsPath, `${serializeSafeRecord({ warnings, recordedAt: new Date().toISOString() })}\n`, 'utf8');
   }
+  const unverifiedTelemetry = records.filter((r) => r.telemetryComplete === false || r.telemetryStatus === 'unverified').length;
   fs.writeFileSync(
     summaryPath,
-    `${serializeSafeRecord({ manifestHash: computedHash, total: records.length, skipped, failedAttempts, passRatesByArm, bootstrap, warnings })}\n`,
+    `${serializeSafeRecord({ manifestHash: computedHash, ...executionMeta, total: records.length, skipped, failedAttempts, unverifiedTelemetry, passRatesByArm, bootstrap, warnings })}\n`,
     'utf8'
   );
   return { manifestHash: computedHash, records, skipped, failedAttempts, passRatesByArm, bootstrap, warnings };

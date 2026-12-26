@@ -35,6 +35,119 @@ describe('provider accounting', () => {
     expect(() => trace.finish('model')).toThrow(/Incomplete/);
     expect(() => trace.usage(usage(110,5),usage(100,5))).toThrow(/Incomplete/);
   });
+
+  it('P0: rejects missing terminal usage while retaining partial measurement status', () => {
+    const trace = new RelayTrace(request);
+    trace.item(command('1'), true);
+    trace.usage(usage(100, 5), usage(100, 5));
+    trace.item({ type: 'agentMessage', id: 'final', text: 'Done', phase: 'final_answer' }, true);
+    expect(trace.getTelemetryStatus()).toMatchObject({
+      complete: false,
+      status: 'unverified',
+      responseCount: 1,
+      toolCount: 1
+    });
+    expect(() => trace.finish('model')).toThrow(/Missing terminal usage/);
+  });
+
+  it('P0: rejects missing intermediate usage (delta mismatch and post-tool agentMessage)', () => {
+    const t1 = new RelayTrace(request);
+    t1.item(command('1'), true);
+    t1.item({ type: 'agentMessage', id: 'final', text: 'Done' }, true);
+    expect(() => t1.usage(usage(220, 10), usage(120, 5))).toThrow(/delta mismatch/);
+
+    const t2 = new RelayTrace(request);
+    t2.item(command('1'), true);
+    t2.item({ type: 'agentMessage', id: 'final', text: 'Done' }, true);
+    t2.usage(usage(120, 5), usage(120, 5));
+    expect(() => t2.finish('model')).toThrow(/Post-tool agentMessage/);
+
+    const t3 = new RelayTrace(request);
+    t3.item(command('1'), true);
+    t3.usage(usage(100, 5), usage(100, 5));
+    t3.item(command('2'), true);
+    t3.item({ type: 'agentMessage', id: 'final', text: 'Done' }, true);
+    t3.usage(usage(220, 10), usage(120, 5));
+    expect(() => t3.finish('model')).toThrow(/Post-tool agentMessage/);
+  });
+
+  it('P0: handles duplicate usage idempotently and rejects conflicting or out-of-order usage', () => {
+    const trace = new RelayTrace(request);
+    trace.item(command('1'), true);
+    trace.usage(usage(100, 5), usage(100, 5));
+    trace.usage(usage(100, 5), usage(100, 5)); // consecutive duplicate
+    trace.item({ type: 'agentMessage', id: 'final', text: 'Done' }, true);
+    trace.usage(usage(220, 10), usage(120, 5));
+    trace.usage(usage(100, 5), usage(100, 5)); // delayed exact replay of earlier snapshot
+    const done = trace.finish('model');
+    expect(done.tokens).toBe(230);
+    expect(done.telemetry).toMatchObject({ complete: true, status: 'verified', duplicateUsageCount: 2 });
+
+    const conflict = new RelayTrace(request);
+    conflict.item(command('1'), true);
+    conflict.usage(usage(100, 5), usage(100, 5));
+    expect(() => conflict.usage(usage(100, 5), { inputTokens: 90, outputTokens: 5, cachedInputTokens: 50 }))
+      .toThrow(/conflicting duplicate/);
+
+    const ooo = new RelayTrace(request);
+    ooo.item(command('1'), true);
+    ooo.item({ type: 'agentMessage', id: 'final', text: 'Done' }, true);
+    expect(() => ooo.usage(usage(220, 10), usage(120, 5))).toThrow(/delta mismatch/);
+  });
+
+  it('P0: handles multiple tools, intermediate agentMessages, preamble messages, and duplicate/unobserved items', () => {
+    // Preamble commentary + tool 1 + delayed completion of preamble + final answer
+    const t1 = new RelayTrace(request);
+    t1.item({ type: 'agentMessage', id: 'pre', text: 'Checking', phase: 'commentary' }, false);
+    t1.item(command('1'), false);
+    t1.item(command('2'), false);
+    t1.item(command('1'), true);
+    t1.item(command('2'), true);
+    t1.item({ type: 'agentMessage', id: 'pre', text: 'Checking', phase: 'commentary' }, true);
+    t1.item({ type: 'agentMessage', id: 'pre', text: 'Checking', phase: 'commentary' }, true); // duplicate item/completed
+    t1.usage(usage(100, 5), usage(100, 5));
+    // Two agentMessage items in one response without tool calls must NOT be falsely rejected
+    t1.item({ type: 'agentMessage', id: 'm1', text: 'Part 1', phase: 'partial_answer' }, true);
+    t1.item({ type: 'agentMessage', id: 'm2', text: 'Part 2', phase: 'final_answer' }, true);
+    t1.usage(usage(220, 10), usage(120, 5));
+    t1.reconcileTurnItems([{ type: 'agentMessage', id: 'm2', text: 'Part 2' }, command('1'), command('2')]);
+    const done1 = t1.finish('model');
+    expect(done1.responses.map(r => r.calls)).toEqual([[1, 2], []]);
+    expect(done1.tools.map(t => t.tokens)).toEqual([null, null]);
+
+    // Standalone intermediate agentMessage response between tools (like historical shiftgrid-python)
+    const t2 = new RelayTrace(request);
+    t2.item(command('1'), true);
+    t2.usage(usage(100, 5), usage(100, 5));
+    t2.item({ type: 'agentMessage', id: 'mid', text: 'Thinking' }, true);
+    t2.usage(usage(160, 8), usage(60, 3));
+    t2.item(command('2'), true);
+    t2.usage(usage(270, 14), usage(110, 6));
+    t2.item({ type: 'agentMessage', id: 'end', text: 'Done' }, true);
+    t2.usage(usage(390, 19), usage(120, 5));
+    expect(t2.finish('model').responses.map(r => r.calls)).toEqual([[1], [], [2], []]);
+
+    // Unobserved item in turn.items must fail closed
+    const t3 = new RelayTrace(request);
+    t3.item(command('1'), true);
+    t3.usage(usage(100, 5), usage(100, 5));
+    t3.item({ type: 'agentMessage', id: 'end', text: 'Done' }, true);
+    t3.usage(usage(220, 10), usage(120, 5));
+    t3.reconcileTurnItems([{ type: 'agentMessage', id: 'missed', text: 'Hidden' }]);
+    expect(() => t3.finish('model')).toThrow(/unobserved/);
+  });
+
+  it('P0: supports a final response without tool calls and rejects it when usage is omitted', () => {
+    const ok = new RelayTrace(request);
+    ok.item({ type: 'agentMessage', id: 'direct', text: '42', phase: 'final_answer' }, true);
+    ok.usage(usage(100, 5), usage(100, 5));
+    const done = ok.finish('model');
+    expect(done).toMatchObject({ answer: '42', tokens: 105, tools: [], telemetry: { complete: true, status: 'verified' } });
+
+    const missing = new RelayTrace(request);
+    missing.item({ type: 'agentMessage', id: 'direct', text: '42', phase: 'final_answer' }, true);
+    expect(() => missing.finish('model')).toThrow(/Missing usage telemetry/);
+  });
 });
 
 function scripted({cwd, prompt, context, observe}: BenchRequest): BenchTurn {
