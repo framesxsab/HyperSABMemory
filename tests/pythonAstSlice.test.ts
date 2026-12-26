@@ -79,7 +79,7 @@ describe('Phase 1F.1 / 1F.2 Native Python AST support & correctness hardening', 
       '    assert helper_entry() == 1'
     ].join('\n');
 
-    const res = parsePythonModulesBatch([{ path: 'pkg/sub/mod.py', content: sample, sha256: 'abc123' }]);
+    const res = parsePythonModulesBatch([{ path: 'pkg/sub/mod.py', content: sample, sha256: 'abc123' }], { timeoutMs: 2000 });
     expect(res.available).toBe(true);
     const mod = res.modules.get('pkg/sub/mod.py');
     expect(mod).toBeDefined();

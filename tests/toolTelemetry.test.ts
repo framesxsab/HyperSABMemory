@@ -1,11 +1,16 @@
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { RelayTrace, summarizeToolTelemetry } from '../src/eval/relayCodex.js';
 
 describe('Phase 1H.1 sanitized per-tool telemetry', () => {
   it('tracks result byte sizes, file-read counts, and repeated reads without retaining raw contents or paths', () => {
     const secretPayload = 'SECRET_RAW_FILE_BODY_MUST_NOT_LEAK_XYZ_987';
+    const cwd = path.resolve(os.tmpdir(), 'hsm-telemetry-repo');
+    const fileA = path.join(cwd, 'pkg', 'a.py');
+    const fileB = path.join(cwd, 'pkg', 'b.py');
     const trace = new RelayTrace({
-      cwd: 'C:/repo',
+      cwd,
       context: '',
       prompt: 'Fix bug',
       model: 'gpt-6.3-astra',
@@ -17,7 +22,7 @@ describe('Phase 1H.1 sanitized per-tool telemetry', () => {
       id: 't1',
       type: 'commandExecution',
       command: 'Get-Content pkg/a.py',
-      commandActions: [{ type: 'read', path: 'C:/repo/pkg/a.py' }],
+      commandActions: [{ type: 'read', path: fileA }],
       exitCode: 0,
       durationMs: 42.4,
       aggregatedOutput: secretPayload
@@ -33,8 +38,8 @@ describe('Phase 1H.1 sanitized per-tool telemetry', () => {
       type: 'commandExecution',
       command: 'Get-Content pkg/a.py; Get-Content pkg/b.py',
       commandActions: [
-        { type: 'read', path: 'C:/repo/pkg/a.py' },
-        { type: 'read', path: 'C:/repo/pkg/b.py' }
+        { type: 'read', path: fileA },
+        { type: 'read', path: fileB }
       ],
       exitCode: 0,
       durationMs: 18.2

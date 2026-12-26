@@ -13,7 +13,7 @@ vi.mock('node:child_process',async original=>{
     spawnSync:()=>{mock.logins++;return {status:0,stdout:'Logged in using ChatGPT'};},
     spawn:(exe:string,args:string[],opts:import('node:child_process').SpawnOptions)=>{
       if(args[0]==='app-server'){
-        expect(readFileSync(join(opts.env!.CODEX_HOME!,'config.toml'),'utf8')).toBe('[windows]\nsandbox = "mxc"\n');
+        if(process.platform==='win32') expect(readFileSync(join(opts.env!.CODEX_HOME!,'config.toml'),'utf8')).toBe('[windows]\nsandbox = "mxc"\n');
         args=[fixture,mock.fault];
       }
       return actual.spawn(exe,args,opts);
