@@ -16,6 +16,19 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
+## What's new in 1.8.0
+
+Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget.
+
+- **Safe optional Python AST (`src/harness/pythonAst.ts`)**: Uses Python's stdlib `ast` module in an isolated `python -I -B -S` subprocess (never executes or imports repository code). Supports `def`, `async def`, `class`, absolute/relative/aliased imports, `__all__` and `__init__.py` re-exports, scoped call shadowing checks, and syntax-error isolation. Python 3 is **optional** — if missing, disabled (`pythonExecutable: null`), or timed out (`800 ms`), slices fall back gracefully to source-pinned framing with a warning.
+- **Bounded 4-hop bidirectional traversal & chain ranking**: Traverses forward and reverse dependencies up to `MAX_PYTHON_HOPS = 4` with cycle detection and cross-package discovery (existence-checked before batched git-ignore checks). Ranks active non-leaf call chains ahead of direct imports, facade re-exports, and redundant `__init__.py` re-exports, with deduplicated rendered lines. Existing `SURGICAL_SLICE_LIMITS` are unchanged (`maxCandidatePaths: 64`, `maxParsedFiles: 20`, `maxFileBytes: 256 KiB`, `maxTotalBytes: 1 MiB`, `maxImportDepth: 2` for JS/TS, `deadlineMs: 150`).
+- **Exact per-edge provenance validation, cache isolation & sanitized telemetry**: Binds sensitive symbol/path exemptions strictly to exact SHA-256-verified rendered `Caller`/`Dep` lines (`relayProof.ts`); isolates `pythonExecutable: null` before cache lookups (`pythonAst.ts`); captures sanitized per-tool byte/read/repeat counts without raw contents or paths (`relayCodex.ts`); and hardens `probeCodexSandbox()` teardown with bounded retries.
+- **Benchmark results (pilot scope only)**:
+  - **Live Codex trials on synthetic fixtures (Phase 1H.4, 3 fixtures, 18 balanced assignments)** (`multihop-payroll-py`: `ABC`/`CBA`, `crosspkg-ledger-py`: `BCA`/`ACB`, `largerepo-telemetry-py`: `CAB`/`BAC`; `gpt-6.3-astra`, `18/18` strict acceptance, zero retries): **`38.73%`** ratio-of-sums token reduction vs structured no-AST (`289,429` vs `472,389`) and **`40.80%`** vs prose summary-note (`488,865`). Per-fixture `C` vs `B` / `C` vs `A`: payroll `29.45%` / `44.55%`, ledger `46.38%` / `35.83%`, telemetry `38.20%` / `41.28%`. Applies **strictly** to these live Codex trials on three synthetic fixtures.
+  - **Earlier mixed `shiftgrid-python` results**: Phase 1G.3 Cohort 1 live run (`ABC`/`ACB`, `n = 2`) `C − B` mean **`+262`** tok (`0W/0T/2L`); Phase 1G.6 Cohort 2 recovery live run (`BAC`/`BCA`/`CAB`/`CBA`, `n = 4`) `C − B` mean **`−2,143`** tok (`2W/0T/2L`); combined descriptive (`n = 6`, `7,533 s` complete-block end-to-start gap, incomplete `BAC` `sg-3-1`/`sg-3-2` excluded) `C − B` mean **`−1,341.33`** tok (`2W/0T/4L`). Earlier v1.7.0 single-trial `shiftgrid-python` (0 AST edges) showed no AST lift.
+
+See [docs/RELEASE_NOTES_v1.8.0.md](docs/RELEASE_NOTES_v1.8.0.md) for full methodology, limits, and fallback details.
+
 ## What's new in 1.7.0
 
 Stable release (`latest`). Legacy default `handoff` and default MCP `task_context` remain unchanged.
@@ -77,7 +90,7 @@ Automatic checkpoints stage all trackable changes at the repository root when en
 
 ## Install in any project
 
-Requires **Node 20+**.
+Requires **Node 20+**. **Python 3** is optional (used solely for isolated stdlib `ast` parsing of `.py` files in `--surgical` edit slices; gracefully falls back when absent).
 
 ### Release channels (`latest` vs `preview`)
 

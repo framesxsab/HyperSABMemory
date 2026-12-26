@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-26
+
+Adds opt-in native Python AST dependency resolution inside `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal with dependency-chain prioritization, exact per-edge oracle provenance validation, sanitized per-tool telemetry, and hardened sandbox preflight teardown. Python 3 is **optional** with graceful fallback. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the 600-token handoff ceiling are preserved.
+
+### Added
+
+- **Optional native Python AST extractor (`src/harness/pythonAst.ts`)**: Parses Python source files using Python's stdlib `ast` module inside an isolated subprocess (`python -I -B -S`) over JSON stdin/stdout. Never imports, compiles, or executes analyzed repository code. Extracts `def`, `async def`, `class`, absolute/relative/aliased imports, explicit `__all__` and `__init__.py` re-exports, scoped calls (with shadowing/reassignment tracking), and assertions. Syntax errors are reported separately (`syntaxErrorCount` / `syntaxErrorFiles`) with sanitized warnings.
+- **Bounded 4-hop bidirectional Python traversal & chain ranking (`src/harness/surgicalSlice.ts`)**: Adds deterministic forward and reverse BFS up to `MAX_PYTHON_HOPS = 4` with explicit cycle detection, cross-package import discovery (existence-checked before batched git-ignore checks for both git and non-git workspaces), and transitive alias/`__all__` resolution. Ranks non-leaf dependency-chain call edges ahead of direct imports, facade re-exports, and redundant package `__init__.py` re-exports, and deduplicates rendered `Caller`/`Dep` lines by `(fromPath, toPath, symbol)` within the `<= 600`-token ceiling.
+- **Exact per-edge provenance validation (`src/eval/relayProof.ts`)**: `screenDeliveredPayloadAgainstOracle` accepts optional `verifiedEdges` (`OracleProvenanceEdge[]`) and binds sensitive symbol/path exemptions outside non-oracle `sourceRefs` strictly to the specific anchored rendered `Caller`/`Dep` line, independently re-verified against live non-oracle disk files by SHA-256, containment, non-symlink/single-link checks, line bounds, call/import syntax, enclosing symbol definition, and symbol occurrence. Fabricated relationships, wrong line numbers, wrong enclosing symbols, arbitrary prose leaks, trailing text, forged provenance, oracle file references, assertions, hidden hints, and numeric values remain rejected.
+- **Sanitized per-tool telemetry (`src/eval/relayCodex.ts`)**: Adds `summarizeToolTelemetry()` capturing `toolCount`, `totalResultBytes`, `resultBytesObservableCount`, `totalFileReads`, `uniqueFilesRead`, and `repeatedFileReads` without retaining raw command strings, paths, or aggregated outputs.
+- **Self-contained Python AST & hardening test suites**: Adds `tests/pythonAstSlice.test.ts` (with `tests/fixtures/pythonAstPilotFixtures.json`), `tests/toolTelemetry.test.ts`, `tests/sandboxPreflight.test.ts`, `tests/executionReadiness.test.ts`, `tests/relayLaunch.test.ts`, and `tests/fixtures/sandboxAppServer.mjs`. Zero runtime or test dependencies on scratch directories or new paid services.
+
+### Fixed
+
+- **Python AST cache isolation**: Passing `pythonExecutable: null` now returns `python-disabled` immediately before cold, warm, partial, or empty LRU cache lookups, preventing cross-arm cache bleed without manual cache clearing.
+- **Hardened sandbox preflight teardown (`probeCodexSandbox`)**: Adds bounded exponential retry/backoff temp-dir cleanup (`maxCleanupRetries: 6`), separate non-fatal cleanup diagnostics (`onCleanupFailure` / `error.cleanupFailure`), preserved primary errors, and explicit malformed-RPC errors while leaving all sandbox/drift checks intact.
+
+### Resource Limits & Fallback Behavior
+
+- `SURGICAL_SLICE_LIMITS` remain unchanged: `maxCandidatePaths: 64`, `maxParsedFiles: 20`, `maxFileBytes: 256 KiB`, `maxTotalBytes: 1 MiB`, `maxImportDepth: 2` (JS/TS), `deadlineMs: 150`.
+- Python traversal adds `MAX_PYTHON_HOPS = 4` and an `800 ms` isolated subprocess timeout (gracefully falls back to source-pinned framing with a warning when Python 3 is missing, disabled, or times out).
+- Handoff budget remains capped at `<= 600` estimated and conservative tokens.
+
+### Benchmark Results (Scope Disclosed)
+
+- **Three-fixture, 18-assignment balanced live Codex pilot on synthetic fixtures (Phase 1H.4: `multihop-payroll-py` `ABC`/`CBA`, `crosspkg-ledger-py` `BCA`/`ACB`, `largerepo-telemetry-py` `CAB`/`BAC`; `gpt-6.3-astra`, `18/18` strict acceptance across A/B/C, zero retries, subscription-only):**
+  - Ratio-of-sums total token reduction strictly within this 3-fixture, 18-assignment pilot: **`38.73%`** vs structured no-AST (`C`: `289,429` vs `B`: `472,389`) and **`40.80%`** vs prose summary-note (`A`: `488,865`); `B` vs `A`: `3.37%`.
+  - Per-fixture ratio-of-sums (`C` vs `B` / `C` vs `A`): `multihop-payroll-py` `29.45%` / `44.55%`, `crosspkg-ledger-py` `46.38%` / `35.83%`, `largerepo-telemetry-py` `38.20%` / `41.28%`.
+  - Mean deltas across 6 blocks: `C − B` `−30,493.33` tok / `−1.67` tool calls / `−1.0` file reads / `−5.98 s`; `C − A` `−33,239.33` tok / `−1.67` tool calls / `−2.0` file reads / `−8.83 s`. Repeated reads were `0` across all 18 runs.
+  - All 3 fixtures achieved `100%` discovered and rendered edge recall offline within the `<= 600`-token ceiling (non-Python JS/TS output unchanged).
+  - These numbers apply **only** to these live Codex trials on three synthetic fixtures (18 assignments) and should not be generalized without larger independent repositories.
+- **Earlier mixed `shiftgrid-python` results (disclosed for completeness):**
+  - **Wave 1 Part B single-trial (v1.7.0, pre-Python AST):** fell back gracefully with `0` AST edges and showed no AST lift (`94,834` tok / `5` resps vs `57,339–58,537` tok / `4` resps).
+  - **Phase 1G.3 Cohort 1 live run (`ABC`, `ACB`, `n = 2`; registered in 1G.2):** `C − B` mean **`+262`** total tokens (**0W / 0T / 2L**), uncached `+88.5`, `wallMs` `−501 ms`; `C − A` mean `+3,211.5` (**0W / 0T / 2L**).
+  - **Phase 1G.6 Cohort 2 recovery live run (`BAC`, `BCA`, `CAB`, `CBA`, `n = 4`; registered in 1G.5):** `C − B` mean **`−2,143`** total tokens (**2W / 0T / 2L**), uncached `−2,639.5`, `wallMs` `−327 ms`; `C − A` mean `−5,793.75` (**2W / 0T / 2L**).
+  - **Combined descriptive (`n = 6`, `7,533 s` complete-block end-to-start gap; archived incomplete `BAC` slots `sg-3-1`/`sg-3-2` excluded):** `C − B` mean **`−1,341.33`** total tokens (**2W / 0T / 4L**), uncached `−1,730.17`, `wallMs` `−385 ms`; `C − A` mean `−2,792` (**2W / 0T / 4L**).
+
 ## [1.7.0] - 2026-12-22
 
 Promotes HyperSABMemory `1.7.0` to stable `latest` with fast zero-dependency MCP stdio startup, the `--mcp-profile relay` profile, opt-in verified AST edit slices, live Mission Control trace timelines, and hardened proof/preflight tooling. Legacy default `handoff` and default MCP `task_context` remain unchanged.
