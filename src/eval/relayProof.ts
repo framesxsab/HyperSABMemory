@@ -1053,12 +1053,13 @@ export async function runDeterministicProofSuite(
     let nowMs = 10_000;
     const claims = new RelayClaimsStore({ repoId: 'proof_repo', missionId: 'proof_miss', members: ['a', 'b', 'c'], stateRootOverride: wState }, { now: () => nowMs });
     claims.prewarm();
+    const isCommittedAcquire = (r: { status: string }) => r.status === 'acquired' || r.status === 'acquired_over_budget';
     const a1 = claims.acquire({ paths: ['src/a.js'], owner: 'a', worktreeRoot: w1 });
     const bPartial = claims.acquire({ paths: ['src/b.js', 'src/a.js'], owner: 'b', worktreeRoot: w1 });
     const bCross = claims.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: w2 });
     const cDouble = claims.acquire({ paths: ['src/a.js'], owner: 'c', worktreeRoot: w1 });
     const activeBoth = claims.listActiveClaims('default');
-    const genA = a1.status === 'acquired' ? a1.claims[0].generation : 0;
+    const genA = isCommittedAcquire(a1) && 'claims' in a1 ? a1.claims[0].generation : 0;
     nowMs += 70_000;
     claims.acquire({ paths: ['src/a.js'], owner: 'b', worktreeRoot: w1 });
     const staleRel = claims.release('default', 'src/a.js', 'a', genA, { worktreeRoot: w1 });
@@ -1071,7 +1072,7 @@ export async function runDeterministicProofSuite(
     cClaims.close();
     const walClaims = {
       allOrNonePartialConflict: bPartial.status === 'conflict',
-      crossWorktreeWarned: bCross.status === 'acquired' && bCross.warnings.some((w) => w.includes('CROSS_WORKTREE_OVERLAP')),
+      crossWorktreeWarned: isCommittedAcquire(bCross) && 'warnings' in bCross && bCross.warnings.some((w) => w.includes('CROSS_WORKTREE_OVERLAP')),
       bothCrossWorktreeOwnersSurvived: activeBoth.some((cl) => cl.owner === 'a') && activeBoth.some((cl) => cl.owner === 'b'),
       doubleGrantRejected: cDouble.status === 'conflict',
       staleReleaseRejected: staleRel.status === 'stale_generation',

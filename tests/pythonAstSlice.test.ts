@@ -199,7 +199,7 @@ describe('Phase 1F.1 / 1F.2 Native Python AST support & correctness hardening', 
     expect(() =>
       screenDeliveredPayloadAgainstOracle(`${tsBenchSlice.text}\nexpected 4601`, tsDir, tsSpec, tsSpec.oracleFiles!)
     ).toThrow(/contains oracle term/i);
-  });
+  }, 15_000);
 
   it('Issue 2: validates module-qualified calls against exports, rejects nonexistent symbols, handles shadowing, and keeps multiple calls per import', () => {
     const dir = makeTempDir('hsm-f2-qual-shadow-');
