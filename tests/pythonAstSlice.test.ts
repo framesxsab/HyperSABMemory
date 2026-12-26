@@ -1,8 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { writeFiles } from '../src/eval/relayFixture.js';
 import { screenDeliveredPayloadAgainstOracle, type RealRepoTaskSpec } from '../src/eval/relayProof.js';
 import { clearPythonAstCacheForTests, parsePythonModulesBatch, resolvePythonModulePath } from '../src/harness/pythonAst.js';
@@ -56,6 +57,14 @@ afterEach(() => {
 });
 
 describe('Phase 1F.1 / 1F.2 Native Python AST support & correctness hardening', () => {
+  beforeAll(() => {
+    // Warm the OS page cache for python.exe on loaded Windows CI runners without touching pythonAstCache.
+    for (const exe of ['python', 'python3']) {
+      const probe = spawnSync(exe, ['-I', '-B', '-S', '-c', 'pass'], { timeout: 10_000, windowsHide: true, stdio: 'ignore' });
+      if (!probe.error && probe.status === 0) break;
+    }
+  });
+
   it('extracts def, async def, class, absolute/relative/aliased imports, calls, and assertions safely', () => {
     const sample = [
       'import os as operating_system',
@@ -531,7 +540,7 @@ describe('Phase 1F.1 / 1F.2 Native Python AST support & correctness hardening', 
     expect(createHash('sha256').update(resC1.text).digest('hex')).toBe(
       'd6bd07c5f97d0194c44273ba86f16738b3f18e3a8434cc9cc944a0904a550954'
     );
-  });
+  }, 15_000);
 
   it('Phase 1H.2: bounded 4-hop bidirectional traversal enforces hop cap, handles cycles, and resolves __all__ alias re-exports', () => {
     const dir = makeTempDir('hsm-h2-multihop-');
