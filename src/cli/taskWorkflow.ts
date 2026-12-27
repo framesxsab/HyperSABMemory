@@ -1,3 +1,4 @@
+import { projectTask } from '../harness/taskProjection.js';
 /**
  * HyperSABMemory — Engineering Task Workflow Operations
  * Thin, ergonomic workflow helpers built directly over TaskLedger and restoreTaskContext.
@@ -378,7 +379,7 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
   }
 
   return {
-    task,
+    task: projectTask(task).active,
     shortId: shortTaskId(task.id),
     context: restoreTaskContext(workspaceDir, task),
     agentId,
@@ -405,7 +406,7 @@ export function listTasks(workspaceDir: string, options: { all?: boolean; state?
         .map((item) => item.path)
     )];
     return {
-      task,
+      task: projectTask(task).active,
       shortId: shortTaskId(task.id),
       leaseStatus: context.lease.status,
       stalePaths,
@@ -502,7 +503,7 @@ export function showTask(
   const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, task, options);
   const brief = loadBriefTaskView(workspaceDir, ledger, task, options);
   return {
-    task,
+    task: projectTask(task).active,
     shortId: shortTaskId(task.id),
     context: restoreTaskContext(workspaceDir, task),
     ...(adaptive ? { adaptive } : {}),
@@ -816,7 +817,7 @@ export function checkpointTask(
   }
 
   return {
-    task: updated,
+    task: projectTask(updated).active,
     shortId,
     context: postContext,
     agentId,
@@ -854,7 +855,7 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
   const brief = loadBriefTaskView(workspaceDir, ledger, updated, input);
 
   return {
-    task: updated,
+    task: projectTask(updated).active,
     shortId: shortTaskId(updated.id),
     context: restoreTaskContext(workspaceDir, updated),
     ...(adaptive ? { adaptive } : {}),
@@ -896,7 +897,7 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
   });
 
   return {
-    task: released,
+    task: projectTask(released).active,
     shortId,
     context: restoreTaskContext(workspaceDir, released),
     agentId

@@ -1,3 +1,4 @@
+import { projectTask } from './taskProjection.js';
 /**
  * HyperSABMemory — Bounded Verified Edit Slice (Phase 1 / Pillar 1, hardened)
  *
@@ -41,6 +42,16 @@ import {
 import { defaultIgnoredPath, readSafeWorkspaceSource } from './safeWorkspaceSource.js';
 import { inspectTaskSources, type TaskSourceContentInspection, type TaskSourceInspection } from './taskSources.js';
 import { TASK_CAPSULE_TOKEN_BUDGET, TokenCompressor } from './tokenCompressor.js';
+import {
+  MAX_PYTHON_HOPS,
+  PYTHON_RE,
+  PYTHON_SUBPROCESS_TIMEOUT_MS,
+  PYTHON_TEST_RE,
+  parsePythonModulesBatch,
+  resolvePythonModulePath,
+  type PythonImportRef,
+  type PythonParsedModule
+} from './pythonAst.js';
 
 export type SurgicalSliceMode = 'full' | 'framing-only';
 
@@ -59,6 +70,10 @@ export interface SurgicalSliceCoverage {
   elapsedMs: number;
   deadlineExceeded: boolean;
   truncated: boolean;
+  /** Count of files skipped due to syntax errors (excluded from filesParsed). */
+  syntaxErrorCount?: number;
+  /** Sanitized relative paths and error class names for syntax-error files. */
+  syntaxErrorFiles?: Array<{ path: string; error: string }>;
 }
 
 export interface SurgicalEditSliceResult {
@@ -90,9 +105,14 @@ export interface SurgicalEditSliceOptions {
   extraWrapperChars?: number;
   /** Override deadline ms for tests (cannot exceed hard 150 ms default unless explicitly reduced). */
   deadlineMs?: number;
+  /** Optional Python executable override (pass `null` in tests to exercise graceful fallback). */
+  pythonExecutable?: string | null;
+  /** Optional relative POSIX paths excluded from candidate discovery, parsing, excerpts, and edges (e.g. benchmark oracle files). */
+  excludePaths?: string[];
 }
 
 const JS_TS_RE = /\.[cm]?[jt]sx?$/i;
+const SUPPORTED_CODE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 const ALLOWED_TEST_SCRIPT_RE = /^(?:node\s+--test\b|npm\s+(?:run\s+)?test\b|npx\s+vitest\b|vitest\b|jest\b|mocha\b|pnpm\s+test\b|yarn\s+test\b|pytest\b)/i;
 
@@ -213,7 +233,7 @@ function collectCandidatePaths(
       return;
     }
     if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) return;
-    if (!JS_TS_RE.test(norm)) return;
+    if (!SUPPORTED_CODE_RE.test(norm)) return;
     seen.add(norm);
     out.push(norm);
   };
@@ -240,7 +260,7 @@ function collectCandidatePaths(
       if (resolveLocalGitWorktree(workspaceDir).status === 'valid') {
         const git = gitStatusExecutable(workspaceDir);
         const remainingMs = Math.max(50, Math.min(800, Math.floor(deadlineMs - (performance.now() - started))));
-        const res = spawnSync(git, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx'], {
+        const res = spawnSync(git, ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx', '*.py'], {
           cwd: workspaceDir,
           encoding: 'utf8',
           timeout: remainingMs,
@@ -260,7 +280,12 @@ function collectCandidatePaths(
   }
 
   if (out.length <= seedPaths.length && performance.now() - started < deadlineMs) {
-    const walkDirs = ['src', 'lib', 'test', 'tests'];
+    const baseWalkDirs = ['src', 'lib', 'test', 'tests'];
+    const seedTopDirs = seedPaths
+      .filter((p) => p.includes('/'))
+      .map((p) => p.split('/')[0])
+      .filter((d) => d && d !== '.' && d !== '..' && !defaultIgnoredPath(d) && !baseWalkDirs.includes(d));
+    const walkDirs = [...baseWalkDirs, ...new Set(seedTopDirs)].sort((a, b) => a.localeCompare(b));
     const walk = (dirRel: string, depth: number) => {
       if (depth > 4 || out.length >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) return;
       if (performance.now() - started >= deadlineMs) {
@@ -512,6 +537,8 @@ export function buildSurgicalEditSlice(
 ): SurgicalEditSliceResult {
   const started = performance.now();
   const deadlineMs = Math.min(options.deadlineMs ?? SURGICAL_SLICE_LIMITS.deadlineMs, SURGICAL_SLICE_LIMITS.deadlineMs);
+  const projection = projectTask(task);
+  task = projection.active;
   const sliceMode: SurgicalSliceMode = options.sliceMode ?? 'full';
   const extraWrapperChars = options.extraWrapperChars ?? 0;
 
@@ -538,7 +565,6 @@ export function buildSurgicalEditSlice(
   const onDrift = (s: TaskSourceContentInspection) => {
     coverage.totalBytesRead += s.content?.length ?? 0;
     if (s.currentSha256) pinShaByPath.set(s.path, s.currentSha256);
-    if (task.supersededPaths?.includes(s.path)) return;
     const raw = baseline(workspaceDir, s);
     if (!raw) return;
     const details = driftHunkDetails(raw, s);
@@ -551,11 +577,7 @@ export function buildSurgicalEditSlice(
   const evidence = inspectTaskSources(workspaceDir, task.evidenceRefs, onCurrent, onDrift);
   const allPins = [...sources, ...evidence];
   for (const pin of allPins) {
-    pin.classification = task.supersededPaths?.includes(pin.path)
-      ? 'SUPERSEDED'
-      : pin.status === 'current'
-        ? 'VERIFIED'
-        : 'DRIFTED';
+    pin.classification = projection.classify(pin);
   }
   const driftedPins = allPins.filter((p) => p.classification === 'DRIFTED');
   let drifted = driftedPins.length > 0;
@@ -563,10 +585,11 @@ export function buildSurgicalEditSlice(
   const warnings = driftedPins.map((p) => `${p.path}: ${p.status}${p.detail ? ` (${p.detail})` : ''}`);
 
   // Batch Git-ignore check for package.json + README.md once; keep read/parse budget separate from git subprocess latency.
-  const metaAllowed = filterAllowedGitPaths(workspaceDir, ['package.json', 'README.md']);
+  const metaAllowed = filterAllowedGitPaths(workspaceDir, ['package.json', 'README.md'].filter(projection.eligible));
   const metaBudgetStart = performance.now();
   const checkPlan = readCheckPlan(workspaceDir, task.checks, coverage, metaBudgetStart, deadlineMs, metaAllowed);
   const readmeInfo = readReadmeConstraints(workspaceDir, coverage, metaBudgetStart, deadlineMs, metaAllowed);
+  readmeInfo.lines = readmeInfo.lines.filter(projection.allowsStatement);
 
   // NEVER seed graph discovery from superseded refs!
   const seedPaths = [...new Set(allPins.filter((p) => p.classification !== 'SUPERSEDED').map((p) => p.path))];
@@ -576,8 +599,10 @@ export function buildSurgicalEditSlice(
 
   if (sliceMode === 'full') {
     // Separate git discovery subprocess timeout from the synchronous AST read/parse deadline.
+    const excludedSet = new Set((options.excludePaths ?? []).map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '')));
     const discoveryDeadlineMs = Math.max(deadlineMs, 800);
-    const candidates = collectCandidatePaths(workspaceDir, seedPaths, performance.now(), discoveryDeadlineMs, coverage);
+    const rawCandidates = collectCandidatePaths(workspaceDir, seedPaths, performance.now(), discoveryDeadlineMs, coverage);
+    const candidates = rawCandidates.filter((p) => projection.eligible(p) && !excludedSet.has(p));
     coverage.candidatesConsidered = candidates.length;
     const allowedSet = filterAllowedGitPaths(workspaceDir, candidates);
     const allowedCandidates = candidates.filter((p) => allowedSet.has(p)).sort((a, b) => a.localeCompare(b));
@@ -691,7 +716,7 @@ export function buildSurgicalEditSlice(
 
     const directCallerPaths = new Set<string>();
     const callerExportTargets = new Map<string, Map<string, { seedMod: ParsedModuleSummary; expLine: number; expEnd: number }>>();
-    const nonTestCandidates = allowedCandidates.filter((p) => !parsed.has(p) && !TEST_FILE_RE.test(p));
+    const nonTestCandidates = allowedCandidates.filter((p) => JS_TS_RE.test(p) && !parsed.has(p) && !TEST_FILE_RE.test(p));
     for (const rel of nonTestCandidates) {
       if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astBudgetStart >= deadlineMs || coverage.truncated) {
         coverage.truncated = true;
@@ -758,7 +783,7 @@ export function buildSurgicalEditSlice(
     }
 
     // Pass 3c: test files with PROVEN assertion -> imported callee -> exact seed export chains only!
-    const testCandidates = allowedCandidates.filter((p) => !parsed.has(p) && TEST_FILE_RE.test(p));
+    const testCandidates = allowedCandidates.filter((p) => JS_TS_RE.test(p) && !parsed.has(p) && TEST_FILE_RE.test(p));
     for (const rel of testCandidates) {
       if (coverage.filesParsed >= SURGICAL_SLICE_LIMITS.maxParsedFiles || performance.now() - astBudgetStart >= deadlineMs || coverage.truncated) {
         coverage.truncated = true;
@@ -828,6 +853,720 @@ export function buildSurgicalEditSlice(
         break;
       }
     }
+
+    // Pass 4 (Python): isolated stdlib `ast` batch parse with bounded bidirectional
+    // multi-hop traversal (up to MAX_PYTHON_HOPS=4), cycle detection, cross-package
+    // import discovery, alias & __all__ re-export resolution, and chain prioritization.
+    // Never executes or imports analyzed repository code.
+    const isPyInitFile = (relPath: string): boolean => /(?:^|\/)__init__\.py$/i.test(relPath);
+    const pySeedPaths = seedPaths.filter((p) => PYTHON_RE.test(p) && allowedSet.has(p)).sort((a, b) => a.localeCompare(b));
+    if (pySeedPaths.length > 0 && !coverage.truncated) {
+      // Pre-expand cross-package candidate paths via bounded read-only import-header discovery
+      // (NEVER trusted for edges — only feeds candidate paths into the isolated stdlib `ast` batch parser
+      // so cold runs parse the entire <=4-hop closure in ONE subprocess instead of multiple sequential ones).
+      const pySeedTopDirs = new Set(
+        pySeedPaths.filter((p) => p.includes('/')).map((p) => p.split('/')[0])
+      );
+      const pySeedSetRaw = new Set(pySeedPaths);
+      const pyCandidatePriority = (p: string): number => {
+        if (pySeedSetRaw.has(p)) return 0;
+        const isTest = PYTHON_TEST_RE.test(p);
+        if (isTest) return 3;
+        const top = p.includes('/') ? p.split('/')[0] : '';
+        return pySeedTopDirs.has(top) ? 1 : 2;
+      };
+      const pyCandidates = allowedCandidates
+        .filter((p) => PYTHON_RE.test(p))
+        .sort((a, b) => (pyCandidatePriority(a) - pyCandidatePriority(b)) || a.localeCompare(b));
+
+      const collectPyImportTargets = (fromRel: string, text: string): string[] => {
+        const targets: string[] = [];
+        const lines = text.split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/#.*$/, '').trim();
+          if (!line) continue;
+          let mod = '';
+          let level = 0;
+          let importedNames: string[] = [];
+          const fromMatch = /^from\s+(\.*[\w.]*)\s+import\s+(.+)$/.exec(line);
+          if (fromMatch) {
+            const spec = fromMatch[1];
+            const dots = /^\.*/.exec(spec)?.[0] ?? '';
+            level = dots.length;
+            mod = spec.slice(level);
+            importedNames = fromMatch[2]
+              .replace(/[()]/g, '')
+              .split(',')
+              .map((s) => s.trim().split(/\s+as\s+/i)[0]?.trim() ?? '')
+              .filter((s) => s && s !== '*');
+          } else {
+            const impMatch = /^import\s+(.+)$/.exec(line);
+            if (!impMatch) continue;
+            for (const part of impMatch[1].split(',')) {
+              const nm = part.trim().split(/\s+as\s+/i)[0]?.trim() ?? '';
+              if (!nm) continue;
+              const baseImp = nm.replace(/\./g, '/');
+              targets.push(`${baseImp}.py`, path.posix.join(baseImp, '__init__.py'));
+            }
+            continue;
+          }
+          let base = '';
+          if (level > 0) {
+            let dir = path.posix.dirname(fromRel.replace(/\\/g, '/'));
+            let ok = true;
+            for (let i = 1; i < level; i += 1) {
+              if (dir === '.' || dir === '') { ok = false; break; }
+              dir = path.posix.dirname(dir);
+            }
+            if (!ok) continue;
+            const modPath = mod ? mod.replace(/\./g, '/') : '';
+            base = !modPath ? (dir === '.' ? '' : dir) : (dir === '.' ? modPath : path.posix.join(dir, modPath));
+          } else {
+            if (!mod) continue;
+            base = mod.replace(/\./g, '/');
+          }
+          if (base.startsWith('/') || base.split('/').includes('..')) continue;
+          if (base) targets.push(`${base}.py`);
+          for (const nm of importedNames) {
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) {
+              targets.push(base ? path.posix.join(base, `${nm}.py`) : `${nm}.py`);
+            }
+          }
+          if (base) targets.push(path.posix.join(base, '__init__.py'));
+        }
+        return targets;
+      };
+
+      const pyLoaded: Array<{ path: string; content: string; sha256: string }> = [];
+      const pySeenCandidate = new Set<string>();
+      const pyQueued = new Set<string>();
+      let pyCurrentLevel: string[] = [];
+      for (const rel of pyCandidates) {
+        if (!pyQueued.has(rel)) {
+          pyQueued.add(rel);
+          pyCurrentLevel.push(rel);
+        }
+      }
+      const pyPreProbed = new Set<string>(pyQueued);
+      for (let pyLevel = 0; pyCurrentLevel.length > 0 && pyLevel <= MAX_PYTHON_HOPS; pyLevel += 1) {
+        const levelProbes = new Set<string>();
+        for (const rel of pyCurrentLevel) {
+          if (coverage.filesParsed + pyLoaded.length >= SURGICAL_SLICE_LIMITS.maxParsedFiles) {
+            coverage.truncated = true;
+            break;
+          }
+          const loaded = loadCached(rel);
+          if (!loaded) continue;
+          pySeenCandidate.add(loaded.path);
+          pyLoaded.push({ path: loaded.path, content: loaded.safeText, sha256: loaded.sha256 });
+          if (pyLevel < MAX_PYTHON_HOPS && !PYTHON_TEST_RE.test(loaded.path)) {
+            for (const t of collectPyImportTargets(loaded.path, loaded.safeText)) {
+              const norm = t.replace(/\\/g, '/').replace(/^\.\//, '');
+              if (!norm || pyPreProbed.has(norm) || !projection.eligible(norm) || excludedSet.has(norm)) continue;
+              if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) continue;
+              if (!PYTHON_RE.test(norm)) continue;
+              pyPreProbed.add(norm);
+              if (pySeenCandidate.size + levelProbes.size >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) {
+                coverage.truncated = true;
+                break;
+              }
+              // Only probe git-ignore for files that actually exist and pass workspace containment.
+              const existsCheck = checkContainedWorkspacePath(workspaceDir, norm, 'file');
+              if (!existsCheck.ok || !existsCheck.exists) continue;
+              levelProbes.add(norm);
+            }
+          }
+        }
+        if (coverage.truncated || levelProbes.size === 0) break;
+        const sortedNext = [...levelProbes].sort((a, b) => a.localeCompare(b));
+        const nextAllowed = filterAllowedGitPaths(workspaceDir, sortedNext);
+        const nextLevel: string[] = [];
+        for (const p of sortedNext) {
+          if (!nextAllowed.has(p)) continue;
+          allowedSet.add(p);
+          pyQueued.add(p);
+          nextLevel.push(p);
+        }
+        pyCurrentLevel = nextLevel;
+      }
+      if (pySeenCandidate.size > coverage.candidatesConsidered) {
+        coverage.candidatesConsidered = Math.min(pySeenCandidate.size, SURGICAL_SLICE_LIMITS.maxCandidatePaths);
+      }
+      const pyBatch = parsePythonModulesBatch(pyLoaded, {
+        timeoutMs: PYTHON_SUBPROCESS_TIMEOUT_MS,
+        pythonExecutable: options.pythonExecutable
+      });
+      if (!pyBatch.available) {
+        warnings.push(`Python AST unavailable (${pyBatch.reason ?? 'unknown'}); continuing with source-pinned framing.`);
+        if (pyBatch.timedOut) {
+          coverage.deadlineExceeded = true;
+          coverage.truncated = true;
+        }
+      } else {
+        const pyMods = new Map<string, PythonParsedModule>(pyBatch.modules);
+        const validPyMods = new Map<string, PythonParsedModule>();
+        const syntaxErrMods: PythonParsedModule[] = [];
+        const ingestPyModules = (mods: Map<string, PythonParsedModule>) => {
+          for (const [k, m] of mods.entries()) {
+            pyMods.set(k, m);
+            if (m.syntaxError) {
+              if (!syntaxErrMods.some((x) => x.path === m.path)) syntaxErrMods.push(m);
+            } else {
+              validPyMods.set(k, m);
+            }
+          }
+        };
+        ingestPyModules(pyBatch.modules);
+
+        // Fallback AST-driven dynamic expansion (handles multiline imports missed by single-line pre-scan),
+        // bounded by MAX_PYTHON_HOPS and existing limits. Subprocess time is tracked separately from synchronous reads.
+        let expansionFrontier = [...validPyMods.values()].filter((m) => !PYTHON_TEST_RE.test(m.path));
+        const discoveredDynamic = new Set<string>(pySeenCandidate);
+        const postParseReadStart = performance.now();
+        let totalPySubprocessMs = pyBatch.subprocessMs;
+        for (let hop = 0; hop < MAX_PYTHON_HOPS && expansionFrontier.length > 0 && !coverage.truncated; hop += 1) {
+          const probePaths = new Set<string>();
+          for (const mod of expansionFrontier) {
+            for (const imp of mod.imports) {
+              const normFrom = mod.path.replace(/\\/g, '/');
+              let base = '';
+              if (imp.level > 0) {
+                let dir = path.posix.dirname(normFrom);
+                let ok = true;
+                for (let i = 1; i < imp.level; i += 1) {
+                  if (dir === '.' || dir === '') { ok = false; break; }
+                  dir = path.posix.dirname(dir);
+                }
+                if (!ok) continue;
+                const modPath = imp.module ? imp.module.replace(/\./g, '/') : '';
+                base = !modPath ? (dir === '.' ? '' : dir) : (dir === '.' ? modPath : path.posix.join(dir, modPath));
+              } else {
+                if (!imp.module) continue;
+                base = imp.module.replace(/\./g, '/');
+              }
+              if (base.startsWith('/') || base.split('/').includes('..')) continue;
+              const rawTargets: string[] = [];
+              if (base) rawTargets.push(`${base}.py`);
+              if (imp.importedName && imp.importedName !== '*') {
+                rawTargets.push(base ? path.posix.join(base, `${imp.importedName}.py`) : `${imp.importedName}.py`);
+              }
+              if (base) rawTargets.push(path.posix.join(base, '__init__.py'));
+              for (const t of rawTargets) {
+                const norm = t.replace(/\\/g, '/').replace(/^\.\//, '');
+                if (!norm || discoveredDynamic.has(norm) || !projection.eligible(norm) || excludedSet.has(norm)) continue;
+                if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) continue;
+                if (!PYTHON_RE.test(norm)) continue;
+                const existsCheck = checkContainedWorkspacePath(workspaceDir, norm, 'file');
+                if (!existsCheck.ok || !existsCheck.exists) {
+                  discoveredDynamic.add(norm);
+                  continue;
+                }
+                probePaths.add(norm);
+              }
+            }
+          }
+          if (probePaths.size === 0) break;
+          const sortedProbes = [...probePaths].sort((a, b) => a.localeCompare(b));
+          const probeAllowed = filterAllowedGitPaths(workspaceDir, sortedProbes);
+          const nextBatchFiles: Array<{ path: string; content: string; sha256: string }> = [];
+          const readBudgetBase = postParseReadStart + (totalPySubprocessMs - pyBatch.subprocessMs);
+          for (const rel of sortedProbes) {
+            if (discoveredDynamic.size >= SURGICAL_SLICE_LIMITS.maxCandidatePaths) {
+              coverage.truncated = true;
+              break;
+            }
+            if (coverage.filesParsed + validPyMods.size + nextBatchFiles.length >= SURGICAL_SLICE_LIMITS.maxParsedFiles) {
+              coverage.truncated = true;
+              break;
+            }
+            if (!probeAllowed.has(rel)) {
+              discoveredDynamic.add(rel);
+              continue;
+            }
+            const loaded = safeReadCandidateFile(workspaceDir, rel, coverage, readBudgetBase, deadlineMs, probeAllowed);
+            discoveredDynamic.add(rel);
+            if (!loaded) continue;
+            const pinnedSha = pinShaByPath.get(loaded.path);
+            if (pinnedSha && pinnedSha !== loaded.sha256) {
+              hashContradiction = true;
+              drifted = true;
+              warnings.push(`${loaded.path}: hash changed concurrently during slice read`);
+              continue;
+            }
+            nextBatchFiles.push({ path: loaded.path, content: loaded.safeText, sha256: loaded.sha256 });
+          }
+          if (nextBatchFiles.length === 0) break;
+          const nextBatch = parsePythonModulesBatch(nextBatchFiles, {
+            timeoutMs: PYTHON_SUBPROCESS_TIMEOUT_MS,
+            pythonExecutable: options.pythonExecutable
+          });
+          totalPySubprocessMs += nextBatch.subprocessMs;
+          if (!nextBatch.available) {
+            if (nextBatch.timedOut) {
+              coverage.deadlineExceeded = true;
+              coverage.truncated = true;
+            }
+            break;
+          }
+          const addedValid: PythonParsedModule[] = [];
+          for (const [k, m] of nextBatch.modules.entries()) {
+            if (!validPyMods.has(k) && !m.syntaxError) addedValid.push(m);
+          }
+          ingestPyModules(nextBatch.modules);
+          expansionFrontier = addedValid;
+        }
+
+        syntaxErrMods.sort((a, b) => a.path.localeCompare(b.path));
+        coverage.filesParsed += validPyMods.size;
+        if (syntaxErrMods.length > 0) {
+          coverage.syntaxErrorCount = (coverage.syntaxErrorCount ?? 0) + syntaxErrMods.length;
+          coverage.syntaxErrorFiles = syntaxErrMods.map((m) => ({
+            path: sanitizeDataLine(m.path, 160),
+            error: /^[A-Za-z0-9_]{1,40}$/.test(m.syntaxError ?? '') ? m.syntaxError! : 'SyntaxError'
+          }));
+          for (const errMod of coverage.syntaxErrorFiles) {
+            warnings.push(`Python AST skipped ${JSON.stringify(errMod.path)} (${errMod.error}).`);
+          }
+        }
+        const pySeedSet = new Set(pySeedPaths.filter((p) => validPyMods.has(p)));
+        const pyCandidateSet = new Set([...validPyMods.keys()]);
+
+        type ResolvedPySym = {
+          targetMod: PythonParsedModule;
+          symName: string;
+          startLine: number;
+          endLine: number;
+          snippet: string;
+          viaReexport: boolean;
+          directMod: PythonParsedModule;
+          directReexportLine?: number;
+          directReexportEndLine?: number;
+          directReexportSnippet?: string;
+          intermediateMods: string[];
+        };
+
+        const resolveExportInPyMod = (
+          targetMod: PythonParsedModule,
+          symbolName: string,
+          depth = 0,
+          visited: Set<string> = new Set()
+        ): { targetMod: PythonParsedModule; symName: string; startLine: number; endLine: number; snippet: string } | null => {
+          if (depth > MAX_PYTHON_HOPS) return null;
+          const visitKey = `${targetMod.path}\0${symbolName}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          const direct = targetMod.exports.find((e) => e.name === symbolName);
+          if (direct) {
+            return { targetMod, symName: direct.name, startLine: direct.startLine, endLine: direct.endLine, snippet: direct.snippet };
+          }
+          const reexp = targetMod.imports.find((sub) => sub.isReexport && sub.localName === symbolName);
+          if (reexp) {
+            const subResolved = resolvePySymbol(targetMod, reexp, depth + 1, visited);
+            if (subResolved) {
+              return {
+                targetMod: subResolved.targetMod,
+                symName: subResolved.symName,
+                startLine: subResolved.startLine,
+                endLine: subResolved.endLine,
+                snippet: subResolved.snippet
+              };
+            }
+          }
+          return null;
+        };
+
+        const resolvePySymbol = (
+          fromMod: PythonParsedModule,
+          imp: PythonImportRef,
+          depth = 0,
+          visited: Set<string> = new Set()
+        ): ResolvedPySym | null => {
+          if (depth > MAX_PYTHON_HOPS) return null;
+          const visitKey = `${fromMod.path}\0${imp.localName}\0${imp.module}\0${imp.importedName}`;
+          if (visited.has(visitKey)) return null;
+          visited.add(visitKey);
+          const res = resolvePythonModulePath(fromMod.path, imp, pyCandidateSet);
+          if (!res) return null;
+          const targetMod = validPyMods.get(res.resolved);
+          if (!targetMod) return null;
+          if (imp.importedName === '*') {
+            return {
+              targetMod,
+              symName: imp.module,
+              startLine: 1,
+              endLine: 1,
+              snippet: `import ${imp.module}`,
+              viaReexport: false,
+              directMod: targetMod,
+              intermediateMods: []
+            };
+          }
+          const direct = targetMod.exports.find((e) => e.name === imp.importedName);
+          if (direct) {
+            return {
+              targetMod,
+              symName: direct.name,
+              startLine: direct.startLine,
+              endLine: direct.endLine,
+              snippet: direct.snippet,
+              viaReexport: false,
+              directMod: targetMod,
+              intermediateMods: []
+            };
+          }
+          // Follow re-exports in BOTH __init__.py AND explicit __all__ alias/facade modules.
+          const reexp = targetMod.imports.find((sub) => sub.isReexport && sub.localName === imp.importedName);
+          if (reexp) {
+            const subResolved = resolvePySymbol(targetMod, reexp, depth + 1, visited);
+            if (subResolved) {
+              return {
+                ...subResolved,
+                viaReexport: true,
+                directMod: targetMod,
+                directReexportLine: reexp.line,
+                directReexportEndLine: reexp.endLine,
+                directReexportSnippet: sanitizeDataLine(`from ${reexp.module || '.'} import ${reexp.importedName} as ${reexp.localName}`, 100),
+                intermediateMods: [targetMod.path, ...subResolved.intermediateMods]
+              };
+            }
+          }
+          return null;
+        };
+
+        // Pass 4a: build full non-test Python dependency graph with cycle detection,
+        // then run bounded bidirectional BFS (up to MAX_PYTHON_HOPS=4) from pySeedSet.
+        const pyNonTestMods = [...validPyMods.values()]
+          .filter((m) => !PYTHON_TEST_RE.test(m.path))
+          .sort((a, b) => a.path.localeCompare(b.path));
+
+        const forwardAdj = new Map<string, Set<string>>();
+        const reverseAdj = new Map<string, Set<string>>();
+        const addAdj = (map: Map<string, Set<string>>, from: string, to: string) => {
+          if (from === to) return;
+          let set = map.get(from);
+          if (!set) { set = new Set(); map.set(from, set); }
+          set.add(to);
+        };
+
+        const allPyEdges: SurgicalEdge[] = [];
+        const pySeenEdge = new Set<string>();
+        const pushPyEdge = (edge: SurgicalEdge) => {
+          const k = `${edge.kind}\0${edge.fromPath}\0${edge.fromStartLine}\0${edge.toPath}\0${edge.toStartLine}\0${edge.symbol}`;
+          if (pySeenEdge.has(k)) return;
+          pySeenEdge.add(k);
+          allPyEdges.push(edge);
+        };
+
+        // Track non-__init__ callers importing through __init__.py so reverse BFS can
+        // hop through package barrels ONLY when a real consumer imports via the barrel.
+        const barrelReexportTargets = new Map<string, Set<string>>();
+        for (const mod of pyNonTestMods) {
+          for (const imp of mod.imports) {
+            const resolved = resolvePySymbol(mod, imp);
+            if (!resolved || resolved.targetMod.path === mod.path) continue;
+            if (isPyInitFile(mod.path) && imp.isReexport) {
+              let set = barrelReexportTargets.get(mod.path);
+              if (!set) { set = new Set(); barrelReexportTargets.set(mod.path, set); }
+              set.add(resolved.targetMod.path);
+            }
+          }
+        }
+
+        const directFacadeEdges: SurgicalEdge[] = [];
+        for (const mod of pyNonTestMods) {
+          for (const imp of mod.imports) {
+            const resolved = resolvePySymbol(mod, imp);
+            if (!resolved || resolved.targetMod.path === mod.path) continue;
+
+            // Update bidirectional module graph:
+            // - Forward: mod -> resolved target (and intermediate non-__init__ facade modules).
+            // - Reverse: target -> mod (never expand reverse BFS solely to an unused __init__.py barrel).
+            addAdj(forwardAdj, mod.path, resolved.targetMod.path);
+            if (resolved.viaReexport) {
+              for (const mid of resolved.intermediateMods) {
+                if (mid !== mod.path && mid !== resolved.targetMod.path) {
+                  addAdj(forwardAdj, mod.path, mid);
+                  addAdj(forwardAdj, mid, resolved.targetMod.path);
+                }
+              }
+            }
+            if (!isPyInitFile(mod.path)) {
+              addAdj(reverseAdj, resolved.targetMod.path, mod.path);
+            }
+
+            if (imp.importedName === '*') {
+              const qualCalls = mod.calls.filter((c) => c.callee === imp.localName && !!c.property);
+              let resolvedAnyCall = false;
+              for (const call of qualCalls) {
+                const prop = call.property!;
+                if (call.shadowed) {
+                  unresolved.push({
+                    path: mod.path,
+                    line: call.line,
+                    specifier: sanitizeDataLine(`${imp.localName}.${prop}`, 80),
+                    reason: 'shadowed_or_reassigned'
+                  });
+                  continue;
+                }
+                const targetExport = resolveExportInPyMod(resolved.targetMod, prop);
+                if (!targetExport) {
+                  unresolved.push({
+                    path: mod.path,
+                    line: call.line,
+                    specifier: sanitizeDataLine(`${imp.localName}.${prop}`, 80),
+                    reason: 'missing_target'
+                  });
+                  continue;
+                }
+                resolvedAnyCall = true;
+                addAdj(forwardAdj, mod.path, targetExport.targetMod.path);
+                if (!isPyInitFile(mod.path)) addAdj(reverseAdj, targetExport.targetMod.path, mod.path);
+                pushPyEdge({
+                  kind: 'call',
+                  symbol: targetExport.symName,
+                  ...(call.enclosing ? { fromSymbol: call.enclosing } : {}),
+                  fromPath: mod.path,
+                  fromSha256: mod.sha256,
+                  fromStartLine: call.line,
+                  fromEndLine: call.endLine,
+                  toPath: targetExport.targetMod.path,
+                  toSha256: targetExport.targetMod.sha256,
+                  toStartLine: targetExport.startLine,
+                  toEndLine: targetExport.endLine,
+                  snippet: sanitizeDataLine(call.snippet, 100),
+                  resolverVersion: SURGICAL_RESOLVER_VERSION
+                });
+              }
+              if (!resolvedAnyCall && qualCalls.length === 0) {
+                pushPyEdge({
+                  kind: 'import',
+                  symbol: resolved.symName,
+                  fromPath: mod.path,
+                  fromSha256: mod.sha256,
+                  fromStartLine: imp.line,
+                  fromEndLine: imp.endLine,
+                  toPath: resolved.targetMod.path,
+                  toSha256: resolved.targetMod.sha256,
+                  toStartLine: resolved.startLine,
+                  toEndLine: resolved.endLine,
+                  snippet: sanitizeDataLine(resolved.snippet, 100),
+                  resolverVersion: SURGICAL_RESOLVER_VERSION
+                });
+              }
+              continue;
+            }
+
+            // If importing through an explicit non-__init__ alias/facade module (e.g. compat/aliases.py),
+            // preserve the direct facade import edge alongside the resolved implementation edge.
+            if (resolved.viaReexport && !isPyInitFile(resolved.directMod.path) && !isPyInitFile(mod.path) && resolved.directMod.path !== mod.path) {
+              directFacadeEdges.push({
+                kind: 'import',
+                symbol: imp.importedName,
+                fromPath: mod.path,
+                fromSha256: mod.sha256,
+                fromStartLine: imp.line,
+                fromEndLine: imp.endLine,
+                toPath: resolved.directMod.path,
+                toSha256: resolved.directMod.sha256,
+                toStartLine: resolved.directReexportLine ?? 1,
+                toEndLine: resolved.directReexportEndLine ?? resolved.directReexportLine ?? 1,
+                snippet: resolved.directReexportSnippet ?? sanitizeDataLine(`${imp.importedName} from ${resolved.directMod.path}`, 100),
+                resolverVersion: SURGICAL_RESOLVER_VERSION
+              });
+            }
+
+            const bareCalls = mod.calls.filter((c) => !c.property && c.callee === imp.localName);
+            let resolvedAnyCall = false;
+            for (const call of bareCalls) {
+              if (call.shadowed) {
+                unresolved.push({
+                  path: mod.path,
+                  line: call.line,
+                  specifier: sanitizeDataLine(imp.localName, 80),
+                  reason: 'shadowed_or_reassigned'
+                });
+                continue;
+              }
+              resolvedAnyCall = true;
+              pushPyEdge({
+                kind: 'call',
+                symbol: resolved.symName,
+                ...(call.enclosing ? { fromSymbol: call.enclosing } : {}),
+                fromPath: mod.path,
+                fromSha256: mod.sha256,
+                fromStartLine: call.line,
+                fromEndLine: call.endLine,
+                toPath: resolved.targetMod.path,
+                toSha256: resolved.targetMod.sha256,
+                toStartLine: resolved.startLine,
+                toEndLine: resolved.endLine,
+                snippet: sanitizeDataLine(call.snippet, 100),
+                resolverVersion: SURGICAL_RESOLVER_VERSION
+              });
+            }
+            if ((!resolvedAnyCall && bareCalls.length === 0) || imp.isReexport) {
+              pushPyEdge({
+                kind: imp.isReexport ? 'reexport' : 'import',
+                symbol: resolved.symName,
+                fromPath: mod.path,
+                fromSha256: mod.sha256,
+                fromStartLine: imp.line,
+                fromEndLine: imp.endLine,
+                toPath: resolved.targetMod.path,
+                toSha256: resolved.targetMod.sha256,
+                toStartLine: resolved.startLine,
+                toEndLine: resolved.endLine,
+                snippet: sanitizeDataLine(resolved.snippet, 100),
+                resolverVersion: SURGICAL_RESOLVER_VERSION
+              });
+            }
+          }
+        }
+        for (const fe of directFacadeEdges) pushPyEdge(fe);
+
+        // Deterministic bounded bidirectional BFS (up to MAX_PYTHON_HOPS=4) with explicit cycle detection.
+        const runBoundedBfs = (adj: Map<string, Set<string>>): Map<string, number> => {
+          const dist = new Map<string, number>();
+          const queue: string[] = [];
+          for (const s of [...pySeedSet].sort((a, b) => a.localeCompare(b))) {
+            dist.set(s, 0);
+            queue.push(s);
+          }
+          let head = 0;
+          while (head < queue.length) {
+            const cur = queue[head++];
+            const d = dist.get(cur)!;
+            if (d >= MAX_PYTHON_HOPS) continue;
+            const neighbors = [...(adj.get(cur) ?? [])].sort((a, b) => a.localeCompare(b));
+            for (const nxt of neighbors) {
+              if (dist.has(nxt)) continue; // Cycle-safe: never re-enqueue visited nodes.
+              dist.set(nxt, d + 1);
+              queue.push(nxt);
+            }
+          }
+          return dist;
+        };
+
+        const fwdDist = runBoundedBfs(forwardAdj);
+        const revDist = runBoundedBfs(reverseAdj);
+        const reachedNodes = new Set<string>([...fwdDist.keys(), ...revDist.keys()]);
+        const minHop = (p: string): number => Math.min(fwdDist.get(p) ?? 99, revDist.get(p) ?? 99);
+
+        // Keep only edges strictly inside the bounded 4-hop bidirectional closure
+        // (plus direct package __init__.py re-exports of reached seed modules at lowest priority).
+        const pyNonTestEdges: SurgicalEdge[] = [];
+        const coveredNonInitTargets = new Set<string>();
+        for (const e of allPyEdges) {
+          const isInitReexport = isPyInitFile(e.fromPath) && e.kind === 'reexport';
+          if (isInitReexport) {
+            if (pySeedSet.has(e.toPath)) {
+              pyNonTestEdges.push(e);
+            }
+            continue;
+          }
+          const fwdEdgeOk = fwdDist.has(e.fromPath) && fwdDist.has(e.toPath) && fwdDist.get(e.fromPath)! < MAX_PYTHON_HOPS;
+          const revEdgeOk = revDist.has(e.toPath) && revDist.has(e.fromPath) && revDist.get(e.toPath)! < MAX_PYTHON_HOPS;
+          // Allow direct edge connecting seed or reached nodes within MAX_PYTHON_HOPS.
+          const bothReachedWithinCap = reachedNodes.has(e.fromPath) && reachedNodes.has(e.toPath) && minHop(e.fromPath) <= MAX_PYTHON_HOPS && minHop(e.toPath) <= MAX_PYTHON_HOPS;
+          if (!fwdEdgeOk && !revEdgeOk && !(bothReachedWithinCap && (pySeedSet.has(e.fromPath) || pySeedSet.has(e.toPath)))) {
+            continue;
+          }
+          pyNonTestEdges.push(e);
+          dirtyTargetSet.add(e.fromPath);
+          dirtyTargetSet.add(e.toPath);
+          if (e.kind === 'call' || e.kind === 'import') {
+            coveredNonInitTargets.add(e.toPath);
+          }
+        }
+
+        // Deterministic structural tier ranking:
+        // Tier 0: direct/resolved call edges between non-__init__ modules (execution chain order by hop)
+        // Tier 1: non-__init__ import edges (direct alias/facade/model dependencies)
+        // Tier 2: non-__init__ reexport edges
+        // Tier 3: package __init__.py re-exports (deprioritized; redundant when target already covered)
+        const pyEdgeTier = (e: SurgicalEdge): number => {
+          if (isPyInitFile(e.fromPath)) return 3;
+          if (e.kind === 'call') return 0;
+          if (e.kind === 'import') return 1;
+          return 2;
+        };
+        const pyCallScore = (e: SurgicalEdge): number => {
+          let score = 0;
+          if (e.fromSymbol) score += 2;
+          if (pySeedSet.has(e.fromPath) && pySeedSet.has(e.toPath)) score += 4;
+          else if (pySeedSet.has(e.fromPath) || pySeedSet.has(e.toPath)) score += 2;
+          if (fwdDist.has(e.fromPath) && fwdDist.has(e.toPath)) score += 1;
+          // Prefer non-leaf dependency-chain edges where target itself calls further modules.
+          if ((forwardAdj.get(e.toPath)?.size ?? 0) > 0) score += 3;
+          return score;
+        };
+        pyNonTestEdges.sort((a, b) => {
+          const tDiff = pyEdgeTier(a) - pyEdgeTier(b);
+          if (tDiff !== 0) return tDiff;
+          if (pyEdgeTier(a) === 0) {
+            const hMinA = Math.min(minHop(a.fromPath), minHop(a.toPath));
+            const hMinB = Math.min(minHop(b.fromPath), minHop(b.toPath));
+            if (hMinA !== hMinB) return hMinA - hMinB;
+            const hMaxA = Math.max(minHop(a.fromPath), minHop(a.toPath));
+            const hMaxB = Math.max(minHop(b.fromPath), minHop(b.toPath));
+            if (hMaxA !== hMaxB) return hMaxA - hMaxB;
+            const sDiff = pyCallScore(b) - pyCallScore(a);
+            if (sDiff !== 0) return sDiff;
+          } else {
+            const hMinA = Math.min(minHop(a.fromPath), minHop(a.toPath));
+            const hMinB = Math.min(minHop(b.fromPath), minHop(b.toPath));
+            if (hMinA !== hMinB) return hMinA - hMinB;
+          }
+          // Prefer non-redundant __init__ re-exports ahead of redundant ones inside Tier 3.
+          if (pyEdgeTier(a) === 3) {
+            const rA = coveredNonInitTargets.has(a.toPath) ? 1 : 0;
+            const rB = coveredNonInitTargets.has(b.toPath) ? 1 : 0;
+            if (rA !== rB) return rA - rB;
+          }
+          return (
+            a.fromPath.localeCompare(b.fromPath) ||
+            (a.fromStartLine - b.fromStartLine) ||
+            a.toPath.localeCompare(b.toPath) ||
+            (a.toStartLine - b.toStartLine) ||
+            a.symbol.localeCompare(b.symbol)
+          );
+        });
+        edges.push(...pyNonTestEdges);
+
+        // Pass 4b: Python test-file assertion edges (following direct imports and __init__.py re-exports).
+        // Respects options.excludePaths (benchmark oracle exclusion) and alias shadowing.
+        const pyTestMods = [...validPyMods.values()]
+          .filter((m) => PYTHON_TEST_RE.test(m.path))
+          .sort((a, b) => a.path.localeCompare(b.path));
+        for (const tMod of pyTestMods) {
+          if (tMod.assertions.length === 0) continue;
+          for (const imp of tMod.imports) {
+            const resolved = resolvePySymbol(tMod, imp);
+            if (!resolved || !pySeedSet.has(resolved.targetMod.path)) continue;
+            const matchedAssert = tMod.assertions.find((a) =>
+              a.callees.includes(imp.localName) && !(a.shadowedCallees ?? []).includes(imp.localName)
+            );
+            if (!matchedAssert) continue;
+            edges.push({
+              kind: 'assertion',
+              symbol: resolved.symName,
+              fromPath: tMod.path,
+              fromSha256: tMod.sha256,
+              fromStartLine: matchedAssert.line,
+              fromEndLine: matchedAssert.endLine,
+              toPath: resolved.targetMod.path,
+              toSha256: resolved.targetMod.sha256,
+              toStartLine: resolved.startLine,
+              toEndLine: resolved.endLine,
+              snippet: sanitizeDataLine(`${matchedAssert.name}: ${matchedAssert.snippet}`, 110),
+              resolverVersion: SURGICAL_RESOLVER_VERSION,
+              execution: 'unverified'
+            });
+            break;
+          }
+        }
+      }
+    }
   }
 
   const dirtyStatus = readScopedDirtyStatus(workspaceDir, [...dirtyTargetSet]);
@@ -849,7 +1588,8 @@ export function buildSurgicalEditSlice(
       mandatoryLines.push(`DRIFTED ${JSON.stringify(pin.path)} (${pin.sha256.slice(0, 8)}->${liveSha.slice(0, 8)})`);
       const d = diffNotes.get(pin.path);
       if (d) {
-        mandatoryLines.push(`  Diff(data): ${JSON.stringify(d.summary.replace(/\r?\n/g, ' | '))}`);
+        const filtered = d.summary.split(/\r?\n/).filter(projection.allowsStatement).join(' | ');
+        if (filtered) mandatoryLines.push(`  Diff(data): ${JSON.stringify(filtered)}`);
       }
     } else if (pin.classification === 'VERIFIED') {
       mandatoryLines.push(`Current ${JSON.stringify(pin.path)} sha256:${pin.sha256}`);
@@ -936,21 +1676,62 @@ export function buildSurgicalEditSlice(
     !driftedPins.some((p) => p.path === primaryTarget)
   );
   const excerptLines = primaryTarget && primaryIsCurrent
-    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget))
+    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget)).filter(projection.allowsStatement)
     : [];
   const excerptLinePrefix = primaryTarget ? `Excerpt ${JSON.stringify(primaryTarget)}: ` : '';
-  // Preserve concise decisions (Prior notes) ahead of lower-priority filler when not drifted.
+  // Preserve concise active decisions (Prior notes) ahead of lower-priority filler when not drifted.
   const decisionLines = !drifted
-    ? task.decisions.slice(0, 2).filter((d) => d.trim()).map((d) => `Prior notes(data): ${quoteData(d, 110)}`)
+    ? task.decisions.filter((d) => d.trim()).slice(0, 2).map((d) => `Prior notes(data): ${quoteData(d, 110)}`)
     : [];
   for (const dl of decisionLines) {
     optionalLines.push(dl);
   }
   if (sliceMode === 'full') {
-    for (const c of edges.filter((e) => e.kind === 'call').slice(0, 2)) {
-      optionalLines.push(`Caller ${JSON.stringify(c.fromPath)}:${c.fromStartLine} -> ${c.symbol} (${JSON.stringify(c.toPath)})`);
+    const hasPythonEdges = edges.some((e) => PYTHON_RE.test(e.fromPath) || PYTHON_RE.test(e.toPath));
+    const maxCallLines = hasPythonEdges ? 4 : 2;
+    const callEdges = edges.filter((e) => e.kind === 'call');
+    const depEdgesAll = edges.filter((e) => e.kind === 'import' || e.kind === 'reexport');
+    const renderedCalls = hasPythonEdges
+      ? (() => {
+          const seenUnique = new Set<string>();
+          const out: SurgicalEdge[] = [];
+          for (const c of callEdges) {
+            const k = `${c.fromPath}\0${c.toPath}\0${c.symbol}`;
+            if (seenUnique.has(k)) continue;
+            seenUnique.add(k);
+            out.push(c);
+            if (out.length >= maxCallLines) break;
+          }
+          return out;
+        })()
+      : callEdges.slice(0, maxCallLines);
+    const depEdges = hasPythonEdges
+      ? (() => {
+          const coveredPaths = new Set<string>();
+          for (const e of [...renderedCalls, ...depEdgesAll.filter((d) => !(/(?:^|\/)__init__\.py$/i.test(d.fromPath) && d.kind === 'reexport'))]) {
+            coveredPaths.add(e.fromPath);
+            coveredPaths.add(e.toPath);
+          }
+          // Skip redundant package __init__.py re-exports when the target module is already covered,
+          // and deduplicate identical (fromPath, toPath, symbol) entries in rendered lines.
+          const seenUnique = new Set<string>();
+          const out: SurgicalEdge[] = [];
+          for (const d of depEdgesAll) {
+            if (/(?:^|\/)__init__\.py$/i.test(d.fromPath) && d.kind === 'reexport' && coveredPaths.has(d.toPath)) continue;
+            const k = `${d.fromPath}\0${d.toPath}\0${d.symbol}`;
+            if (seenUnique.has(k)) continue;
+            seenUnique.add(k);
+            out.push(d);
+            if (out.length >= 2) break;
+          }
+          return out;
+        })()
+      : depEdgesAll.slice(0, 2);
+    for (const c of renderedCalls) {
+      const fromSym = c.fromSymbol ? ` (${c.fromSymbol})` : '';
+      optionalLines.push(`Caller ${JSON.stringify(c.fromPath)}:${c.fromStartLine}${fromSym} -> ${c.symbol} (${JSON.stringify(c.toPath)})`);
     }
-    for (const d of edges.filter((e) => e.kind === 'import' || e.kind === 'reexport').slice(0, 2)) {
+    for (const d of depEdges) {
       optionalLines.push(`Dep ${JSON.stringify(d.fromPath)}:${d.fromStartLine} -> ${JSON.stringify(d.toPath)}:${d.toStartLine} ${d.symbol}`);
     }
     for (const a of edges.filter((e) => e.kind === 'assertion').slice(0, 1)) {

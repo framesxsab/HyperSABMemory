@@ -483,6 +483,7 @@ export type SurgicalEdgeKind =
 export interface SurgicalEdge {
   kind: SurgicalEdgeKind;
   symbol: string;
+  fromSymbol?: string;
   fromPath: string;
   fromSha256: string;
   fromStartLine: number;

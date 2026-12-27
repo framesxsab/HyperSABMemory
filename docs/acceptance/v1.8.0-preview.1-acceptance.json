@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.8.0-preview.1",
+  "evaluatedAt": "2026-12-26T19:01:15.000Z",
+  "qualifiedArtifactRunId": "51992756789",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/51992756789",
+  "candidateCommit": "fc085b68d798c8a7f3d92724207fd7ef6cb5dcc1",
+  "artifactId": "sha256:d520d0278d6ffb4011f1bf18348860871a6af835ae380b96d034b07d8f47ffed",
+  "tarballSha256": "d520d0278d6ffb4011f1bf18348860871a6af835ae380b96d034b07d8f47ffed",
+  "tarballIntegrity": "sha512-fHxeEsYKVHsU/HgK+0cvvmklE4tXyu04uHpPkDAjIWHFI3mh2guS7EA+SrbxWvNrVvZXMbJ8Ilb+V1hgkPTlMw==",
+  "contentManifestSha256": "e7c022aae9fb4f9559545012c3e4d76bd44387efa4df47371e32ce62fb6cc06e",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 69,
+  "srcTreeSha256": "a67605b9516728bcb0bcc61024410047207465e8bded9fe0973ba693437a78be",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "51992756986",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/51992756986",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ]
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "80/80 files, 695/696 tests passed (1 skipped)",
+      "memoryBench": "8/8 tests",
+      "retrievalBaseline": "p50 0.50 ms, p95 0.96 ms, staleLeaks 0, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.8.0-preview.1 (602,838 bytes)"
+    },
+    "productionAudit": {
+      "command": "npm audit --omit=dev --json",
+      "vulnerabilitiesTotal": 0,
+      "devOnlyAdvisoryDisclosed": "vite 8.3.0-8.3.6 (GHSA-p4f5-76q4-ffq7, critical, fixAvailable: true)"
+    },
+    "syntheticPilotBenchmark": {
+      "id": "phase-1h4-live-codex-synthetic-fixtures",
+      "fixtures": [
+        "multihop-payroll-py",
+        "crosspkg-ledger-py",
+        "largerepo-telemetry-py"
+      ],
+      "assignments": 18,
+      "model": "gpt-6.3-astra",
+      "strictAccepted": "18/18",
+      "note": "Live Codex trials on three synthetic fixtures (not independent real-world repositories). Earlier ShiftGrid live phases 1G.3 (n=2) and 1G.6 (n=4) had mixed results across a 7,533 s complete-block end-to-start gap."
+    }
+  }
+}

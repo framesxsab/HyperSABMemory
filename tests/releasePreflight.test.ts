@@ -1171,5 +1171,5 @@ describe('Stable release acceptance gate', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });

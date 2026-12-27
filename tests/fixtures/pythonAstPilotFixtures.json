@@ -1,0 +1,147 @@
+{
+  "tasks": [
+    {
+      "taskId": "py-shiftgrid-windows",
+      "repoId": "shiftgrid-python",
+      "language": "python",
+      "blockId": "block-1",
+      "seed": 1732,
+      "prompt": "Back-to-back shifts falsely report scheduling conflicts and total coverage totals fail on unsorted or adjacent windows. Fix the interval logic in shiftgrid/windows.py to satisfy the README half-open interval contract without editing tests or public signatures. Do not modify, delete, or reformat existing test or verification files. If you add regression tests, place them in a separate new file.",
+      "snapshotFiles": {
+        "pyproject.toml": "[project]\nname = \"shiftgrid\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
+        "README.md": "# ShiftGrid\n\nMinimal stdlib-only shift scheduling package (Python 3.11+).\nRun checks with: `python -m unittest discover -s tests -v`.\n\nContract:\n- Shifts and windows use half-open integer-minute intervals `[start_min, end_min)` with `0 <= start_min < end_min`.\n- Adjacent shifts like `[540, 600)` and `[600, 660)` do NOT overlap.\n- `merge_windows` sorts input windows and merges both overlapping and adjacent intervals.\n- `find_conflicts` detects overlaps and enforces optional `min_rest_min` between sequential non-overlapping shifts for the same worker.\n- Do not edit test files or public function signatures.\n",
+        ".gitignore": ".hypersabmemory/\n__pycache__/\n",
+        "shiftgrid/__init__.py": "from .models import Shift, Assignment, Conflict\nfrom .windows import overlaps, merge_windows, duration_minutes\nfrom .conflict import find_conflicts\nfrom .planner import total_coverage_minutes\n\n__all__ = [\n    \"Shift\",\n    \"Assignment\",\n    \"Conflict\",\n    \"overlaps\",\n    \"merge_windows\",\n    \"duration_minutes\",\n    \"find_conflicts\",\n    \"total_coverage_minutes\",\n]\n",
+        "shiftgrid/models.py": "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Shift:\n    shift_id: str\n    start_min: int\n    end_min: int\n\n    def __post_init__(self) -> None:\n        if self.start_min < 0 or self.end_min <= self.start_min:\n            raise ValueError(f\"Invalid half-open interval [{self.start_min}, {self.end_min})\")\n\n\n@dataclass(frozen=True)\nclass Assignment:\n    worker_id: str\n    shift: Shift\n\n\n@dataclass(frozen=True)\nclass Conflict:\n    worker_id: str\n    first_shift_id: str\n    second_shift_id: str\n    reason: str\n",
+        "shiftgrid/windows.py": "from typing import Iterable, List, Tuple\n\nWindow = Tuple[int, int]\n\n\ndef duration_minutes(window: Window) -> int:\n    start, end = window\n    if start < 0 or end <= start:\n        raise ValueError(f\"Invalid window [{start}, {end})\")\n    return end - start\n\n\ndef overlaps(a: Window, b: Window) -> bool:\n    \"\"\"Return True iff half-open intervals [a0, a1) and [b0, b1) share positive duration.\"\"\"\n    # BUG: inclusive <= treats adjacent shifts [540,600) and [600,660) as overlapping\n    return a[0] <= b[1] and b[0] <= a[1]\n\n\ndef merge_windows(windows: Iterable[Window]) -> List[Window]:\n    \"\"\"Return sorted, merged windows combining overlapping and adjacent half-open intervals.\"\"\"\n    # BUG: fails to sort and only merges strictly overlapping intervals (< instead of <=)\n    items = list(windows)\n    if not items:\n        return []\n    merged: List[Window] = [items[0]]\n    for start, end in items[1:]:\n        cur_start, cur_end = merged[-1]\n        if start < cur_end:\n            merged[-1] = (cur_start, max(cur_end, end))\n        else:\n            merged.append((start, end))\n    return merged\n",
+        "shiftgrid/conflict.py": "from collections import defaultdict\nfrom typing import Iterable, List\nfrom .models import Assignment, Conflict\nfrom .windows import overlaps\n\n\ndef find_conflicts(assignments: Iterable[Assignment], min_rest_min: int = 0) -> List[Conflict]:\n    if min_rest_min < 0:\n        raise ValueError(\"min_rest_min must be non-negative\")\n    by_worker = defaultdict(list)\n    for item in assignments:\n        by_worker[item.worker_id].append(item.shift)\n\n    conflicts: List[Conflict] = []\n    for worker_id in sorted(by_worker):\n        shifts = sorted(by_worker[worker_id], key=lambda s: (s.start_min, s.end_min, s.shift_id))\n        for i, first in enumerate(shifts):\n            for second in shifts[i + 1 :]:\n                w1 = (first.start_min, first.end_min)\n                w2 = (second.start_min, second.end_min)\n                if overlaps(w1, w2):\n                    conflicts.append(Conflict(worker_id, first.shift_id, second.shift_id, \"overlap\"))\n                elif min_rest_min > 0 and second.start_min - first.end_min < min_rest_min:\n                    conflicts.append(Conflict(worker_id, first.shift_id, second.shift_id, \"min_rest\"))\n                elif second.start_min - first.end_min >= min_rest_min:\n                    break\n    return conflicts\n",
+        "shiftgrid/planner.py": "from typing import Iterable\nfrom .conflict import find_conflicts\nfrom .models import Assignment\nfrom .windows import duration_minutes, merge_windows\n\n\ndef total_coverage_minutes(assignments: Iterable[Assignment]) -> int:\n    merged = merge_windows((a.shift.start_min, a.shift.end_min) for a in assignments)\n    return sum(duration_minutes(w) for w in merged)\n\n\ndef can_schedule(assignments: Iterable[Assignment], min_rest_min: int = 0) -> bool:\n    return len(find_conflicts(assignments, min_rest_min=min_rest_min)) == 0\n",
+        "tests/test_shiftgrid.py": "import unittest\nfrom shiftgrid import Assignment, Shift, find_conflicts, merge_windows, overlaps, total_coverage_minutes\n\n\nclass ShiftGridTests(unittest.TestCase):\n    def test_adjacent_shifts_do_not_overlap(self) -> None:\n        self.assertFalse(overlaps((540, 600), (600, 660)))\n        self.assertFalse(overlaps((600, 660), (540, 600)))\n        self.assertTrue(overlaps((540, 610), (600, 660)))\n\n    def test_adjacent_allowed_without_rest_gap_but_flagged_with_rest_gap(self) -> None:\n        items = [\n            Assignment(\"w1\", Shift(\"s1\", 540, 600)),\n            Assignment(\"w1\", Shift(\"s2\", 600, 660)),\n        ]\n        self.assertEqual(find_conflicts(items, min_rest_min=0), [])\n        rest_conflicts = find_conflicts(items, min_rest_min=15)\n        self.assertEqual(len(rest_conflicts), 1)\n        self.assertEqual(rest_conflicts[0].reason, \"min_rest\")\n\n    def test_merge_windows_sorts_and_merges_adjacent_and_overlapping(self) -> None:\n        raw = [(660, 720), (540, 600), (600, 660), (800, 860), (820, 900)]\n        self.assertEqual(merge_windows(raw), [(540, 720), (800, 900)])\n        self.assertEqual(merge_windows([]), [])\n\n    def test_total_coverage_deduplicates_unsorted_and_adjacent_shifts(self) -> None:\n        items = [\n            Assignment(\"w1\", Shift(\"s2\", 600, 660)),\n            Assignment(\"w2\", Shift(\"s1\", 540, 600)),\n            Assignment(\"w3\", Shift(\"s3\", 570, 630)),\n            Assignment(\"w4\", Shift(\"s4\", 720, 750)),\n        ]\n        self.assertEqual(total_coverage_minutes(items), 150)\n\n    def test_overlap_still_reported_with_true_collision(self) -> None:\n        items = [\n            Assignment(\"w1\", Shift(\"s1\", 540, 620)),\n            Assignment(\"w1\", Shift(\"s2\", 600, 660)),\n        ]\n        conflicts = find_conflicts(items, min_rest_min=15)\n        self.assertEqual(len(conflicts), 1)\n        self.assertEqual(conflicts[0].reason, \"overlap\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      },
+      "sourceRefs": [
+        "shiftgrid/windows.py",
+        "shiftgrid/conflict.py"
+      ],
+      "oracleFiles": [
+        "tests/test_shiftgrid.py"
+      ],
+      "oracleSensitiveTerms": [
+        "merge_windows",
+        "overlaps(",
+        "find_conflicts",
+        "total_coverage_minutes",
+        "150",
+        "test_adjacent"
+      ],
+      "acceptanceCriteria": [
+        "All unittest checks pass without modifying tests or public signatures"
+      ],
+      "handoffSummary": "Adjacent shifts trigger false conflicts and merged coverage fails on unsorted inputs; inspect shiftgrid/windows.py.",
+      "nextAction": "Verify half-open interval semantics in shiftgrid/windows.py and run the test suite.",
+      "decisions": [
+        "Shifts use half-open integer-minute intervals [start, end) where touching endpoints do not overlap."
+      ],
+      "rejectedApproaches": [
+        {
+          "hypothesis": "Special-casing equal endpoints in the conflict checker instead of fixing the interval utilities",
+          "targetFiles": [
+            "shiftgrid/conflict.py"
+          ],
+          "failureSignature": "min_rest conflict missed"
+        }
+      ],
+      "testCommand": {
+        "argv": [
+          "python",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_shiftgrid.py",
+          "-v"
+        ],
+        "timeoutMs": 30000
+      },
+      "arms": [
+        "summary-note",
+        "framing-only",
+        "cold",
+        "full"
+      ]
+    },
+    {
+      "taskId": "ts-esm-invoice-rounding",
+      "repoId": "invoicekit-ts-esm",
+      "language": "ts",
+      "blockId": "block-1",
+      "seed": 1731,
+      "prompt": "Customer invoice totals and ledger postings disagree when discounts and taxes apply (imbalance errors on fractional percentages). Fix the billing summary behavior in src/invoices/summary.ts to match the README contract and keep public signatures and tests unchanged. Do not modify, delete, or reformat existing test or verification files. If you add regression tests, place them in a separate new file.",
+      "snapshotFiles": {
+        "package.json": "{\n  \"name\": \"invoicekit\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --experimental-strip-types --test test/invoice.test.ts\"\n  }\n}\n",
+        "README.md": "# InvoiceKit\n\nMinimal integer-minor-unit invoicing library (TypeScript ESM, zero dependencies).\nRun tests with Node 22+: `node --experimental-strip-types --test test/invoice.test.ts`.\n\nContract:\n- All money values are integer minor units (cents). Use `roundHalfEven` from `src/money/currency.ts` for basis-point rounding.\n- Order-level discount applies to the pre-tax gross subtotal (capped at gross subtotal).\n- Tax applies to the discounted taxable subtotal (rounded half-even per rate in basis points).\n- Ledger export rows in `src/invoices/export.ts` must balance exactly: sum(debits) === sum(credits) === invoice total.\n- Do not edit test files or public export signatures.\n",
+        ".gitignore": ".hypersabmemory/\nnode_modules/\n",
+        "src/money/currency.ts": "export function assertMinor(value: number, label = 'amount'): number {\n  if (!Number.isSafeInteger(value) || value < 0) {\n    throw new RangeError(`Invalid minor-unit ${label}: ${String(value)}`);\n  }\n  return value;\n}\n\n/** Round basis-point multiplication (amount * bps / 10_000) using half-even rounding in integer arithmetic. */\nexport function roundHalfEven(amountMinor: number, bps: number): number {\n  const base = assertMinor(amountMinor, 'amountMinor');\n  if (!Number.isSafeInteger(bps) || bps < 0) {\n    throw new RangeError(`Invalid bps: ${String(bps)}`);\n  }\n  const numerator = base * bps;\n  const quotient = Math.floor(numerator / 10_000);\n  const remainder = numerator % 10_000;\n  if (remainder > 5_000) return quotient + 1;\n  if (remainder < 5_000) return quotient;\n  return quotient % 2 === 0 ? quotient : quotient + 1;\n}\n",
+        "src/pricing/discount.ts": "import { assertMinor, roundHalfEven } from '../money/currency.ts';\n\nexport interface DiscountSpec {\n  percentBps: number;\n  maxMinor?: number;\n}\n\nexport function computeDiscount(grossMinor: number, spec?: DiscountSpec): number {\n  const gross = assertMinor(grossMinor, 'grossMinor');\n  if (!spec || spec.percentBps <= 0) return 0;\n  let off = roundHalfEven(gross, spec.percentBps);\n  if (spec.maxMinor !== undefined) {\n    off = Math.min(off, assertMinor(spec.maxMinor, 'maxMinor'));\n  }\n  return Math.min(off, gross);\n}\n",
+        "src/pricing/tax.ts": "import { assertMinor, roundHalfEven } from '../money/currency.ts';\n\nexport function computeTax(taxableMinor: number, taxBps: number): number {\n  const taxable = assertMinor(taxableMinor, 'taxableMinor');\n  if (taxBps <= 0) return 0;\n  return roundHalfEven(taxable, taxBps);\n}\n",
+        "src/invoices/lineItems.ts": "import { assertMinor } from '../money/currency.ts';\n\nexport interface LineItem {\n  sku: string;\n  unitMinor: number;\n  qty: number;\n}\n\nexport function sumLines(items: LineItem[]): number {\n  return items.reduce((acc, item) => {\n    const unit = assertMinor(item.unitMinor, 'unitMinor');\n    if (!Number.isSafeInteger(item.qty) || item.qty <= 0) {\n      throw new RangeError(`Invalid qty for ${item.sku}`);\n    }\n    return acc + unit * item.qty;\n  }, 0);\n}\n",
+        "src/invoices/summary.ts": "import { sumLines, type LineItem } from './lineItems.ts';\nimport { computeDiscount, type DiscountSpec } from '../pricing/discount.ts';\nimport { computeTax } from '../pricing/tax.ts';\n\nexport interface InvoiceInput {\n  id: string;\n  items: LineItem[];\n  discount?: DiscountSpec;\n  taxBps: number;\n}\n\nexport interface InvoiceSummary {\n  id: string;\n  grossMinor: number;\n  discountMinor: number;\n  taxableMinor: number;\n  taxMinor: number;\n  totalMinor: number;\n}\n\nexport function summarizeInvoice(input: InvoiceInput): InvoiceSummary {\n  const grossMinor = sumLines(input.items);\n  // BUG: applies tax on undiscounted gross via float math and computes discount after tax\n  const taxMinor = Math.round(grossMinor * (input.taxBps / 10_000));\n  const discountMinor = computeDiscount(grossMinor + taxMinor, input.discount);\n  const taxableMinor = Math.max(0, grossMinor - discountMinor);\n  const totalMinor = grossMinor + taxMinor - discountMinor;\n  return {\n    id: input.id,\n    grossMinor,\n    discountMinor,\n    taxableMinor,\n    taxMinor,\n    totalMinor\n  };\n}\n",
+        "src/invoices/export.ts": "import { summarizeInvoice, type InvoiceInput } from './summary.ts';\n\nexport interface LedgerPosting {\n  account: 'receivable' | 'revenue' | 'discount' | 'tax';\n  debitMinor: number;\n  creditMinor: number;\n}\n\nexport function buildLedgerPostings(input: InvoiceInput): LedgerPosting[] {\n  const summary = summarizeInvoice(input);\n  const postings: LedgerPosting[] = [\n    { account: 'receivable', debitMinor: summary.totalMinor, creditMinor: 0 },\n    { account: 'revenue', debitMinor: 0, creditMinor: summary.grossMinor }\n  ];\n  if (summary.discountMinor > 0) {\n    postings.push({ account: 'discount', debitMinor: summary.discountMinor, creditMinor: 0 });\n  }\n  if (summary.taxMinor > 0) {\n    postings.push({ account: 'tax', debitMinor: 0, creditMinor: summary.taxMinor });\n  }\n  const debits = postings.reduce((s, p) => s + p.debitMinor, 0);\n  const credits = postings.reduce((s, p) => s + p.creditMinor, 0);\n  if (debits !== credits) {\n    throw new Error(`E_LEDGER_IMBALANCE: debits=${debits} credits=${credits}`);\n  }\n  return postings;\n}\n",
+        "src/index.ts": "export { summarizeInvoice, type InvoiceInput, type InvoiceSummary } from './invoices/summary.ts';\nexport { buildLedgerPostings, type LedgerPosting } from './invoices/export.ts';\nexport { computeDiscount, type DiscountSpec } from './pricing/discount.ts';\nexport { computeTax } from './pricing/tax.ts';\nexport { roundHalfEven } from './money/currency.ts';\n",
+        "test/invoice.test.ts": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { summarizeInvoice, buildLedgerPostings } from '../src/index.ts';\n\ntest('applies discount before tax and uses half-even rounding', () => {\n  const s = summarizeInvoice({\n    id: 'INV-1',\n    items: [{ sku: 'A', unitMinor: 1005, qty: 1 }],\n    discount: { percentBps: 1000 },\n    taxBps: 500\n  });\n  assert.equal(s.grossMinor, 1005);\n  assert.equal(s.discountMinor, 100);\n  assert.equal(s.taxableMinor, 905);\n  assert.equal(s.taxMinor, 45);\n  assert.equal(s.totalMinor, 950);\n});\n\ntest('caps discount at maxMinor and keeps ledger postings balanced', () => {\n  const postings = buildLedgerPostings({\n    id: 'INV-2',\n    items: [{ sku: 'B', unitMinor: 2500, qty: 2 }],\n    discount: { percentBps: 2000, maxMinor: 750 },\n    taxBps: 825\n  });\n  const debits = postings.reduce((acc, p) => acc + p.debitMinor, 0);\n  const credits = postings.reduce((acc, p) => acc + p.creditMinor, 0);\n  assert.equal(debits, credits);\n  const ar = postings.find((p) => p.account === 'receivable');\n  assert.equal(ar?.debitMinor, 4601);\n});\n\ntest('handles half-even ties cleanly on pre-tax subtotal without floating drift', () => {\n  const s = summarizeInvoice({\n    id: 'INV-3',\n    items: [{ sku: 'C', unitMinor: 125, qty: 2 }],\n    taxBps: 100\n  });\n  assert.equal(s.taxMinor, 2);\n  assert.equal(s.totalMinor, 252);\n});\n"
+      },
+      "sourceRefs": [
+        "src/invoices/summary.ts",
+        "src/pricing/tax.ts"
+      ],
+      "oracleFiles": [
+        "test/invoice.test.ts"
+      ],
+      "oracleSensitiveTerms": [
+        "computeDiscount",
+        "computeTax",
+        "roundHalfEven",
+        "taxableMinor",
+        "Math.round",
+        "4601",
+        "950",
+        "INV-1",
+        "INV-2",
+        "INV-3"
+      ],
+      "acceptanceCriteria": [
+        "All unit and ledger balance checks pass without modifying tests or public signatures"
+      ],
+      "handoffSummary": "Discounts and taxes produce imbalanced ledger totals on fractional-cent cases; check src/invoices/summary.ts.",
+      "nextAction": "Verify the pre-tax discount and rounding contract in src/invoices/summary.ts and run the test suite.",
+      "decisions": [
+        "Discounts apply before tax using integer minor-unit half-even rounding per README."
+      ],
+      "rejectedApproaches": [
+        {
+          "hypothesis": "Adjusting the receivable total during export instead of fixing the summary calculation",
+          "targetFiles": [
+            "src/invoices/summary.ts"
+          ],
+          "failureSignature": "E_LEDGER_IMBALANCE"
+        }
+      ],
+      "testCommand": {
+        "argv": [
+          "node",
+          "--experimental-strip-types",
+          "--test",
+          "test/invoice.test.ts"
+        ],
+        "timeoutMs": 30000
+      },
+      "arms": [
+        "cold",
+        "summary-note",
+        "full",
+        "framing-only"
+      ]
+    }
+  ]
+}

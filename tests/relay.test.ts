@@ -10,6 +10,8 @@ import { executeTaskTool } from '../src/mcp/taskTools.js';
 import { DashboardServer } from '../src/server/dashboardServer.js';
 import { gzipSync } from 'node:zlib';
 import { receipt } from '../src/harness/relay.js';
+import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
+import { projectTask } from '../src/harness/taskProjection.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -245,4 +247,296 @@ it('suppresses both newly sensitive content and a pre-guard secret snapshot on r
   const restored = restoreTaskContext(root,t);
   expect(restored.sources[0].diff).toBeUndefined();
   expect(JSON.stringify(restored)).not.toContain(value);
+});
+
+it('keeps superseded decisions and current-but-retired pins out of every active view while preserving labeled history', () => {
+  const { root, save, ledger, input } = fixture();
+  save('retired.md', 'Decision: Use policy\nRationale: obsolete\n');
+  save('active.ts', 'export const keep = true;\n');
+  const task = ledger.checkpoint({
+    ...input,
+    decisions: ['Use policy', 'Keep current'],
+    sourcePaths: ['policy.ts', 'active.ts'],
+    evidencePaths: ['retired.md'],
+    supersededPaths: ['policy.ts', 'retired.md'],
+    supersededDecisions: ['Use policy']
+  });
+  const before = readFileSync(join(root, '.hypersabmemory/tasks.json'));
+  const c = restoreTaskContext(root, task);
+  expect(c.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: 'Use policy', classification: 'SUPERSEDED' }),
+    expect.objectContaining({ decision: 'Keep current', classification: 'VERIFIED' })
+  ]));
+  expect(c.sources[0].classification).toBe('SUPERSEDED');
+  expect(c.decisionEvidence).toEqual([]);
+  expect(c.capsule).not.toContain('Use policy');
+  expect(c.capsule).toContain('Keep current');
+
+  const tool = (opts: object) => executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...opts })!;
+  for (const opts of [
+    {},
+    { compact: true },
+    { brief: true },
+    { brief: true, includePaths: ['active.ts'] },
+    { adaptive: true },
+    { adaptive: true, selection: 'lightweight' },
+    { surgical: true },
+    { surgical: true, sliceMode: 'framing-only' }
+  ]) {
+    const response = tool(opts);
+    expect(response.isError).not.toBe(true);
+    const visible = JSON.stringify(response.content);
+    const structured = JSON.stringify(response.structuredContent);
+    expect(visible).toContain('Keep current');
+    expect(visible).not.toContain('Use policy');
+    expect(structured).not.toContain('Use policy');
+    if (!('surgical' in opts) && !('includePaths' in opts)) {
+      const metaPins = (response._meta?.decisionPins ?? []) as Array<{ decision: string; classification: string }>;
+      expect(metaPins).toEqual(expect.arrayContaining([
+        expect.objectContaining({ decision: 'Use policy', classification: 'SUPERSEDED' })
+      ]));
+    }
+  }
+
+  const query = executeTaskTool(root, ledger, 'hypersabmemory_task_grounded_query', {
+    taskId: task.id,
+    query: 'Does `retired.md` contain `Use policy`?'
+  })!;
+  expect(query.structuredContent.canAssert).toBe(false);
+
+  const cli = (...args: string[]) => execFileSync(process.execPath, [resolve('dist/cli/index.js'), ...args], { cwd: root, encoding: 'utf8' });
+  expect(cli('task', 'show', task.id)).not.toMatch(/^\s*Decisions:.*Use policy/m);
+  const showJson = JSON.parse(cli('task', 'show', task.id, '--json'));
+  expect(showJson.task.decisions).toEqual(['Keep current']);
+  expect(showJson.context.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: 'Use policy', classification: 'SUPERSEDED' })
+  ]));
+  const handoff = cli('handoff', '--surgical', '--task', task.id);
+  expect(handoff).toContain('Keep current');
+  expect(handoff).not.toContain('Use policy');
+  expect(readFileSync(join(root, '.hypersabmemory/tasks.json'))).toEqual(before);
+  expect(ledger.get(task.id).decisions).toEqual(['Use policy', 'Keep current']);
+}, 30000);
+
+it('rejects a superseded decision even when both supporting files are current', () => {
+  const { root, save, ledger, input } = fixture();
+  save('decision.md', 'Decision: Use policy\n');
+  save('constraint.md', 'Decision-Source: decision.md\nConstraint: Keep the original policy.\n');
+  const task = ledger.checkpoint({
+    ...input,
+    sourcePaths: ['decision.md', 'constraint.md'],
+    decisions: ['Use policy', 'Keep current'],
+    supersededDecisions: ['Use policy']
+  });
+  const answer = executeTaskTool(root, ledger, 'hypersabmemory_task_grounded_query', {
+    taskId: task.id,
+    query: 'What constraint in `constraint.md` is recorded for the decision in `decision.md`?'
+  })!;
+  expect(answer.structuredContent).toMatchObject({ canAssert: false, status: 'INSUFFICIENT_EVIDENCE' });
+  const restored = restoreTaskContext(root, task);
+  expect(restored.decisionEvidence).toEqual([]);
+  expect(restored.decisionPins[0].classification).toBe('SUPERSEDED');
+  expect(restored.estimatedTokens).toBeLessThanOrEqual(600);
+  const read = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: task.id, adaptive: true })!;
+  expect(read.structuredContent.decisions).toEqual(['Keep current']);
+  save('constraint.md', 'changed');
+  expect(restoreTaskContext(root, task).sources[1].classification).toBe('DRIFTED');
+});
+
+it('does not reintroduce a retired decision through linked memories or numbered source excerpts', () => {
+  const { root, save, ledger, input } = fixture();
+  const prior = 'Use SQLite for task coordination.';
+  save('Architecture.md', 'Decision: ' + prior + '\nRationale: Preserve atomic task transitions.\n');
+  const memory = new TemporalMemoryEngine(root);
+  memory.remember('decision', prior, [], { artifacts: ['Architecture.md'] });
+  const task = ledger.checkpoint({
+    ...input,
+    sourcePaths: ['Architecture.md'],
+    decisions: [prior, 'Keep current'],
+    supersededDecisions: [prior],
+    nextAction: 'Review Architecture.md:1'
+  });
+  const projection = projectTask(task);
+  expect(projection.allowsStatement(`1| Decision: ${prior}`)).toBe(false);
+  expect(projection.allowsStatement(`L2: ${prior}`)).toBe(false);
+  expect(projection.allowsStatement(`1| Keep current`)).toBe(true);
+
+  const restored = restoreTaskContext(root, task);
+  expect(restored.capsule).not.toContain(prior);
+
+  for (const opts of [{}, { compact: true }, { brief: true }, { adaptive: true }, { surgical: true }]) {
+    const view = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...opts })!;
+    expect(view.isError).not.toBe(true);
+    expect(JSON.stringify(view.content)).not.toContain(prior);
+    expect(JSON.stringify(view.structuredContent)).not.toContain(prior);
+  }
+  const answer = executeTaskTool(root, ledger, 'hypersabmemory_task_grounded_query', {
+    taskId: task.id,
+    query: 'What decision was recorded for task coordination?'
+  })!;
+  expect(answer.structuredContent.canAssert).toBe(false);
+  expect(JSON.stringify(answer.content)).not.toContain(prior);
+  expect(memory.getActive().some((r) => r.content === prior)).toBe(true);
+});
+
+it('filters superseded decisions before slicing surgical Prior notes and handles all-superseded clearing', () => {
+  const { root, save, ledger, input } = fixture();
+  save('active.ts', 'export const ok = 1;\n');
+  const t1 = ledger.checkpoint({
+    ...input,
+    sourcePaths: ['active.ts'],
+    decisions: ['Old one', 'Old two', 'Third active'],
+    supersededDecisions: ['Old one', 'Old two']
+  });
+  const surgical = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: t1.id, surgical: true })!;
+  expect(JSON.stringify(surgical.content)).toContain('Third active');
+  expect(JSON.stringify(surgical.content)).not.toContain('Old one');
+  expect(JSON.stringify(surgical.content)).not.toContain('Old two');
+
+  const t2 = ledger.checkpoint({
+    ...input,
+    expectedRevision: t1.revision,
+    leaseGeneration: t1.leaseGeneration,
+    decisions: ['Only old'],
+    supersededDecisions: ['Only old']
+  });
+  const briefAllRetired = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: t2.id, brief: true })!;
+  expect(briefAllRetired.structuredContent.decisions).toBeUndefined();
+  expect(briefAllRetired.structuredContent.decisionsStatus).toBeUndefined();
+  const adaptiveAllRetired = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: t2.id, adaptive: true })!;
+  expect(adaptiveAllRetired.structuredContent.decisions).toBeUndefined();
+
+  const t3 = ledger.checkpoint({
+    ...input,
+    expectedRevision: t2.revision,
+    leaseGeneration: t2.leaseGeneration,
+    supersededDecisions: []
+  });
+  const briefCleared = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: t3.id, brief: true })!;
+  expect(briefCleared.structuredContent.decisions).toEqual(['Only old']);
+});
+
+it('suppresses exact superseded statements inside active Rationale, surgical excerpts, and linked memory rationale/guidance while preserving active evidence', () => {
+  const { root, save, ledger, input } = fixture();
+  const retired = 'Use SQLite for task coordination.';
+  const active = 'Keep JSON task ledger';
+  const activeMem = 'Validate lease generation before checkpoints.';
+  save(
+    'Architecture.md',
+    `Decision: ${active}\nRationale: Replaced ${retired} because locks differed.\n`
+  );
+  save(
+    'policy.md',
+    `Decision: ${active}\nRationale: ${retired}\n`
+  );
+  save('notes.md', 'Decision: Separate clean note\nRationale: Verified clean rationale.\n');
+  const memory = new TemporalMemoryEngine(root);
+  memory.remember('decision', activeMem, [], {
+    artifacts: ['Architecture.md'],
+    intent: `Supersedes ${retired}`,
+    errorsAndFixes: `Do not revert to ${retired}`
+  });
+  const t = ledger.createAndClaim({
+    goal: 'Validate lease generation before checkpoints',
+    agentId: 'A',
+    acceptanceCriteria: ['ties pass'],
+    sourceRefs: ['Architecture.md', 'notes.md'],
+    decisions: [retired, active, 'Separate clean note']
+  });
+  const task = ledger.checkpoint({
+    taskId: t.id,
+    agentId: 'A',
+    expectedRevision: t.revision,
+    leaseGeneration: t.leaseGeneration,
+    supersededDecisions: [retired],
+    nextAction: 'Check Architecture.md:1'
+  });
+
+  // 1. restoreTaskContext preserves active decisionEvidence without leaking rationale & keeps labeled SUPERSEDED history.
+  const restored = restoreTaskContext(root, task);
+  const activeEv = restored.decisionEvidence.find((e) => e.decision === active);
+  expect(activeEv).toBeDefined();
+  expect(activeEv?.rationale).toBeUndefined();
+  const cleanEv = restored.decisionEvidence.find((e) => e.decision === 'Separate clean note');
+  expect(cleanEv?.rationale?.text).toBe('Verified clean rationale.');
+  expect(restored.capsule).toContain(active);
+  expect(restored.capsule).not.toContain(retired);
+  expect(restored.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+  ]));
+
+  // 2. All MCP task_context modes exclude the superseded text while preserving active evidence & labeled _meta history.
+  const call = (opts: object) => executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...opts })!;
+  for (const opts of [
+    {},
+    { compact: true },
+    { brief: true },
+    { brief: true, includePaths: ['Architecture.md'] },
+    { adaptive: true },
+    { adaptive: true, selection: 'lightweight' },
+    { surgical: true },
+    { surgical: true, sliceMode: 'framing-only' }
+  ]) {
+    const view = call(opts);
+    expect(view.isError).not.toBe(true);
+    const contentText = JSON.stringify(view.content);
+    const structuredText = JSON.stringify(view.structuredContent);
+    expect(contentText).toContain(active);
+    expect(contentText).not.toContain(retired);
+    expect(structuredText).not.toContain(retired);
+    if (!('surgical' in opts) && !('includePaths' in opts)) {
+      const metaPins = (view._meta?.decisionPins ?? []) as Array<{ decision: string; classification: string }>;
+      expect(metaPins).toEqual(expect.arrayContaining([
+        expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+      ]));
+    }
+  }
+
+  // 3. brief retains the legitimate active memory statement while stripping leaking rationale/guidance fields.
+  const brief = call({ brief: true });
+  const briefMemories = (brief.structuredContent.memories ?? []) as Array<{ statement: string; rationale?: string; guidance?: string }>;
+  const keptMem = briefMemories.find((m) => m.statement === activeMem);
+  expect(keptMem).toBeDefined();
+  expect(keptMem?.rationale).toBeUndefined();
+  expect(keptMem?.guidance).toBeUndefined();
+
+  // 4. task_grounded_query excludes the retired rationale while keeping original store untouched.
+  const q = executeTaskTool(root, ledger, 'hypersabmemory_task_grounded_query', {
+    taskId: task.id,
+    query: 'What decision rationale was recorded in Architecture.md?'
+  })!;
+  expect(JSON.stringify(q.content)).not.toContain(retired);
+  expect(JSON.stringify(q.structuredContent)).not.toContain(retired);
+
+  // 5. CLI task show / handoff --surgical exclude retired text from active views while preserving labeled SUPERSEDED history.
+  const cli = (...args: string[]) => execFileSync(process.execPath, [resolve('dist/cli/index.js'), ...args], { cwd: root, encoding: 'utf8' });
+  const showText = cli('task', 'show', task.id);
+  expect(showText).not.toMatch(/^\s*Decisions:.*Use SQLite for task coordination\./m);
+  expect(showText).toContain(`SUPERSEDED · decision pins for ${retired}`);
+  const showJson = JSON.parse(cli('task', 'show', task.id, '--json'));
+  expect(showJson.context.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+  ]));
+  const handoff = cli('handoff', '--surgical', '--task', task.id);
+  expect(handoff).toContain(active);
+  expect(handoff).not.toContain(retired);
+
+  // 6. Original ledger & memory store remain completely intact.
+  const rawMem = memory.getActive().find((r) => r.content === activeMem);
+  expect(rawMem?.intent).toBe(`Supersedes ${retired}`);
+  expect(rawMem?.errorsAndFixes).toBe(`Do not revert to ${retired}`);
+}, 30000);
+
+it('uses deterministic word-boundary matching without semantic inference', () => {
+  const { ledger, input } = fixture();
+  const task = ledger.checkpoint({
+    ...input,
+    decisions: ['v1', 'Keep v10'],
+    supersededDecisions: ['v1']
+  });
+  const projection = projectTask(task);
+  expect(projection.allowsStatement('Rationale: v1')).toBe(false);
+  expect(projection.allowsStatement('1| Rationale: Use v1.')).toBe(false);
+  expect(projection.allowsStatement('Rationale: Keep v10')).toBe(true);
+  expect(projection.allowsStatement('Rationale: Migrate to v1beta')).toBe(true);
 });

@@ -1,3 +1,4 @@
+import { projectTask } from '../harness/taskProjection.js';
 import * as fs from 'node:fs';
 import { adaptiveTaskContext } from '../harness/adaptiveTaskContext.js';
 import * as path from 'node:path';
@@ -63,6 +64,13 @@ function crossFileAnswer(workspaceDir: string, task: TaskRecord, sources: TaskSo
   const stale = inspected.filter(item => item.status !== 'current').map(({ content: _content, ...item }) => item);
   if (stale.length) return empty('STALE_EVIDENCE', 'A supporting source is changed, missing or unavailable.', { staleSources: stale });
   const verified = findDecisionClaims(workspaceDir, refs, 'decision rationale constraint');
+  const proj = projectTask(task);
+  if (verified?.claims.some(c =>
+    (c.type === 'recorded_decision' && !proj.allowsDecision(c.value)) ||
+    (c.type !== 'recorded_decision' && !proj.allowsStatement(c.value))
+  )) {
+    return empty('INSUFFICIENT_EVIDENCE', 'Decision superseded for this task.');
+  }
   if (!verified) {
     const changed = inspectTaskSourceContents(workspaceDir, refs).filter(item => item.status !== 'current').map(({ content: _content, ...item }) => item);
     return changed.length ? empty('STALE_EVIDENCE', 'A supporting source changed during verification.', { staleSources: changed }) : empty('INSUFFICIENT_EVIDENCE', 'The required single decision and explicit source-linked constraint were not established.');
@@ -465,6 +473,9 @@ function taskAnswerBundle(
   modeOrCompact: boolean | TaskContextMode = false,
   briefOptions?: BriefTaskContextOptions
 ) {
+  const originalTask = task;
+  const projection = projectTask(originalTask);
+  task = projection.active;
   const mode: TaskContextMode = typeof modeOrCompact === 'string'
     ? modeOrCompact
     : (modeOrCompact ? 'compact' : 'full');
@@ -473,7 +484,7 @@ function taskAnswerBundle(
   const seen = new Set<string>();
   const links: Array<{ decision: string; constraint: string; attribution: 'source_recorded'; taskDecisionMatch: 'exact_text_unverified'; answer: string; sources: Array<{ path: string; sha256: string; line: number; excerpt: string }> }> = [];
   const discovered: Array<{ source: TaskSource; decisionPath: string; constraint: string }> = [];
-  const context = restoreTaskContext(workspaceDir, task, task.decisions.length ? inspected => {
+  const context = restoreTaskContext(workspaceDir, originalTask, task.decisions.length ? inspected => {
     const source = { path: inspected.path, sha256: inspected.sha256 };
     const key = sourceKey(source.path);
     if (seen.has(key) || !/\.md$/i.test(source.path) || source.path.includes('`')) return;
@@ -488,7 +499,7 @@ function taskAnswerBundle(
     const answer = result.answer as { text: string; sources: Array<{ path: string; sha256: string; line: number; excerpt: string }> } | undefined;
     if (!answer) continue;
     const decision = result.claims.find(claim => claim.type === 'recorded_decision')?.value;
-    if (!decision || !task.decisions.includes(decision)) continue;
+    if (!decision || !task.decisions.includes(decision) || !projection.allowsStatement(constraint)) continue;
     links.push({ decision, constraint, attribution: 'source_recorded', taskDecisionMatch: 'exact_text_unverified', answer: answer.text, sources: answer.sources });
   }
   const references = new Map<string, TaskSource>();
@@ -531,7 +542,7 @@ function taskAnswerBundle(
     );
     const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
-      .filter(item => item.relevant)
+      .filter(item => item.relevant && projection.allowsStatement(item.statement))
       .sort((a, b) => b.relevanceScore - a.relevanceScore);
     const toBudgetShape = (item: BriefCollectedMemory) => ({
       id: item.id,
@@ -723,11 +734,13 @@ function taskAnswerBundle(
       }
     }
     const briefMemories = selectedCandidateMeta.map(item => {
+      const safeGuidance = item.guidance && projection.allowsStatement(item.guidance) ? item.guidance : undefined;
+      const safeRationale = item.rationale && projection.allowsStatement(item.rationale) ? item.rationale : undefined;
       const unnamedRefs = item.matchedSources.filter(
         ref =>
           !item.statement.includes(ref) &&
-          !(item.guidance && item.guidance.includes(ref)) &&
-          !(item.rationale && item.rationale.includes(ref))
+          !(safeGuidance && safeGuidance.includes(ref)) &&
+          !(safeRationale && safeRationale.includes(ref))
       );
       const projectedSources =
         item.evidenceSources && (item.evidenceState !== 'current' || item.evidenceSources.length > 1)
@@ -744,8 +757,8 @@ function taskAnswerBundle(
         evidenceState: item.evidenceState,
         ...(projectedSources ? { evidenceSources: projectedSources } : {}),
         ...(item.supersedesIds ? { supersedesIds: item.supersedesIds } : {}),
-        ...(item.rationale ? { rationale: item.rationale } : {}),
-        ...(item.guidance ? { guidance: item.guidance } : {}),
+        ...(safeRationale ? { rationale: safeRationale } : {}),
+        ...(safeGuidance ? { guidance: safeGuidance } : {}),
         ...(unnamedRefs.length ? { refs: unnamedRefs } : {})
       };
     });
@@ -808,7 +821,7 @@ function taskAnswerBundle(
   }
 
   // Exact Development R10 compact and full path.
-  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources);
+  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources).filter(item => projection.allowsStatement(item.statement));
   const selectedMemories: typeof validMemories = [];
   for (const item of validMemories) {
     if (
@@ -820,15 +833,29 @@ function taskAnswerBundle(
   }
   const truncated = selectedLinks.length < validLinks.length || selectedMemories.length < validMemories.length;
 
+  const activeSources = context.sources.filter(item => item.classification !== 'SUPERSEDED');
+  const activeEvidence = context.evidence.filter(item => item.classification !== 'SUPERSEDED');
+  const activeDecisionPins = context.decisionPins.filter(item => item.classification !== 'SUPERSEDED');
+  const hasHistorical =
+    activeSources.length !== context.sources.length ||
+    activeEvidence.length !== context.evidence.length ||
+    activeDecisionPins.length !== context.decisionPins.length;
+  const historicalRelayMetadata = {
+    sources: context.sources,
+    evidence: context.evidence,
+    decisionPins: context.decisionPins,
+    quarantines: context.quarantines
+  };
+
   if (mode === 'compact') {
     const projectSource = (source: TaskSourceInspection) => source.status === 'current'
       ? { path: source.path, sha256: source.sha256, status: source.status, classification: source.classification }
       : { path: source.path, sha256: source.sha256, status: source.status, classification: source.classification, ...(source.diff ? { diff: source.diff } : {}), ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}), ...(source.detail ? { detail: source.detail } : {}) };
-    const compactSources = context.sources.map(projectSource);
-    const compactEvidence = context.evidence.map(projectSource);
-    const changedReread = [...context.sources, ...context.evidence].filter(item => item.status !== 'current').map(item => item.path);
-    const implementationReread = context.sources.filter(item => !/\.md$/i.test(item.path)).map(item => item.path);
-    const compactReread = [...new Set(changedReread.length ? [...changedReread, ...implementationReread] : (implementationReread.length ? implementationReread : context.sources.map(item => item.path)))];
+    const compactSources = activeSources.map(projectSource);
+    const compactEvidence = activeEvidence.map(projectSource);
+    const changedReread = [...activeSources, ...activeEvidence].filter(item => item.status !== 'current').map(item => item.path);
+    const implementationReread = activeSources.filter(item => !/\.md$/i.test(item.path)).map(item => item.path);
+    const compactReread = [...new Set(changedReread.length ? [...changedReread, ...implementationReread] : (implementationReread.length ? implementationReread : activeSources.map(item => item.path)))];
     const compactDecisionEvidence = context.decisionEvidence.map(item => ({
       decision: item.decision,
       sourcePath: item.sourcePath,
@@ -845,8 +872,9 @@ function taskAnswerBundle(
     return {
       compact: true as const,
       receipt: context.receipt,
+      ...(hasHistorical ? { relayMetadata: historicalRelayMetadata } : {}),
       ...(context.quarantines.length ? { quarantines: context.quarantines } : {}),
-      ...(context.decisionPins.length ? { decisionPins: context.decisionPins } : {}),
+      ...(activeDecisionPins.length ? { decisionPins: activeDecisionPins } : {}),
       taskId: task.id,
       revision: task.revision,
       state: task.state,
@@ -881,16 +909,23 @@ function taskAnswerBundle(
       limitation: 'Recorded task/memory statements are unverified; source links match text and SHA-256 only, not compliance.'
     };
   }
-  return { ...context, answerBundle: {
-    recordedTask: { attribution: 'agent_reported', provenance: { path: '.hypersabmemory/tasks.json', taskId: task.id, revision: task.revision, updatedAt: task.updatedAt }, state: task.state, goal: task.goal, acceptanceCriteria: task.acceptanceCriteria, constraints: task.constraints, decisions: task.decisions, summary: task.summary || null, completedWork: task.completedWork, openIssues: task.openIssues, blockers: task.blockers, checks: task.checks, nextAction: task.nextAction || null },
-    linkedConstraints: selectedLinks,
-    relatedMemories: selectedMemories,
-    truncated,
-    limitation: 'Task decisions match source text without a stable identity. Recorded statements and explicit references do not prove compliance; absent links are unverified.'
-  } };
+  return {
+    ...context,
+    sources: activeSources,
+    evidence: activeEvidence,
+    decisionPins: activeDecisionPins,
+    ...(hasHistorical ? { relayMetadata: historicalRelayMetadata } : {}),
+    answerBundle: {
+      recordedTask: { attribution: 'agent_reported', provenance: { path: '.hypersabmemory/tasks.json', taskId: task.id, revision: task.revision, updatedAt: task.updatedAt }, state: task.state, goal: task.goal, acceptanceCriteria: task.acceptanceCriteria, constraints: task.constraints, decisions: task.decisions, summary: task.summary || null, completedWork: task.completedWork, openIssues: task.openIssues, blockers: task.blockers, checks: task.checks, nextAction: task.nextAction || null },
+      linkedConstraints: selectedLinks,
+      relatedMemories: selectedMemories,
+      truncated,
+      limitation: 'Task decisions match source text without a stable identity. Recorded statements and explicit references do not prove compliance; absent links are unverified.'
+    }
+  };
 }
 
-function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[]) {
+function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsStatement: (value: string) => boolean) {
   const focused = query.replace(/\b(?:find|implementation|implementations|implemented|implementing|tests?|tested|testing|verify|verified|verification|routes?|routed|endpoints?|interfaces?|mcp|exposed|expose|exposes|configuration|config|settings?|decisions?|rationale)\b/gi, ' ');
   const roleQuery = tokenizeSearchQuery(focused).length >= 2 ? focused : query;
   const subjectTerms = new Set(tokenizeSearchQuery(roleQuery));
@@ -959,6 +994,7 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
         }
         if (!claim || !verification) continue;
         if (item.role === 'decision') {
+          if (!allowsStatement(trimmed)) continue;
           if (/[`\r\n]/.test(source.path) || trimmed.includes('`')) continue;
         } else {
           const quoted = searchGrounded(hybrid, workspaceDir, `Does \`${source.path}\` contain \`${trimmed}\`?`, [source]);
@@ -980,8 +1016,8 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
   });
 }
 
-function finishGroundedQuery(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[]) {
-  const requirements = evidenceBundle(query, grounded, hybrid, workspaceDir, sources);
+function finishGroundedQuery(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsStatement: (value: string) => boolean) {
+  const requirements = evidenceBundle(query, grounded, hybrid, workspaceDir, sources, allowsStatement);
   const referenceKey = (source: TaskSource) => `${sourceKey(source.path)}\0${source.sha256}`;
   const references = [
     ...grounded.evidence.map(item => item.source),
@@ -1287,7 +1323,20 @@ export function executeTaskTool(
     }
     const taskId = stringArg(args, 'taskId', true)!;
     if (name === 'hypersabmemory_task_grounded_query') {
-      const task = ledger.get(taskId);
+      const projection = projectTask(ledger.get(taskId));
+      const task = projection.active;
+      const sanitizeMemoryRecord = (record: MemoryRecord): MemoryRecord | null => {
+        if (!projection.allowsStatement(record.content)) return null;
+        const dropIntent = record.intent !== undefined && !projection.allowsStatement(record.intent);
+        const dropGuidance = record.errorsAndFixes !== undefined && !projection.allowsStatement(record.errorsAndFixes);
+        if (!dropIntent && !dropGuidance) return record;
+        const cleaned = { ...record };
+        if (dropIntent) delete cleaned.intent;
+        if (dropGuidance) delete cleaned.errorsAndFixes;
+        return cleaned;
+      };
+      const filterMemoryRecords = (items: MemoryRecord[]) =>
+        items.map(sanitizeMemoryRecord).filter((item): item is MemoryRecord => item !== null);
       const sources = [...task.sourceRefs, ...task.evidenceRefs];
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];
@@ -1295,12 +1344,15 @@ export function executeTaskTool(
       if (crossFile) return result(crossFile);
       if (isExplicitGroundedQuery(query)) {
         const snapshot = new TemporalMemoryEngine(workspaceDir).getActiveSnapshot();
-        const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => snapshot.records });
-        const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts);
-        return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources));
+        const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => filterMemoryRecords(snapshot.records) });
+        const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, {
+          allowsDecision: projection.allowsDecision,
+          allowsStatement: projection.allowsStatement
+        });
+        return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
       }
       const memory = new TemporalMemoryEngine(workspaceDir);
-      const active = memory.getActive();
+      const active = filterMemoryRecords(memory.getActive());
       const scope = new Set(sources.map(source => sourceKey(source.path)));
       const queryTerms = new Set(tokenizeSearchQuery(query));
       const indexed = new Map<string, Array<Set<string>>>();
@@ -1322,16 +1374,20 @@ export function executeTaskTool(
         if (inspection.status !== 'current' || !content) { stale.push(inspection); continue; }
         const sanitizedContent = safeText ?? sanitizeWorkspaceMarkdownSource(workspaceDir, source.path, content.toString('utf8'));
         const excerpt = excerptFor(query, sanitizedContent, source.path) ?? '';
+        if (!projection.allowsStatement(excerpt)) continue;
         const excerptTerms = [...new Set(tokenizeSearchText(excerpt).filter(term => queryTerms.has(term)))];
         if (indexed.get(key)?.some(terms => excerptTerms.every(term => terms.has(term)))) continue;
         records.push({ id: `source_ref:${source.path}`, category: 'general', content: excerpt, artifacts: [source.path], status: 'active', timestamp: new Date().toISOString() });
       }
       const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => [...active, ...records] });
-      const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts);
+      const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, {
+        allowsDecision: projection.allowsDecision,
+        allowsStatement: projection.allowsStatement
+      });
       const reported = new Set(grounded.staleSources.map(source => sourceKey(source.path)));
       grounded.staleSources.push(...stale.filter(source => !reported.has(sourceKey(source.path))));
       if (grounded.status === 'INSUFFICIENT_EVIDENCE' && !grounded.evidence.length && grounded.staleSources.length) grounded.status = 'STALE_EVIDENCE';
-      return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources));
+      return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
     }
     const agentId = stringArg(args, 'agentId', true)!;
     if (name === 'hypersabmemory_task_claim') {
