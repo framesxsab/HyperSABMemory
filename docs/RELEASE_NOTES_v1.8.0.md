@@ -1,6 +1,6 @@
 # HyperSABMemory v1.8.0 Release Notes
 
-> **Stable Qualification (`latest` candidate)**: Promoted from the published `v1.8.0-preview.1` baseline (`4a0650563b971bb998308c0a78bff1b101dc2190`) with `src/` unchanged (`srcChangedFromPreview: false`).
+> **Stable Qualification (`latest` candidate)**: Promoted from the published `v1.8.0-preview.1` baseline (`4a0650563b971bb998308c0a78bff1b101dc2190`) with the reviewed active-decision supersession backport (`srcChangedFromPreview: true`).
 
 Release `1.8.0` adds **optional native Python AST resolution**, **bounded 4-hop bidirectional traversal**, **exact per-edge provenance validation**, **sanitized per-tool telemetry**, and **hardened sandbox preflight teardown** — while preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling.
 
@@ -62,16 +62,20 @@ All existing `SURGICAL_SLICE_LIMITS` remain unchanged:
 
 ## Known Issues & Release Impact Assessment
 
-### 1. Superseded-Decision Filtering Gap in `--surgical` Edit Slices (Pre-Existing Since `v1.7.0`)
+### 1. Active-Decision Supersession Projection Fix & Remaining Boundaries
 
-- **Source location:** `src/harness/surgicalSlice.ts:1682-1685` (`buildSurgicalSlice()`).
-- **Behavior:** When `!drifted`, `decisionLines` renders `task.decisions.slice(0, 2).filter((d) => d.trim()).map(...)` as `Prior notes(data): ...` **without filtering `task.supersededDecisions`**, and slices `(0, 2)` before filtering empty entries.
-- **Comparison:** Default `handoff` / MCP `task_context` (`renderTaskCapsule()` at `src/harness/taskContext.ts:97`) properly filters `!task.supersededDecisions?.includes(d)`. Inside `surgicalSlice.ts`, `task.supersededPaths` is properly excluded at lines `565`, `578`, and `595`.
-- **Origin:** Introduced in `v1.7.0` commit `6f43f677` (`fix(slice): body-aware excerpts, preserved decisions, README stubs, portable checks`). **Not introduced by `v1.8.0` Python AST work.**
-- **Trigger & Severity:** Low-to-moderate hygiene/correctness defect (non-security). Triggers only when (1) opt-in `--surgical` / `surgical: true` is requested, (2) `supersededDecisions` is populated, (3) a superseded decision appears in `task.decisions[0..1]`, and (4) no task pin is `DRIFTED`.
-- **Unaffected guarantees:** Zero impact on `context_block`, `query`, `query_evidence`, `task_grounded_query`, `MemoryBench` (`0` forgotten/superseded leaks), default `task_context` capsules, SHA-256 freshness pinning, or workspace containment.
-- **Release impact:** Non-blocking for `1.8.0` stable qualification — preserves `src/` parity with published `v1.8.0-preview.1` (`srcChangedFromPreview: false`) and does not regress `v1.7.0`. Recommended follow-up: targeted patch in `1.8.1` to filter `task.supersededDecisions` before `.slice(0, 2)` with regression tests.
-- **Workaround:** Use default (non-`--surgical`) `handoff` / `task_context` when a task records `supersededDecisions`, or omit superseded strings when creating a fresh checkpoint.
+- **Fix applied (`35a49d8`, `33b31fd`):** Introduces `src/harness/taskProjection.ts` (`projectTask()` + deterministic `\w`-bounded `hasExactStatement()`, zero semantic inference) and wires active filtering across:
+  - `src/harness/taskContext.ts` (`renderTaskCapsule`, `restoreTaskContext` anchors/excerpts, `decisionEvidence` rationale omission, `reread`, `changed`, `decisionsStatus`)
+  - `src/mcp/taskTools.ts` (`full`, `compact`, `brief` incl. `explicitScope`, `linkedConstraints`, `briefMemories` rationale/guidance omission, `crossFileAnswer`, `evidenceBundle`, and `hypersabmemory_task_grounded_query`)
+  - `src/harness/adaptiveTaskContext.ts` (active `decisions` and linked `lesson` filtering)
+  - `src/harness/surgicalSlice.ts` (`Prior notes(data)` ordering, `excerptLines`, `readmeInfo.lines`, `Diff(data)`, candidate/import discovery)
+  - `src/memory/groundedSearch.ts` (`allowsDecision` and `allowsStatement` filtering for `recorded_rationale` / `recorded_constraint` claims and `relationships`)
+  - `src/cli/taskWorkflow.ts` (`startTask`, `listTasks`, `showTask`, `checkpointTask`, `resumeTask`, `releaseTask` active `task` projection while preserving raw `restoreTaskContext()` labelled `SUPERSEDED` history)
+- **Preservation guarantees:** Legitimate active evidence is preserved (only leaking `rationale` / `guidance` / `excerpt` fields are omitted); clearly labelled `classification: 'SUPERSEDED'` records remain in `_meta`, `restoreTaskContext()`, CLI relay output, and original stores; payloads for tasks with no supersession stay byte-identical.
+- **Remaining limitations:**
+  1. Exact-text deterministic matching only (paraphrases, rewordings, and case-altered variants are not inferred).
+  2. Free-form user-authored fields (`summary`, `nextAction`, `openIssues`, `blockers`, `completedWork`, `checks`) are not rewritten if they repeat a superseded statement verbatim.
+  3. Eval harness (`src/eval/relayProof.ts`) is untouched so historical benchmark code and hashes remain frozen.
 
 ### 2. Non-Fatal Windows Sandbox Temp-Dir Cleanup (`EBUSY`)
 
