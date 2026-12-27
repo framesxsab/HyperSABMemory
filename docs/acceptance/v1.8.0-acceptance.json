@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.8.0",
+  "evaluatedAt": "2026-12-27T04:13:43.000Z",
+  "candidateCommit": "a72fb908442442321b550bb9db2939d5b3f67ad4",
+  "artifactId": "sha256:41e36e57ad6ad04f1947246cd4cc94b0fd2d9a7429628fde4dacc4e6a2d6a577",
+  "tarballSha256": "41e36e57ad6ad04f1947246cd4cc94b0fd2d9a7429628fde4dacc4e6a2d6a577",
+  "tarballIntegrity": "sha512-F7THL1z0zaS9Zw6t/HRbwmFyCLuRr/BZ6VGyX0GRumUFOQ1BuOWKvRBL/Ex6511AXZpGaX15fry5YczY90PYiQ==",
+  "contentManifestSha256": "2d704ca0eb290ffec96b6fac2013330dd59be0c0e682f1f4e8eddc6934998135",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "srcFileCount": 69,
+  "srcTreeSha256": "a67605b9516728bcb0bcc61024410047207465e8bded9fe0973ba693437a78be",
+  "previewBaseline": {
+    "version": "1.8.0-preview.1",
+    "commit": "4a0650563b971bb998308c0a78bff1b101dc2190",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": false
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 80,
+      "filesTotal": 80,
+      "testsPassed": 695,
+      "testsTotal": 695,
+      "skipped": 1,
+      "sourceRun": "v1.8.0-preview.1 run 51994377275 (pending v1.8.0 Linux node-24 run)"
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 1.27,
+      "latencyP95Ms": 2.8,
+      "estimatedTokens": 276,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.5.0-preview.1,1.7.0",
+      "candidateIntegrity": "sha512-F7THL1z0zaS9Zw6t/HRbwmFyCLuRr/BZ6VGyX0GRumUFOQ1BuOWKvRBL/Ex6511AXZpGaX15fry5YczY90PYiQ=="
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance."
+    },
+    "matchedBenchmark": {
+      "commit": "01d177d",
+      "pairs": 6,
+      "armsPassed": 18,
+      "armsTotal": 18,
+      "allPassed": true,
+      "note": "Reused Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). Known non-blocking pre-existing issue: surgicalSlice.ts:1682-1685 does not filter supersededDecisions when rendering Prior notes(data) on non-drifted --surgical slices (disclosed in KNOWN_LIMITATIONS.md item 14)."
+    }
+  }
+}
