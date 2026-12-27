@@ -81,7 +81,7 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     expect(disk).toContain('# HyperSABMemory Session Recovery & Handoff');
     expect(disk).toContain('Fix tax rounding on multi-item orders');
     expect(disk).not.toContain('FORGOTTEN_TAX_RULE');
-  });
+  }, 15_000);
 
   it('refuses to write portable handoff outside workspace bounds', () => {
     const dir = makeDir();

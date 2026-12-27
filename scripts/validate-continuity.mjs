@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 /**
- * HyperSABMemory v1.9.0 — Offline Continuity Evaluation & Comparison Script
+ * HyperSABMemory v1.9.0 — Fair Offline Continuity Comparison Script
  *
- * Compares:
- *   1. Previous blind-truncation baseline (pre-v1.9.0 overflow + double-tokenized memory scan)
- *   2. Improved HyperSABMemory v1.9.0 (`recover --format handoff` + priority compression + cached search)
- *   3. Competent manual HANDOFF.md baseline
+ * Compares the ACTUAL previous implementation (commit `5c6ff2d`, exported via
+ * `git archive` and compiled in a disposable temp dir — zero workspace mutation)
+ * against:
+ *   - Current hardened v1.9.0 (`dist/`)
+ *   - Competent manual HANDOFF.md baseline
  *
- * Fixtures:
- *   - order-service (realistic multi-file TypeScript project)
- *   - hypersabmemory-dogfood (mirrors this repo's own v1.9.0 development workflow)
+ * Every metric carries an explicit basis:
+ *   - "measured"    : executed directly on the fixture and timed/counted
+ *   - "simulated"   : estimated from documented manual workflow steps
+ *   - "unavailable" : feature did not exist in the compared baseline
  *
- * IMPORTANT: Deterministic offline evaluation only — NOT live agent/model evidence.
+ * No hardcoded comparative outcomes. Offline deterministic evaluation only
+ * (NOT live model/agent trials).
  */
 
 import { execFileSync } from 'node:child_process';
@@ -19,56 +22,33 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { runRecover } from '../dist/cli/recoverCommand.js';
-import { TokenCompressor } from '../dist/harness/tokenCompressor.js';
-import { HybridSearchEngine, recordSearchText, tokenizeSearchQuery, tokenizeSearchText } from '../dist/memory/hybridSearch.js';
-import { TemporalMemoryEngine } from '../dist/memory/temporalMemory.js';
-import { startTask, checkpointTask, releaseTask } from '../dist/cli/taskWorkflow.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-function legacyCompressText(text, maxTokens) {
-  const current = Math.ceil(text.length / 4);
-  if (current <= maxTokens) return text;
-  return `${text.slice(0, maxTokens * 4 - 100)}\n... [HyperSABMemory: Compressed ${current - maxTokens} tokens] ...`;
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const BASELINE_COMMIT = process.argv[2] || '5c6ff2d';
+
+function buildPreviousCommit(commit) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-prev-${commit}-`));
+  const tarPath = path.join(tmp, 'src.tar');
+  execFileSync('git', ['archive', '--format=tar', '-o', tarPath, commit], { cwd: repoRoot });
+  const srcDir = path.join(tmp, 'repo');
+  fs.mkdirSync(srcDir, { recursive: true });
+  execFileSync('tar', ['-xf', tarPath, '-C', srcDir]);
+  // Reuse already-installed node_modules via directory junction / symlink (read-only reuse, no installs).
+  fs.symlinkSync(
+    path.join(repoRoot, 'node_modules'),
+    path.join(srcDir, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  execFileSync(process.execPath, [path.join(srcDir, 'scripts', 'build.mjs')], {
+    cwd: srcDir,
+    stdio: 'pipe'
+  });
+  return { tmp, srcDir };
 }
 
-function legacyScoreMemoryLeg(records, query) {
-  const qTokens = tokenizeSearchQuery(query);
-  const qTerms = new Set(qTokens);
-  const docTokensList = records.map(r => tokenizeSearchText(recordSearchText(r)));
-  let totalLen = 0;
-  const docFreq = new Map();
-  for (const tokens of docTokensList) {
-    totalLen += tokens.length;
-    const seen = new Set();
-    for (const t of tokens) {
-      if (qTerms.has(t) && !seen.has(t)) {
-        seen.add(t);
-        docFreq.set(t, (docFreq.get(t) ?? 0) + 1);
-      }
-    }
-  }
-  const avgLen = docTokensList.length ? totalLen / docTokensList.length : 1;
-  const out = [];
-  for (const r of records) {
-    const tokens = tokenizeSearchText(recordSearchText(r));
-    const tf = new Map();
-    for (const t of tokens) if (qTerms.has(t)) tf.set(t, (tf.get(t) ?? 0) + 1);
-    let score = 0;
-    for (const t of qTokens) {
-      const f = tf.get(t) ?? 0;
-      if (!f) continue;
-      const df = docFreq.get(t) ?? 0;
-      const idf = Math.log(1 + (records.length - df + 0.5) / (df + 0.5));
-      score += idf * ((f * 2.2) / (f + 1.2 * (0.25 + 0.75 * (tokens.length / avgLen))));
-    }
-    if (score > 0) out.push({ id: r.id, score });
-  }
-  return out.sort((a, b) => b.score - a.score).slice(0, 10);
-}
-
-function setupFixture(name, spec) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-eval-${name}-`));
-  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+function setupFixture(name, spec, TaskLedgerMod, TemporalMemoryMod) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hsm-fair-${name}-`));
   for (const [rel, body] of Object.entries(spec.files)) {
     const full = path.join(dir, rel);
     fs.mkdirSync(path.dirname(full), { recursive: true });
@@ -80,8 +60,6 @@ function setupFixture(name, spec) {
   execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', `init ${name}`], { cwd: dir, stdio: 'ignore' });
 
-  // Populate 500 unrelated distractors + target + forgotten + superseded
-  const mem = new TemporalMemoryEngine(dir);
   const storePath = path.join(dir, '.hypersabmemory', 'memory_store.json');
   fs.mkdirSync(path.dirname(storePath), { recursive: true });
   const records = Array.from({ length: 500 }, (_, i) => ({
@@ -118,113 +96,70 @@ function setupFixture(name, spec) {
   });
   fs.writeFileSync(storePath, JSON.stringify(records), 'utf8');
 
-  const task = startTask(dir, {
+  const ledger = new TaskLedgerMod.TaskLedger(dir);
+  const task = ledger.create({
     goal: spec.goal,
-    sourcePaths: [spec.targetFile],
-    agent: 'claude-code',
+    acceptanceCriteria: ['Verified against source and tests'],
+    sourceRefs: [spec.targetFile],
     nextAction: spec.nextAction
   });
-  checkpointTask(dir, task.shortId, {
-    agent: 'claude-code',
+  const claimed = ledger.claim({ taskId: task.id, agentId: 'claude-code' });
+  ledger.checkpoint({
+    taskId: task.id,
+    agentId: 'claude-code',
+    expectedRevision: claimed.revision,
+    leaseGeneration: claimed.leaseGeneration,
     decisions: [spec.decision],
     blockers: [spec.blocker],
     checks: [spec.check],
     nextAction: spec.nextAction
   });
-  releaseTask(dir, task.shortId, { agent: 'claude-code' });
+  ledger.checkpointAndRelease({
+    taskId: task.id,
+    agentId: 'claude-code',
+    expectedRevision: claimed.revision + 1,
+    leaseGeneration: claimed.leaseGeneration,
+    nextAction: spec.nextAction
+  });
 
-  return { dir, mem, records };
+  const mem = new TemporalMemoryMod.TemporalMemoryEngine(dir);
+  return { dir, mem, task };
 }
 
-function scoreCompleteness(text, requiredItems) {
-  const hits = requiredItems.filter(item => text.includes(item)).length;
-  return Number(((hits / requiredItems.length) * 100).toFixed(1));
+function completenessPct(text, required) {
+  const hits = required.filter((item) => text.includes(item)).length;
+  return Number(((hits / required.length) * 100).toFixed(1));
 }
 
-function evaluateFixture(name, spec) {
-  const { dir, mem, records } = setupFixture(name, spec);
-  try {
-    const required = [spec.goal, spec.decision, spec.blocker, spec.check, spec.nextAction, spec.targetFile];
+function measureSearch(hybrid, query, options, runs = 15) {
+  const tCold = performance.now();
+  const coldHits = hybrid.searchRecords(query, 5, options);
+  const coldMs = performance.now() - tCold;
 
-    // 1. Previous baseline: blind truncation of full dump + legacy double-tokenized scan
-    const activeOnly = records.filter(r => r.status === 'active');
-    const rawDump = [
-      ...activeOnly.slice(0, 60).map(r => `- ${r.content}`),
-      `Objective: ${spec.goal}`,
-      `Decision: ${spec.decision}`,
-      `Blocker: ${spec.blocker}`,
-      `Check: ${spec.check}`,
-      `Next action: ${spec.nextAction}`,
-      `File: ${spec.targetFile}`
-    ].join('\n');
-    const prevOut = legacyCompressText(rawDump, 600);
-    const prevTinyOverflow = [0, 12, 24].filter(b => TokenCompressor.estimateTokens(legacyCompressText(rawDump, b)) > b).length;
-    const tPrev = performance.now();
-    for (let i = 0; i < 15; i++) legacyScoreMemoryLeg(activeOnly, spec.query);
-    const prevLatencyMs = (performance.now() - tPrev) / 15;
-
-    // 2. Improved v1.9.0: unified recover + snapshot-cached hybrid search
-    const improved = runRecover(dir, { format: 'handoff', budget: 600 });
-    const newTinyOverflow = [0, 12, 24].filter(b => runRecover(dir, { format: 'handoff', budget: b }).estimatedTokens > b).length;
-    const hybrid = new HybridSearchEngine(dir, mem);
-    const tCold = performance.now();
-    const coldHits = hybrid.searchRecords(spec.query, 5, { activePaths: [spec.targetFile], boostFreshness: true });
-    const coldMs = performance.now() - tCold;
-    const tWarm = performance.now();
-    for (let i = 0; i < 15; i++) hybrid.search(spec.query, 10, { activePaths: [spec.targetFile], boostFreshness: true });
-    const warmMs = (performance.now() - tWarm) / 15;
-
-    // 3. Competent manual HANDOFF.md baseline
-    const manual = [
-      `# HANDOFF`,
-      `Goal: ${spec.goal}`,
-      `Decision: ${spec.decision}`,
-      `Blocker: ${spec.blocker}`,
-      `Check: ${spec.check}`,
-      `Files: ${spec.targetFile}`,
-      `Next: ${spec.nextAction}`
-    ].join('\n');
-
-    return {
-      fixture: name,
-      scope: 'offline_synthetic_evaluation_not_live_agent',
-      previous: {
-        completenessPct: scoreCompleteness(prevOut, required),
-        manualSteps: 4,
-        staleLeaked: Number(prevOut.includes('SUPERSEDED_STALE') || prevOut.includes('FORGOTTEN_STALE')),
-        nextActionRetained: prevOut.includes(spec.nextAction),
-        estTokens: TokenCompressor.estimateTokens(prevOut),
-        tinyBudgetOverflows_0_12_24: prevTinyOverflow,
-        warmSearchMs: Number(prevLatencyMs.toFixed(2)),
-        targetRecallTop5: legacyScoreMemoryLeg(activeOnly, spec.query).slice(0, 5).some(x => x.id === 'target-key')
-      },
-      improvedV190: {
-        completenessPct: scoreCompleteness(improved.output, required),
-        manualSteps: 1,
-        staleLeaked: Number(improved.output.includes('SUPERSEDED_STALE') || improved.output.includes('FORGOTTEN_STALE')),
-        nextActionRetained: improved.output.includes(spec.nextAction),
-        estTokens: improved.estimatedTokens,
-        tinyBudgetOverflows_0_12_24: newTinyOverflow,
-        coldSearchMs: Number(coldMs.toFixed(2)),
-        warmSearchMs: Number(warmMs.toFixed(2)),
-        cacheStats: hybrid.getCacheStats(),
-        targetRecallTop5: coldHits.some(r => r.id === 'target-key')
-      },
-      manualHandoff: {
-        completenessPct: scoreCompleteness(manual, required),
-        manualSteps: 5,
-        staleLeaked: 0,
-        nextActionRetained: true,
-        estTokens: TokenCompressor.estimateTokens(manual)
-      }
-    };
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+  const tWarm = performance.now();
+  for (let i = 0; i < runs; i++) {
+    hybrid.search(query, 10, options);
   }
+  const warmAvgMs = (performance.now() - tWarm) / runs;
+  return {
+    coldMs: Number(coldMs.toFixed(2)),
+    warmAvgMs: Number(warmAvgMs.toFixed(2)),
+    targetRecallTop5: coldHits.some((r) => r.id === 'target-key')
+  };
 }
 
-const results = [
-  evaluateFixture('order-service', {
+function measureTinyBudgets(compressFn, sample, budgets = [0, 1, 10, 12, 24]) {
+  let overflows = 0;
+  for (const b of budgets) {
+    const out = compressFn(sample, b);
+    if (Math.ceil(out.length / 4) > b) overflows += 1;
+  }
+  return { tested: budgets.length, overflows };
+}
+
+const fixtures = [
+  {
+    name: 'order-service',
     files: {
       'src/pricing.ts': 'export const applyDiscount = (s: number, d: number) => s - d;\n',
       'src/tax.ts': 'export const computeTax = (a: number) => Math.round(a * 0.08);\n',
@@ -240,8 +175,9 @@ const results = [
     check: 'tests/pricing.test.ts: 1 fail (got -50, expected 0)',
     nextAction: 'Clamp applyDiscount return value with Math.max(0, subtotal - discount)',
     query: 'negative checkout total discount pricing'
-  }),
-  evaluateFixture('hypersabmemory-dogfood', {
+  },
+  {
+    name: 'hypersabmemory-dogfood',
     files: {
       'src/harness/tokenCompressor.ts': 'export class TokenCompressor {}\n',
       'src/memory/hybridSearch.ts': 'export class HybridSearchEngine {}\n',
@@ -257,7 +193,136 @@ const results = [
     check: 'vitest tests/tokenCompressor.test.ts: 5/5 pass',
     nextAction: 'Run full regression suite and package smoke before final report',
     query: 'token overflow compressText budget 24'
-  })
+  }
 ];
 
-console.log(JSON.stringify({ generatedAt: new Date().toISOString(), evaluationKind: 'offline_synthetic_deterministic', results }, null, 2));
+async function main() {
+  const prevBuilt = buildPreviousCommit(BASELINE_COMMIT);
+  try {
+    const load = (base, rel) => import(pathToFileURL(path.join(base, 'dist', rel)).href);
+
+    const prevHandoff = await load(prevBuilt.srcDir, 'cli/handoffCommand.js');
+    const prevComp = await load(prevBuilt.srcDir, 'harness/tokenCompressor.js');
+    const prevHybridMod = await load(prevBuilt.srcDir, 'memory/hybridSearch.js');
+    const prevLedgerMod = await load(prevBuilt.srcDir, 'memory/taskLedger.js');
+    const prevMemMod = await load(prevBuilt.srcDir, 'memory/temporalMemory.js');
+
+    const curHandoff = await load(repoRoot, 'cli/handoffCommand.js');
+    const curRecover = await load(repoRoot, 'cli/recoverCommand.js');
+    const curComp = await load(repoRoot, 'harness/tokenCompressor.js');
+    const curHybridMod = await load(repoRoot, 'memory/hybridSearch.js');
+    const curLedgerMod = await load(repoRoot, 'memory/taskLedger.js');
+    const curMemMod = await load(repoRoot, 'memory/temporalMemory.js');
+
+    const results = [];
+    for (const spec of fixtures) {
+      const required = [spec.goal, spec.decision, spec.blocker, spec.check, spec.nextAction, spec.targetFile];
+      const compressionSample = `Objective: ${spec.goal}\nDecision: ${spec.decision}\nBlocker: ${spec.blocker}\nNext: ${spec.nextAction}\n`.repeat(6);
+
+      // ACTUAL previous implementation (`5c6ff2d`)
+      const prevFx = setupFixture(`${spec.name}-prev`, spec, prevLedgerMod, prevMemMod);
+      let prevResult;
+      try {
+        const prevBrief = await prevHandoff.buildHandoffBrief(prevFx.dir);
+        const prevHybrid = new prevHybridMod.HybridSearchEngine(prevFx.dir, prevFx.mem);
+        const prevSearch = measureSearch(prevHybrid, spec.query, undefined);
+        const prevTiny = measureTinyBudgets(
+          (t, b) => prevComp.TokenCompressor.compressText(t, b),
+          compressionSample
+        );
+        prevResult = {
+          commit: BASELINE_COMMIT,
+          handoffCommand: {
+            basis: 'measured',
+            completenessPct: completenessPct(prevBrief, required),
+            estTokens: prevComp.TokenCompressor.estimateTokens(prevBrief),
+            staleLeaked: prevBrief.includes('SUPERSEDED_STALE') || prevBrief.includes('FORGOTTEN_STALE'),
+            nextActionRetained: prevBrief.includes(spec.nextAction)
+          },
+          recoverCommand: { basis: 'unavailable', reason: 'recover did not exist in baseline commit' },
+          tinyBudgets_0_1_10_12_24: { basis: 'measured', ...prevTiny },
+          search501Active: { basis: 'measured', ...prevSearch }
+        };
+      } finally {
+        fs.rmSync(prevFx.dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      }
+
+      // CURRENT hardened v1.9.0
+      const curFx = setupFixture(`${spec.name}-cur`, spec, curLedgerMod, curMemMod);
+      let curResult;
+      try {
+        const curBrief = await curHandoff.buildHandoffBrief(curFx.dir);
+        const curRec = curRecover.runRecover(curFx.dir, { format: 'handoff', budget: 600 });
+        const curHybrid = new curHybridMod.HybridSearchEngine(curFx.dir, curFx.mem);
+        const curSearch = measureSearch(curHybrid, spec.query, {
+          activePaths: [spec.targetFile],
+          boostFreshness: true
+        });
+        const curTiny = measureTinyBudgets(
+          (t, b) => curComp.TokenCompressor.compressText(t, b),
+          compressionSample
+        );
+        curResult = {
+          handoffCommand: {
+            basis: 'measured',
+            completenessPct: completenessPct(curBrief, required),
+            estTokens: curComp.TokenCompressor.estimateTokens(curBrief),
+            staleLeaked: curBrief.includes('SUPERSEDED_STALE') || curBrief.includes('FORGOTTEN_STALE'),
+            nextActionRetained: curBrief.includes(spec.nextAction)
+          },
+          recoverCommand: {
+            basis: 'measured',
+            completenessPct: completenessPct(curRec.output, required),
+            estTokens: curRec.estimatedTokens,
+            staleLeaked: curRec.output.includes('SUPERSEDED_STALE') || curRec.output.includes('FORGOTTEN_STALE'),
+            nextActionRetained: curRec.output.includes(spec.nextAction),
+            uncleanExitAfterRelease: curRec.report.uncleanTerminationDetected
+          },
+          tinyBudgets_0_1_10_12_24: { basis: 'measured', ...curTiny },
+          search501Active: { basis: 'measured', ...curSearch, cacheStats: curHybrid.getCacheStats() }
+        };
+      } finally {
+        fs.rmSync(curFx.dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      }
+
+      // Competent manual HANDOFF.md baseline (note: authoring time/steps are simulated, tokens/completeness measured)
+      const manualText = [
+        `# HANDOFF`,
+        `Goal: ${spec.goal}`,
+        `Decision: ${spec.decision}`,
+        `Blocker: ${spec.blocker}`,
+        `Check: ${spec.check}`,
+        `Files: ${spec.targetFile}`,
+        `Next: ${spec.nextAction}`
+      ].join('\n');
+
+      results.push({
+        fixture: spec.name,
+        evaluationKind: 'offline_deterministic_comparison_not_live_agent',
+        previousBaseline: prevResult,
+        currentHardened: curResult,
+        manualHandoff: {
+          completenessPct: { basis: 'measured', value: completenessPct(manualText, required) },
+          estTokens: { basis: 'measured', value: curComp.TokenCompressor.estimateTokens(manualText) },
+          staleLeaked: { basis: 'measured', value: false },
+          nextActionRetained: { basis: 'measured', value: manualText.includes(spec.nextAction) },
+          authoringSteps: { basis: 'simulated', value: 'manual write/update/copy/verify cycle (not instrumented on humans)' }
+        }
+      });
+    }
+
+    console.log(JSON.stringify({
+      generatedAt: new Date().toISOString(),
+      baselineCommit: BASELINE_COMMIT,
+      evaluationKind: 'offline_deterministic_comparison_not_live_agent',
+      results
+    }, null, 2));
+  } finally {
+    fs.rmSync(prevBuilt.tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

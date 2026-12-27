@@ -71,7 +71,7 @@ describe('Workstream 1 — Automatic Session Recovery', () => {
 
     expect(saved).not.toBeNull();
     // Sensitive file paths (.env, .pem) must never be retained.
-    expect(saved!.modifiedFiles).toEqual(['src/auth.ts']);
+    expect(saved!.unscoped!.modifiedFiles).toEqual(['src/auth.ts']);
 
     const report = captureSessionRecovery(dir);
     expect(report.uncleanTerminationDetected).toBe(true);
@@ -117,9 +117,9 @@ describe('Workstream 1 — Automatic Session Recovery', () => {
       blockers: ['Auth failed with Bearer abcdef123456']
     });
     const snap = readSessionSnapshot(dir)!;
-    expect(snap.decisions[0]).not.toContain('sk-secretvalue1234567890');
-    expect(snap.decisions[0]).toContain('[REDACTED]');
-    expect(snap.blockers[0]).toContain('[REDACTED]');
+    expect(snap.unscoped!.decisions[0]).not.toContain('sk-secretvalue1234567890');
+    expect(snap.unscoped!.decisions[0]).toContain('[REDACTED]');
+    expect(snap.unscoped!.blockers[0]).toContain('[REDACTED]');
   });
 
   it('auto-selects unambiguous task, flags workspace drift, and marks cleanExit on release', () => {

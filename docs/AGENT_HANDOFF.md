@@ -19,10 +19,10 @@ In clients that surface tools but lack MCP resource browsing, provide the task I
 Use one command from any terminal to resume interrupted work or switch coding agents without memorizing task IDs:
 
 ```bash
-hypersabmemory recover                                  # Concise status, warnings & next action
-hypersabmemory recover --format handoff --write HANDOFF.md  # Portable Markdown for non-MCP hosts
-hypersabmemory recover --agent codex --claim            # Acquire/renew unambiguous active task lease
-hypersabmemory recover --format json --explain          # Machine-readable observed/inferred/unknown report
+hypersabmemory recover                                      # Concise status, warnings & next action
+hypersabmemory recover --format handoff --write HANDOFF.md  # Portable Markdown (refuses overwrite unless --force)
+hypersabmemory recover --agent codex --claim                # Acquire/renew unambiguous active task lease
+hypersabmemory recover --format json --explain              # Machine-readable observed/inferred/unknown report
 ```
 
 | Host | MCP Support | Lifecycle Hooks | Fallback | Honest Limitation |
