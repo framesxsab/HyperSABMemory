@@ -166,7 +166,7 @@ function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFresh
   return Array.from(steps);
 }
 
-async function buildForwardBrief(workspaceDir: string): Promise<string> {
+async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BUDGET): Promise<string> {
   const records = readStoreRecords(workspaceDir);
   const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map(task => {
     const context = restoreTaskContext(workspaceDir, task);
@@ -179,26 +179,58 @@ async function buildForwardBrief(workspaceDir: string): Promise<string> {
   const facts = topFacts(records);
   const nextSteps = openNextSteps(records, activeTasks);
 
-  const lines: string[] = ['# HyperSABMemory Handoff', '', '## Active focus'];
-  lines.push(...(focus.length > 0 ? focus : ['- no git state captured']));
-  if (activeTasks.length > 0) {
-    lines.push('', '## Active tasks');
-    for (const entry of activeTasks) {
-      lines.push(formatTaskLine(entry), formatRelay(entry.context));
-    }
-  }
-  lines.push('', '## Top active facts');
-  lines.push(...(facts.length > 0
-    ? facts.map((r) => `- [${r.category}] ${r.content}`)
-    : ['- none recorded']));
-  lines.push('', '## Open next steps');
-  lines.push(...(nextSteps.length > 0
-    ? nextSteps.map((step) => `- ${step}`)
-    : ['- none recorded']));
-  lines.push('', '## Recent checkpoints');
-  lines.push(...(checkpoints.length > 0 ? checkpoints : ['- none found']));
+  // Priority-based section selection: protect active focus, tasks, warnings, and next steps
+  // so unrelated facts or long checkpoint lists cannot displace essential continuation state.
+  const taskItems = activeTasks.flatMap((entry) => [
+    formatTaskLine(entry),
+    formatRelay(entry.context)
+  ]);
 
-  return TokenCompressor.compressText(lines.join('\n'), TOKEN_BUDGET);
+  return TokenCompressor.compressStructuredSections([
+    {
+      id: 'title',
+      protect: true,
+      priority: 100,
+      items: ['# HyperSABMemory Handoff']
+    },
+    {
+      id: 'focus',
+      protect: true,
+      priority: 95,
+      heading: '## Active focus',
+      items: focus.length > 0 ? focus : ['- no git state captured']
+    },
+    ...(taskItems.length > 0
+      ? [{
+          id: 'tasks',
+          protect: true,
+          priority: 90,
+          heading: '## Active tasks',
+          items: taskItems
+        }]
+      : []),
+    {
+      id: 'next',
+      protect: true,
+      priority: 85,
+      heading: '## Open next steps',
+      items: nextSteps.length > 0 ? nextSteps.map((step) => `- ${step}`) : ['- none recorded']
+    },
+    {
+      id: 'facts',
+      priority: 60,
+      heading: '## Top active facts',
+      items: facts.length > 0 ? facts.map((r) => `- [${r.category}] ${r.content}`) : [],
+      emptyLine: '- none recorded'
+    },
+    {
+      id: 'checkpoints',
+      priority: 40,
+      heading: '## Recent checkpoints',
+      items: checkpoints,
+      emptyLine: '- none found'
+    }
+  ], budget, { separator: '\n\n' });
 }
 
 async function buildStoryBrief(workspaceDir: string): Promise<string> {
