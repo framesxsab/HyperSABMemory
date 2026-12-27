@@ -311,6 +311,49 @@ describe('TemporalMemoryEngine.remember — strict auto-supersession integrity (
       expect.objectContaining({ status: 'superseded', supersededBy: equivalent.id })
     ]);
   });
+
+  it('preserves case-sensitive artifact and evidence paths during deduplication', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+    const content = 'Validate request payloads at the HTTP boundary.';
+    const shaA = 'c'.repeat(64);
+    const capturedAt = '2026-12-01T00:00:00.000Z';
+
+    const upperBase = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/Handler.ts'],
+      evidence: [{ path: 'src/Handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const lowerArtifact = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/handler.ts'],
+      evidence: [{ path: 'src/Handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const lowerEvidence = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/Handler.ts'],
+      evidence: [{ path: 'src/handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    // Distinct path casing MUST remain active across all platforms (stores are portable).
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual(
+      [upperBase.id, lowerArtifact.id, lowerEvidence.id].sort()
+    );
+    expect(engine.getInvalidationHistory()).toEqual([]);
+
+    // Exact path casing with slash normalization and uppercase hex SHA-256 DOES auto-supersede.
+    const sameCase = engine.remember('decision', content, ['API'], {
+      artifacts: ['src\\Handler.ts'],
+      evidence: [{ path: 'src\\Handler.ts', sha256: shaA.toUpperCase(), capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const reloaded = new TemporalMemoryEngine(workspace);
+    expect(reloaded.getActive().map((r) => r.id).sort()).toEqual(
+      [lowerArtifact.id, lowerEvidence.id, sameCase.id].sort()
+    );
+    expect(reloaded.getInvalidationHistory(upperBase.id)).toEqual([
+      expect.objectContaining({ status: 'superseded', supersededBy: sameCase.id })
+    ]);
+  });
 });
 
 describe('TemporalMemoryEngine — forgotten and superseded memory safety in Memory.md (P0)', () => {

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * HyperSABMemory — Real-Time File Watcher & Event Hook
  * Automatically triggers state re-synthesis and context harness header update
  * after every file edit or save (automatic Memory.md syncing is retired).
@@ -16,6 +16,8 @@ export interface FileWatcherOptions {
   workspaceDir?: string;
   ignoredPatterns?: Array<string | RegExp>;
   autoCommitIntervalMinutes?: number;
+  /** Debounce window (ms) for coalescing header re-synthesis after burst file events. */
+  headerDebounceMs?: number;
 }
 
 export class FileWatcherHook {
@@ -27,12 +29,21 @@ export class FileWatcherHook {
   private harness: ContextHarness;
   private autoCommit: AutoCommitEngine;
   public static readonly MAX_TRACKED_FILES = 200;
+  public static readonly DEFAULT_HEADER_DEBOUNCE_MS = 150;
+  private readonly headerDebounceMs: number;
   private modifiedFiles: Set<string> = new Set();
   private lastStateHeader: string = '';
+  private headerTimer: NodeJS.Timeout | null = null;
+  private pendingActiveFile: string | undefined;
+  private stopped: boolean = false;
 
   constructor(options: FileWatcherOptions = {}) {
     this.options = options;
     this.workspaceDir = options.workspaceDir || process.cwd();
+    const rawDebounce = options.headerDebounceMs ?? FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS;
+    this.headerDebounceMs = Number.isFinite(rawDebounce) && rawDebounce >= 0
+      ? rawDebounce
+      : FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS;
     this.memory = new TemporalMemoryEngine(this.workspaceDir);
     this.graph = new StructuralGraphEngine(this.workspaceDir);
     this.harness = new ContextHarness(1500);
@@ -46,6 +57,7 @@ export class FileWatcherHook {
    * Starts watching workspace for file changes.
    */
   public start(): void {
+    this.stopped = false;
     this.watcher = chokidar.watch(this.workspaceDir, {
       // Function matcher normalizes Windows backslashes so ignore globs actually match.
       ignored: (filePath: string) => {
@@ -75,21 +87,31 @@ export class FileWatcherHook {
   }
 
   /**
-   * Stops the watcher and auto-commit engine.
+   * Stops the watcher, cancels pending debounced header synthesis, and stops auto-commit.
+   * Safe to call multiple times.
    */
   public stop(): void {
+    this.stopped = true;
+    if (this.headerTimer) {
+      clearTimeout(this.headerTimer);
+      this.headerTimer = null;
+    }
+    this.pendingActiveFile = undefined;
     if (this.watcher) {
-      this.watcher.close();
+      const activeWatcher = this.watcher;
       this.watcher = null;
+      void activeWatcher.close();
     }
     this.autoCommit.stop();
   }
 
   /**
    * Triggered after every file edit/create/delete event.
-   * Refreshes the in-memory harness header without polluting durable architectural memory.
+   * Updates bounded tracking state and schedules debounced header synthesis
+   * without polluting durable architectural memory.
    */
   private onFileEvent(type: 'change' | 'add' | 'unlink', filePath: string): void {
+    if (this.stopped) return;
     const relativePath = path.relative(this.workspaceDir, filePath);
     if (type === 'unlink') {
       this.modifiedFiles.delete(relativePath);
@@ -104,27 +126,51 @@ export class FileWatcherHook {
       }
     }
 
+    this.pendingActiveFile = relativePath;
+    this.scheduleHeaderRefresh();
+  }
+
+  private scheduleHeaderRefresh(): void {
+    if (this.stopped) return;
+    if (this.headerTimer) {
+      clearTimeout(this.headerTimer);
+      this.headerTimer = null;
+    }
+    if (this.headerDebounceMs === 0) {
+      this.refreshHeader();
+      return;
+    }
+    this.headerTimer = setTimeout(() => {
+      this.headerTimer = null;
+      this.refreshHeader();
+    }, this.headerDebounceMs);
+    this.headerTimer.unref?.();
+  }
+
+  private refreshHeader(): void {
+    if (this.stopped) return;
+    const activeFile = this.pendingActiveFile;
     let memorySummary = 'No stored memories yet.';
     if (TemporalMemoryEngine.hasStoreArtifacts(this.workspaceDir)) {
       try {
         memorySummary = this.memory.getSummary();
       } catch (error) {
-        console.error(`[HyperSABMemory :: Hook] Could not read memory summary for ${relativePath}:`, error);
+        console.error(`[HyperSABMemory :: Hook] Could not read memory summary for ${activeFile ?? ''}:`, error);
         memorySummary = 'Memory summary unavailable';
       }
     }
 
-    // Update state header
     const state: HarnessState = {
       workspaceName: path.basename(this.workspaceDir),
-      activeFile: relativePath,
+      workspaceDir: this.workspaceDir,
+      activeFile,
       modifiedFiles: Array.from(this.modifiedFiles),
       memorySummary,
       structuralGraphSummary: this.graph.getGraphSummary()
     };
 
     this.lastStateHeader = this.harness.generateHeader(state);
-    console.log(`[HyperSABMemory :: Hook] Re-synthesized state after edit on [${relativePath}]`);
+    console.log(`[HyperSABMemory :: Hook] Re-synthesized state after edit on [${activeFile ?? ''}]`);
   }
 
   /**

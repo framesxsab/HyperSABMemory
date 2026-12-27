@@ -637,12 +637,12 @@ export class TemporalMemoryEngine {
     const normEvidence = (refs?: MemoryRecord['evidence']) =>
       [...new Set(
         (refs ?? [])
-          .map((ref) => `${ref.path.replace(/\\/g, '/').toLowerCase()}\0${ref.sha256.toLowerCase()}\0${ref.sourceKind ?? ''}`)
+          .map((ref) => `${ref.path.replace(/\\/g, '/').trim()}\0${ref.sha256.toLowerCase()}\0${ref.sourceKind ?? ''}`)
       )]
         .sort()
         .join('\n');
     const normArtifacts = (items?: string[]) =>
-      [...new Set((items ?? []).map((item) => item.replace(/\\/g, '/').trim().toLowerCase()).filter(Boolean))]
+      [...new Set((items ?? []).map((item) => item.replace(/\\/g, '/').trim()).filter(Boolean))]
         .sort()
         .join('\0');
     const normTags = (items?: string[]) =>

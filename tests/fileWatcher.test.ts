@@ -5,6 +5,7 @@ import * as path from 'path';
 import chokidar from 'chokidar';
 import type { FSWatcher } from 'chokidar';
 import { FileWatcherHook } from '../src/hooks/fileWatcher.js';
+import { ContextHarness } from '../src/harness/contextHarness.js';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 
 vi.mock('chokidar', () => ({
@@ -35,6 +36,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const hook of hooks.splice(0)) hook.stop();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   // maxRetries: the hook's fire-and-forget initial git checkpoint can briefly
@@ -68,6 +70,7 @@ function watcherOptions(): chokidar.ChokidarOptions {
 
 describe('FileWatcherHook — event flood taming (C4b)', () => {
   it('handles memory summary read failure gracefully without crashing and recovers on next event', () => {
+    vi.useFakeTimers();
     const workspace = startHook();
     fs.mkdirSync(path.join(workspace, '.hypersabmemory'), { recursive: true });
     fs.writeFileSync(path.join(workspace, '.hypersabmemory', 'memory_store.json'), '[]', 'utf8');
@@ -77,9 +80,13 @@ describe('FileWatcherHook — event flood taming (C4b)', () => {
     const file = path.join(workspace, 'src', 'app.ts');
 
     expect(() => onChange(file)).not.toThrow();
+    expect(summarySpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS);
     expect(console.error).toHaveBeenCalled();
     expect(hooks[0].getLatestHeader()).toContain('Memory summary unavailable');
+
     onChange(file);
+    vi.advanceTimersByTime(FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS);
     expect(summarySpy).toHaveBeenCalledTimes(2);
     expect(hooks[0].getLatestHeader()).toContain('src');
   });
@@ -152,20 +159,85 @@ describe('FileWatcherHook — event flood taming (C4b)', () => {
     expect(modifiedFiles.has(path.relative(workspace, fileB))).toBe(true);
   });
 
-  it('bounds tracked modifiedFiles state across high-churn file event streams', () => {
-    vi.stubEnv('HYPERSABMEMORY_GHOST_PATHS', 'off');
+  it('bounds tracked modifiedFiles state and debounces burst events into a single header generation', () => {
+    vi.useFakeTimers();
     const workspace = startHook();
+    fs.mkdirSync(path.join(workspace, '.hypersabmemory'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.hypersabmemory', 'memory_store.json'), '[]', 'utf8');
+    const headerSpy = vi.spyOn(ContextHarness.prototype, 'generateHeader');
+    const summarySpy = vi.spyOn(TemporalMemoryEngine.prototype, 'getSummary');
     const onChange = fakeWatcher.on.mock.calls.find((args) => args[0] === 'change')?.[1] as (filePath: string) => void;
     const total = FileWatcherHook.MAX_TRACKED_FILES + 50;
 
+    const burstStart = performance.now();
     for (let i = 0; i < total; i++) {
       onChange(path.join(workspace, 'src', `file-${i}.ts`));
     }
+    const burstMs = performance.now() - burstStart;
 
     const modifiedFiles = (hooks[0] as unknown as { modifiedFiles: Set<string> }).modifiedFiles;
     expect(modifiedFiles.size).toBe(FileWatcherHook.MAX_TRACKED_FILES);
     expect(modifiedFiles.has(path.relative(workspace, path.join(workspace, 'src', 'file-0.ts')))).toBe(false);
     expect(modifiedFiles.has(path.relative(workspace, path.join(workspace, 'src', `file-${total - 1}.ts`)))).toBe(true);
-    vi.unstubAllEnvs();
+    expect(headerSpy).not.toHaveBeenCalled();
+    expect(summarySpy).not.toHaveBeenCalled();
+    expect(burstMs).toBeLessThan(500);
+
+    vi.advanceTimersByTime(FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS - 1);
+    expect(headerSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(headerSpy).toHaveBeenCalledTimes(1);
+    expect(summarySpy).toHaveBeenCalledTimes(1);
+    expect(headerSpy.mock.calls[0]?.[0]).toMatchObject({
+      workspaceDir: workspace,
+      activeFile: path.relative(workspace, path.join(workspace, 'src', `file-${total - 1}.ts`))
+    });
+  });
+
+  it('cancels pending header refresh, ignores late events, and closes cleanly on stop()', () => {
+    vi.useFakeTimers();
+    const workspace = startHook();
+    fs.mkdirSync(path.join(workspace, '.hypersabmemory'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.hypersabmemory', 'memory_store.json'), '[]', 'utf8');
+    const headerSpy = vi.spyOn(ContextHarness.prototype, 'generateHeader');
+    const summarySpy = vi.spyOn(TemporalMemoryEngine.prototype, 'getSummary');
+    const onChange = fakeWatcher.on.mock.calls.find((args) => args[0] === 'change')?.[1] as (filePath: string) => void;
+
+    for (let i = 0; i < 20; i++) {
+      onChange(path.join(workspace, 'src', `burst-${i}.ts`));
+    }
+    expect(headerSpy).not.toHaveBeenCalled();
+
+    const hook = hooks[0];
+    hook.stop();
+    // Late event arriving after stop() must not schedule or execute work.
+    onChange(path.join(workspace, 'src', 'late.ts'));
+    // Repeated stop() must be idempotent.
+    expect(() => hook.stop()).not.toThrow();
+
+    vi.advanceTimersByTime(FileWatcherHook.DEFAULT_HEADER_DEBOUNCE_MS * 3);
+    expect(headerSpy).not.toHaveBeenCalled();
+    expect(summarySpy).not.toHaveBeenCalled();
+    expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
+    expect(hook.getLatestHeader()).toBe('');
+  });
+
+  it('handles a 250-event real-timer burst quickly with a single debounced header refresh', async () => {
+    const workspace = startHook({ headerDebounceMs: 60 });
+    const headerSpy = vi.spyOn(ContextHarness.prototype, 'generateHeader');
+    const onChange = fakeWatcher.on.mock.calls.find((args) => args[0] === 'change')?.[1] as (filePath: string) => void;
+
+    const started = performance.now();
+    for (let i = 0; i < 250; i++) {
+      onChange(path.join(workspace, 'src', `burst-${i}.ts`));
+    }
+    const burstMs = performance.now() - started;
+
+    expect(burstMs).toBeLessThan(500);
+    expect(headerSpy).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(headerSpy).toHaveBeenCalledTimes(1);
   });
 });
