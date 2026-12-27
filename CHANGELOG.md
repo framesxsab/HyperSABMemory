@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Maintenance
 
 - **Dev-only `vite` security bump (Issue #6)**: Updated `package-lock.json` via `npm audit fix` (`vite` `8.3.5` → `8.4.6`, compatible with `vitest@4.1.12`) to resolve `GHSA-p4f5-76q4-ffq7`. Both `npm audit` and `npm audit --omit=dev` report `0` vulnerabilities. `better-sqlite3@12.9.0` / `prebuild-install@7.1.3` notice remains tracked upstream.
+- **GitHub Actions Node.js 24 runtime alignment (Issue #7)**: Upgraded `actions/checkout` (`v7`), `actions/setup-node` in `ci.yml` (`v6`, matching `release.yml`), `actions/upload-artifact` (`v7`), and `actions/download-artifact` (`v8`) to verified Node.js 24-native major versions.
 
 ## [1.8.0] - 2026-12-27
 
