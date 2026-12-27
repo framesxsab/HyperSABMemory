@@ -204,7 +204,7 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
     if (!projection.eligible(s.path)) return;
     if (!s.isProtectedMemoryFile) cold.set(s.path, TokenCompressor.estimateTokens(s.safeText ?? ''));
     const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2);
-    if (anchor && (!anchor.excerpt || projection.allowsStatement(anchor.excerpt))) anchors.set(s.path, anchor);
+    if (anchor) anchors.set(s.path, anchor.excerpt && !projection.allowsStatement(anchor.excerpt) ? { line: anchor.line } : anchor);
     onContent?.(s);
   };
   const historicalLinks = new Map<string, string>();
@@ -258,7 +258,8 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
         if (!decision || decisionEvidence.some(item => item.decision === decision)) continue;
         if (verifyQuotedTextClaim({ ...ref, status: 'current', content: lines.join('\n') }, excerpt).status !== 'supported') continue;
         const rationaleLine = lines[index + 1];
-        const rationale = rationaleLine?.length <= 320 && !rationaleLine.includes('<!--') && !rationaleLine.includes('-->') ? rationaleLine.match(/^Rationale: (\S(?:.*\S)?)$/) : null;
+        const rationaleMatch = rationaleLine?.length <= 320 && !rationaleLine.includes('<!--') && !rationaleLine.includes('-->') ? rationaleLine.match(/^Rationale: (\S(?:.*\S)?)$/) : null;
+        const rationale = rationaleMatch && projection.allowsStatement(rationaleMatch[1]) ? rationaleMatch : null;
         decisionEvidence.push({ decision, sourcePath: ref.path, sha256: ref.sha256, line: index + 1, excerpt, ...(rationale ? { rationale: { text: rationale[1], line: index + 2, excerpt: rationaleLine } } : {}) });
       }
     }

@@ -11,6 +11,7 @@ export interface GroundedTiming { candidateMs: number; rankingMs: number; indexi
 
 export interface GroundedSearchOptions {
   allowsDecision?: (value: string) => boolean;
+  allowsStatement?: (value: string) => boolean;
   precomputedCandidates?: ScoredMemoryRecord[];
   preinspectedSources?: Map<string, TaskSourceContentInspection> | TaskSourceContentInspection[];
   sharedParentRealCache?: Map<string, string>;
@@ -478,15 +479,19 @@ export function searchGrounded(
   const recorded = verifyRecordedClaims(query, recordedInputs);
   if (recorded.status === 'supported' && !recorded.claims.some(c =>
     c.type === 'recorded_decision' && options?.allowsDecision?.(c.value) === false)) {
-    for (const item of recorded.claims) {
+    const allowedClaims = recorded.claims.filter(c =>
+      c.type === 'recorded_decision' || options?.allowsStatement?.(c.value) !== false);
+    for (const item of allowedClaims) {
       claims.push(item);
       if (!assertions.some(assertion => assertion.sourcePath === item.source.path && assertion.excerpt === item.source.excerpt)) assertions.push({ claim: item.claim, sourcePath: item.source.path, excerpt: item.source.excerpt });
     }
-    relationships.push(...recorded.relationships);
-    for (const relationship of recorded.relationships) {
+    const allowedRelationships = recorded.relationships.filter(r =>
+      options?.allowsStatement?.(r.evidence.excerpt) !== false);
+    relationships.push(...allowedRelationships);
+    for (const relationship of allowedRelationships) {
       if (!assertions.some(assertion => assertion.sourcePath === relationship.evidence.path && assertion.excerpt === relationship.evidence.excerpt)) assertions.push({ claim: `The source explicitly links ${relationship.from} to ${relationship.to}.`, sourcePath: relationship.evidence.path, excerpt: relationship.evidence.excerpt });
     }
-    const structuredPaths = new Set([...recorded.claims.map(item => item.source.path), ...recorded.relationships.map(item => item.evidence.path)]);
+    const structuredPaths = new Set([...allowedClaims.map(item => item.source.path), ...allowedRelationships.map(item => item.evidence.path)]);
     for (const filename of structuredPaths) {
       const key = sourceKey(filename);
       const snapshot = currentSources.get(key);

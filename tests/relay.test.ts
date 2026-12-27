@@ -415,3 +415,128 @@ it('filters superseded decisions before slicing surgical Prior notes and handles
   const briefCleared = executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: t3.id, brief: true })!;
   expect(briefCleared.structuredContent.decisions).toEqual(['Only old']);
 });
+
+it('suppresses exact superseded statements inside active Rationale, surgical excerpts, and linked memory rationale/guidance while preserving active evidence', () => {
+  const { root, save, ledger, input } = fixture();
+  const retired = 'Use SQLite for task coordination.';
+  const active = 'Keep JSON task ledger';
+  const activeMem = 'Validate lease generation before checkpoints.';
+  save(
+    'Architecture.md',
+    `Decision: ${active}\nRationale: Replaced ${retired} because locks differed.\n`
+  );
+  save(
+    'policy.md',
+    `Decision: ${active}\nRationale: ${retired}\n`
+  );
+  save('notes.md', 'Decision: Separate clean note\nRationale: Verified clean rationale.\n');
+  const memory = new TemporalMemoryEngine(root);
+  memory.remember('decision', activeMem, [], {
+    artifacts: ['Architecture.md'],
+    intent: `Supersedes ${retired}`,
+    errorsAndFixes: `Do not revert to ${retired}`
+  });
+  const t = ledger.createAndClaim({
+    goal: 'Validate lease generation before checkpoints',
+    agentId: 'A',
+    acceptanceCriteria: ['ties pass'],
+    sourceRefs: ['Architecture.md', 'notes.md'],
+    decisions: [retired, active, 'Separate clean note']
+  });
+  const task = ledger.checkpoint({
+    taskId: t.id,
+    agentId: 'A',
+    expectedRevision: t.revision,
+    leaseGeneration: t.leaseGeneration,
+    supersededDecisions: [retired],
+    nextAction: 'Check Architecture.md:1'
+  });
+
+  // 1. restoreTaskContext preserves active decisionEvidence without leaking rationale & keeps labeled SUPERSEDED history.
+  const restored = restoreTaskContext(root, task);
+  const activeEv = restored.decisionEvidence.find((e) => e.decision === active);
+  expect(activeEv).toBeDefined();
+  expect(activeEv?.rationale).toBeUndefined();
+  const cleanEv = restored.decisionEvidence.find((e) => e.decision === 'Separate clean note');
+  expect(cleanEv?.rationale?.text).toBe('Verified clean rationale.');
+  expect(restored.capsule).toContain(active);
+  expect(restored.capsule).not.toContain(retired);
+  expect(restored.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+  ]));
+
+  // 2. All MCP task_context modes exclude the superseded text while preserving active evidence & labeled _meta history.
+  const call = (opts: object) => executeTaskTool(root, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...opts })!;
+  for (const opts of [
+    {},
+    { compact: true },
+    { brief: true },
+    { brief: true, includePaths: ['Architecture.md'] },
+    { adaptive: true },
+    { adaptive: true, selection: 'lightweight' },
+    { surgical: true },
+    { surgical: true, sliceMode: 'framing-only' }
+  ]) {
+    const view = call(opts);
+    expect(view.isError).not.toBe(true);
+    const contentText = JSON.stringify(view.content);
+    const structuredText = JSON.stringify(view.structuredContent);
+    expect(contentText).toContain(active);
+    expect(contentText).not.toContain(retired);
+    expect(structuredText).not.toContain(retired);
+    if (!('surgical' in opts) && !('includePaths' in opts)) {
+      const metaPins = (view._meta?.decisionPins ?? []) as Array<{ decision: string; classification: string }>;
+      expect(metaPins).toEqual(expect.arrayContaining([
+        expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+      ]));
+    }
+  }
+
+  // 3. brief retains the legitimate active memory statement while stripping leaking rationale/guidance fields.
+  const brief = call({ brief: true });
+  const briefMemories = (brief.structuredContent.memories ?? []) as Array<{ statement: string; rationale?: string; guidance?: string }>;
+  const keptMem = briefMemories.find((m) => m.statement === activeMem);
+  expect(keptMem).toBeDefined();
+  expect(keptMem?.rationale).toBeUndefined();
+  expect(keptMem?.guidance).toBeUndefined();
+
+  // 4. task_grounded_query excludes the retired rationale while keeping original store untouched.
+  const q = executeTaskTool(root, ledger, 'hypersabmemory_task_grounded_query', {
+    taskId: task.id,
+    query: 'What decision rationale was recorded in Architecture.md?'
+  })!;
+  expect(JSON.stringify(q.content)).not.toContain(retired);
+  expect(JSON.stringify(q.structuredContent)).not.toContain(retired);
+
+  // 5. CLI task show / handoff --surgical exclude retired text from active views while preserving labeled SUPERSEDED history.
+  const cli = (...args: string[]) => execFileSync(process.execPath, [resolve('dist/cli/index.js'), ...args], { cwd: root, encoding: 'utf8' });
+  const showText = cli('task', 'show', task.id);
+  expect(showText).not.toMatch(/^\s*Decisions:.*Use SQLite for task coordination\./m);
+  expect(showText).toContain(`SUPERSEDED · decision pins for ${retired}`);
+  const showJson = JSON.parse(cli('task', 'show', task.id, '--json'));
+  expect(showJson.context.decisionPins).toEqual(expect.arrayContaining([
+    expect.objectContaining({ decision: retired, classification: 'SUPERSEDED' })
+  ]));
+  const handoff = cli('handoff', '--surgical', '--task', task.id);
+  expect(handoff).toContain(active);
+  expect(handoff).not.toContain(retired);
+
+  // 6. Original ledger & memory store remain completely intact.
+  const rawMem = memory.getActive().find((r) => r.content === activeMem);
+  expect(rawMem?.intent).toBe(`Supersedes ${retired}`);
+  expect(rawMem?.errorsAndFixes).toBe(`Do not revert to ${retired}`);
+}, 30000);
+
+it('uses deterministic word-boundary matching without semantic inference', () => {
+  const { ledger, input } = fixture();
+  const task = ledger.checkpoint({
+    ...input,
+    decisions: ['v1', 'Keep v10'],
+    supersededDecisions: ['v1']
+  });
+  const projection = projectTask(task);
+  expect(projection.allowsStatement('Rationale: v1')).toBe(false);
+  expect(projection.allowsStatement('1| Rationale: Use v1.')).toBe(false);
+  expect(projection.allowsStatement('Rationale: Keep v10')).toBe(true);
+  expect(projection.allowsStatement('Rationale: Migrate to v1beta')).toBe(true);
+});

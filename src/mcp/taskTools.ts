@@ -64,7 +64,11 @@ function crossFileAnswer(workspaceDir: string, task: TaskRecord, sources: TaskSo
   const stale = inspected.filter(item => item.status !== 'current').map(({ content: _content, ...item }) => item);
   if (stale.length) return empty('STALE_EVIDENCE', 'A supporting source is changed, missing or unavailable.', { staleSources: stale });
   const verified = findDecisionClaims(workspaceDir, refs, 'decision rationale constraint');
-  if (verified?.claims.some(c => c.type === 'recorded_decision' && !projectTask(task).allowsDecision(c.value))) {
+  const proj = projectTask(task);
+  if (verified?.claims.some(c =>
+    (c.type === 'recorded_decision' && !proj.allowsDecision(c.value)) ||
+    (c.type !== 'recorded_decision' && !proj.allowsStatement(c.value))
+  )) {
     return empty('INSUFFICIENT_EVIDENCE', 'Decision superseded for this task.');
   }
   if (!verified) {
@@ -495,7 +499,7 @@ function taskAnswerBundle(
     const answer = result.answer as { text: string; sources: Array<{ path: string; sha256: string; line: number; excerpt: string }> } | undefined;
     if (!answer) continue;
     const decision = result.claims.find(claim => claim.type === 'recorded_decision')?.value;
-    if (!decision || !task.decisions.includes(decision)) continue;
+    if (!decision || !task.decisions.includes(decision) || !projection.allowsStatement(constraint)) continue;
     links.push({ decision, constraint, attribution: 'source_recorded', taskDecisionMatch: 'exact_text_unverified', answer: answer.text, sources: answer.sources });
   }
   const references = new Map<string, TaskSource>();
@@ -730,11 +734,13 @@ function taskAnswerBundle(
       }
     }
     const briefMemories = selectedCandidateMeta.map(item => {
+      const safeGuidance = item.guidance && projection.allowsStatement(item.guidance) ? item.guidance : undefined;
+      const safeRationale = item.rationale && projection.allowsStatement(item.rationale) ? item.rationale : undefined;
       const unnamedRefs = item.matchedSources.filter(
         ref =>
           !item.statement.includes(ref) &&
-          !(item.guidance && item.guidance.includes(ref)) &&
-          !(item.rationale && item.rationale.includes(ref))
+          !(safeGuidance && safeGuidance.includes(ref)) &&
+          !(safeRationale && safeRationale.includes(ref))
       );
       const projectedSources =
         item.evidenceSources && (item.evidenceState !== 'current' || item.evidenceSources.length > 1)
@@ -751,8 +757,8 @@ function taskAnswerBundle(
         evidenceState: item.evidenceState,
         ...(projectedSources ? { evidenceSources: projectedSources } : {}),
         ...(item.supersedesIds ? { supersedesIds: item.supersedesIds } : {}),
-        ...(item.rationale ? { rationale: item.rationale } : {}),
-        ...(item.guidance ? { guidance: item.guidance } : {}),
+        ...(safeRationale ? { rationale: safeRationale } : {}),
+        ...(safeGuidance ? { guidance: safeGuidance } : {}),
         ...(unnamedRefs.length ? { refs: unnamedRefs } : {})
       };
     });
@@ -919,7 +925,7 @@ function taskAnswerBundle(
   };
 }
 
-function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsDecision: (value: string) => boolean) {
+function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsStatement: (value: string) => boolean) {
   const focused = query.replace(/\b(?:find|implementation|implementations|implemented|implementing|tests?|tested|testing|verify|verified|verification|routes?|routed|endpoints?|interfaces?|mcp|exposed|expose|exposes|configuration|config|settings?|decisions?|rationale)\b/gi, ' ');
   const roleQuery = tokenizeSearchQuery(focused).length >= 2 ? focused : query;
   const subjectTerms = new Set(tokenizeSearchQuery(roleQuery));
@@ -988,7 +994,7 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
         }
         if (!claim || !verification) continue;
         if (item.role === 'decision') {
-          if (!allowsDecision(trimmed.replace(/^Decision:\s*/i, ''))) continue;
+          if (!allowsStatement(trimmed)) continue;
           if (/[`\r\n]/.test(source.path) || trimmed.includes('`')) continue;
         } else {
           const quoted = searchGrounded(hybrid, workspaceDir, `Does \`${source.path}\` contain \`${trimmed}\`?`, [source]);
@@ -1010,8 +1016,8 @@ function evidenceBundle(query: string, grounded: GroundedResult, hybrid: HybridS
   });
 }
 
-function finishGroundedQuery(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsDecision: (value: string) => boolean) {
-  const requirements = evidenceBundle(query, grounded, hybrid, workspaceDir, sources, allowsDecision);
+function finishGroundedQuery(query: string, grounded: GroundedResult, hybrid: HybridSearchEngine, workspaceDir: string, sources: TaskSource[], allowsStatement: (value: string) => boolean) {
+  const requirements = evidenceBundle(query, grounded, hybrid, workspaceDir, sources, allowsStatement);
   const referenceKey = (source: TaskSource) => `${sourceKey(source.path)}\0${source.sha256}`;
   const references = [
     ...grounded.evidence.map(item => item.source),
@@ -1319,7 +1325,18 @@ export function executeTaskTool(
     if (name === 'hypersabmemory_task_grounded_query') {
       const projection = projectTask(ledger.get(taskId));
       const task = projection.active;
-      const eligibleRecord = (record: MemoryRecord) => projection.allowsStatement(record.content);
+      const sanitizeMemoryRecord = (record: MemoryRecord): MemoryRecord | null => {
+        if (!projection.allowsStatement(record.content)) return null;
+        const dropIntent = record.intent !== undefined && !projection.allowsStatement(record.intent);
+        const dropGuidance = record.errorsAndFixes !== undefined && !projection.allowsStatement(record.errorsAndFixes);
+        if (!dropIntent && !dropGuidance) return record;
+        const cleaned = { ...record };
+        if (dropIntent) delete cleaned.intent;
+        if (dropGuidance) delete cleaned.errorsAndFixes;
+        return cleaned;
+      };
+      const filterMemoryRecords = (items: MemoryRecord[]) =>
+        items.map(sanitizeMemoryRecord).filter((item): item is MemoryRecord => item !== null);
       const sources = [...task.sourceRefs, ...task.evidenceRefs];
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];
@@ -1327,12 +1344,15 @@ export function executeTaskTool(
       if (crossFile) return result(crossFile);
       if (isExplicitGroundedQuery(query)) {
         const snapshot = new TemporalMemoryEngine(workspaceDir).getActiveSnapshot();
-        const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => snapshot.records.filter(eligibleRecord) });
-        const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, { allowsDecision: projection.allowsDecision });
-        return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsDecision));
+        const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => filterMemoryRecords(snapshot.records) });
+        const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, {
+          allowsDecision: projection.allowsDecision,
+          allowsStatement: projection.allowsStatement
+        });
+        return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
       }
       const memory = new TemporalMemoryEngine(workspaceDir);
-      const active = memory.getActive().filter(eligibleRecord);
+      const active = filterMemoryRecords(memory.getActive());
       const scope = new Set(sources.map(source => sourceKey(source.path)));
       const queryTerms = new Set(tokenizeSearchQuery(query));
       const indexed = new Map<string, Array<Set<string>>>();
@@ -1360,11 +1380,14 @@ export function executeTaskTool(
         records.push({ id: `source_ref:${source.path}`, category: 'general', content: excerpt, artifacts: [source.path], status: 'active', timestamp: new Date().toISOString() });
       }
       const hybrid = new HybridSearchEngine(workspaceDir, { getActive: () => [...active, ...records] });
-      const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, { allowsDecision: projection.allowsDecision });
+      const grounded = searchGrounded(hybrid, workspaceDir, query, sources, conflicts, undefined, {
+        allowsDecision: projection.allowsDecision,
+        allowsStatement: projection.allowsStatement
+      });
       const reported = new Set(grounded.staleSources.map(source => sourceKey(source.path)));
       grounded.staleSources.push(...stale.filter(source => !reported.has(sourceKey(source.path))));
       if (grounded.status === 'INSUFFICIENT_EVIDENCE' && !grounded.evidence.length && grounded.staleSources.length) grounded.status = 'STALE_EVIDENCE';
-      return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsDecision));
+      return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
     }
     const agentId = stringArg(args, 'agentId', true)!;
     if (name === 'hypersabmemory_task_claim') {

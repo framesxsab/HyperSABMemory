@@ -1588,7 +1588,8 @@ export function buildSurgicalEditSlice(
       mandatoryLines.push(`DRIFTED ${JSON.stringify(pin.path)} (${pin.sha256.slice(0, 8)}->${liveSha.slice(0, 8)})`);
       const d = diffNotes.get(pin.path);
       if (d) {
-        mandatoryLines.push(`  Diff(data): ${JSON.stringify(d.summary.replace(/\r?\n/g, ' | '))}`);
+        const filtered = d.summary.split(/\r?\n/).filter(projection.allowsStatement).join(' | ');
+        if (filtered) mandatoryLines.push(`  Diff(data): ${JSON.stringify(filtered)}`);
       }
     } else if (pin.classification === 'VERIFIED') {
       mandatoryLines.push(`Current ${JSON.stringify(pin.path)} sha256:${pin.sha256}`);
