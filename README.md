@@ -16,9 +16,11 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
-## What's new in 1.9.0 (development, unpublished)
+## What's new in 1.9.0-preview.1 (local preview candidate)
 
-Focused on **intelligent session continuity** for switching coding agents, recovering interrupted sessions, and keeping context compact and relevant — fully local-first and offline-capable (no mandatory cloud/paid APIs, no version bump yet).
+Focused on **intelligent session continuity** for switching coding agents, recovering interrupted sessions, and keeping context compact and relevant — fully local-first and offline-capable (no mandatory cloud/paid APIs).
+
+- **Start here**: [90-second demo](docs/DEMO_V190.md) | [5-minute external tester guide](docs/PREVIEW_TESTER_GUIDE.md) | [Release notes](docs/RELEASE_NOTES_v1.9.0-preview.1.md) | [Feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md)
 
 - **One-command cross-agent recovery (`hypersabmemory recover`)**:
   ```bash
@@ -30,7 +32,7 @@ Focused on **intelligent session continuity** for switching coding agents, recov
 - **Automatic secret-redacted session recovery (`.hypersabmemory/session_recovery.json`)**: Incrementally records bounded relative file paths, redacted task metadata, and lifecycle outcomes from `FileWatcherHook`, authenticated `RelayLifecycleEngine` transitions, and `taskWorkflow`. Distinguishes **observed**, **inferred**, and **unknown** fields honestly — never fabricates missing objectives or stores secrets/transcripts.
 - **Intelligent context compression**: Fixes the reproduced `TokenCompressor.compressText()` token overflow at budgets `0–24`, adds surrogate-pair-safe `sliceUtf16Safe()` and priority-based `compressStructuredSections()`, and protects objectives, blockers, next actions, warnings, and delimiters in `contextBlock`, `contextHarness`, `handoff`, and `recover`.
 - **Faster snapshot-cached hybrid search**: `HybridSearchEngine` caches an inverted posting index keyed by `ActiveMemorySnapshotToken` (invalidated immediately on writes, forgets, supersedes, and external same-size/same-mtime rewrites) and eliminates double tokenization in fused `search()`. On a 500-record corpus: BM25 warm avg `4.69 ms → 2.07 ms` (`2.27×`), fused `search()` warm avg `21.41 ms → 2.26 ms` (`9.47×`).
-- **Dashboard Session Continuity**: Adds read-only loopback-guarded `GET /api/recovery` and an XSS-escaped **Session Continuity** card in `hypersabmemory dashboard`. See [docs/DEMO_V190.md](docs/DEMO_V190.md) for the 90-second walkthrough, [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for host capability limits across Codex, Claude Code, and Gemini/Antigravity, and the [v1.9.0 preview feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md) to report dogfooding findings.
+- **Dashboard Session Continuity**: Adds read-only loopback-guarded `GET /api/recovery` and an XSS-escaped **Session Continuity** card in `hypersabmemory dashboard`. See [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for host capability limits across Codex, Claude Code, and Gemini/Antigravity.
 
 ## What's new in 1.8.0
 

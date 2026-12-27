@@ -192,9 +192,29 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     expect(claimed.output).not.toContain('UNCLEAN EXIT');
     expect(claimed.output).not.toMatch(/without a clean exit/i);
 
-    // Subsequent read without release still detects active/unreleased state on disk.
+    // Subsequent read without release still detects active/unreleased state on disk,
+    // while Markdown/text clearly label a cleanly acquired recover --claim lease (not a crash).
     const subsequent = runRecover(dir, { format: 'text' });
     expect(subsequent.report.uncleanTerminationDetected).toBe(true);
+    expect(subsequent.output).toContain('ACTIVE LEASE');
+    expect(subsequent.output).not.toContain('UNCLEAN EXIT');
+
+    const mdAfterCleanClaim = runRecover(dir, { format: 'handoff' });
+    expect(mdAfterCleanClaim.output).toContain('active lease — not yet released');
+    expect(mdAfterCleanClaim.output).not.toContain('unclean exit detected');
+    expect(mdAfterCleanClaim.output).not.toMatch(/without a clean exit/i);
+
+    // Genuine interruption detection: if a second task was NOT cleanly released before --claim,
+    // subsequent recover --format handoff MUST still report the prior unclean termination.
+    const t2 = startTask(dir, { goal: 'Interrupted task check', sourcePaths: ['app.ts'], agent: 'claude-code', nextAction: 'Finish fix' });
+    checkpointTask(dir, t2.shortId, { agent: 'claude-code', summary: 'Crashed mid-edit', nextAction: 'Inspect diff' });
+    const claimAfterCrash = runRecover(dir, { taskId: t2.shortId, agent: 'claude-code', claim: true, format: 'handoff' });
+    expect(claimAfterCrash.report.uncleanTerminationDetected).toBe(true);
+    expect(claimAfterCrash.output).toContain('unclean exit detected');
+
+    const mdAfterCrashClaim = runRecover(dir, { taskId: t2.shortId, format: 'handoff' });
+    expect(mdAfterCrashClaim.report.uncleanTerminationDetected).toBe(true);
+    expect(mdAfterCrashClaim.output).toContain('unclean exit detected');
   }, 15_000);
 
   it('never emits empty trailing headings under tight budgets, prioritizes non-seeded memories, and supports --cwd + --tags', () => {

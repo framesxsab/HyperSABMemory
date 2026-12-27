@@ -16,7 +16,7 @@ const manifest = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'
 const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run through npm run test:upgrade');
 const versions = process.argv.slice(2);
-if (!versions.length) versions.push('1.4.0', '1.4.1', '1.5.0-preview.1');
+if (!versions.length) versions.push('1.4.0', '1.4.1', '1.5.0-preview.1', '1.8.0');
 const exactVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 assert.ok(versions.every(version => {
   const match = exactVersion.exec(version);

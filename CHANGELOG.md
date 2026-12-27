@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0-preview.1] - 2026-12-27
+
+Opt-in developer preview (`--tag preview`) delivering **intelligent session continuity**, **task-scoped secret-redacted recovery**, **one-command cross-agent handoffs**, **priority-based context compression**, and **snapshot-cached hybrid search** — fully local-first and offline-capable with zero paid services required.
+
+### Fixed (v1.9.0-preview.1 Distribution & Dogfooding Hardening)
+
+- **Git porcelain filename parsing (`src/harness/sessionRecovery.ts`)**: Switched `readGitState()` to NUL-delimited `git status --porcelain -z -uno` and `git ls-files --others --exclude-standard -z` without `.trim()`, preventing the leading character of the first modified filename from being dropped and handling spaces/renames cleanly.
+- **Active-lease vs unclean-exit accuracy (`src/cli/recoverCommand.ts`)**: `recover --claim` now preserves the pre-claim termination state (never reporting a false `UNCLEAN EXIT` after a clean `task release`). Subsequent `recover --format handoff` / text reads while that cleanly acquired lease remains active display `(active lease — not yet released)` / `ACTIVE LEASE` instead of warning that the prior session crashed; claiming an actually interrupted task tags `*_after_unclean` so genuine interruption warnings remain visible until a clean release (and expired leases always warn).
+- **Compression & recovery UX (`src/harness/tokenCompressor.ts`, `src/cli/recoverCommand.ts`, `src/cli/program.ts`, `src/memory/taskLedger.ts`, `src/cli/taskWorkflow.ts`, `src/cli/memoryCommands.ts`, `src/cli/setupOutput.ts`)**: Eliminated empty trailing headings under tight budgets, interpolated `${estimatedTokens}/${MAX_CAPSULE_TOKENS}` in `CAPSULE_BUDGET_EXCEEDED`, prioritized non-seeded decisions over `[seeded]` layout facts in `recover`, added `--cwd <path>` and `--json` aliases on `recover`, added `task start` guidance on `empty`/`git_only` states in `recover`/`status`, added `--tags <csv>` alias on `remember`, clarified single-host default and 17 interactive / 18 total `full`-profile MCP tools, reconciled `Rules.md` `R-2` and `watch` help text, and excluded `!dist/eval/relayProof.*` from published npm tarballs.
+- **Upgrade regression baseline (`scripts/upgrade-regression.mjs`)**: Added published `1.8.0` alongside `1.4.0`, `1.4.1`, and `1.5.0-preview.1`.
+
 ### Fixed (v1.9.0 Hardening — Codex Review Defects 1–9)
 
 - **Task-scoped, revision-aware recovery (`schemaVersion: 2`, `src/harness/sessionRecovery.ts`)**: Segregated snapshots strictly under `tasks[taskId]` and `unscoped`, preventing cross-task leakage of decisions, checks, files, blockers, or next actions (preserving original path casing). Added `withFileLock` + `writeAtomicText` concurrency safety, corrupt-snapshot backup/warning (`.corrupt.bak`), and in-memory migration of legacy `v1` snapshots.

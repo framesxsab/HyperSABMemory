@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.9.0-preview.1",
+  "evaluatedAt": "2026-12-27T17:53:14.000Z",
+  "status": "bootstrap_local_only",
+  "hostedCiStatus": "pending_push",
+  "qualifiedArtifactRunId": null,
+  "ciRunUrl": null,
+  "candidateCommit": null,
+  "tarballFilename": "hypersabmemory-1.9.0-preview.1.tgz",
+  "tarballSizeKb": 608.3,
+  "tarballUnpackedMb": 2.9,
+  "tarballFileCount": 270,
+  "tarballShasumSha1": "d1fd767ecdc9ba9e4796fa62d71bcd13d11949f0",
+  "tarballIntegrity": "sha512-Esjtfwa5X7sHNko+1iJCmNKyXNMgvOkh7Fj4Y2ojzjCEJWe3FlfBbKpIHp5wNx7eBv4Ozcfdliq2CBViwODZOg==",
+  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "srcFileCount": 72,
+  "srcTreeSha256": "d561a46e21adbb7338d923295d8414afc4befe466936deaaa2b5d9c924322fbb",
+  "previewVerification": {
+    "localPreQualification": {
+      "passed": true,
+      "fullSuiteSinglePass": "84/85 files, 750/751 tests (1 new test CLAIM_CONFLICT fixed; recoverCommand.test.ts re-run 9/9 passed)",
+      "memoryBench": "8/8 passed (0 stale/forgotten leaks)",
+      "retrievalBaseline": "passed: true (recallAt5: 1, MRR: 1, staleLeaks: 0, p50: 1.48 ms, p95: 3.69 ms, estimatedTokens: 276/1500)",
+      "packageSmoke": "passed: hypersabmemory@1.9.0-preview.1 (608.3 kB packed, 2.9 MB unpacked, 270 files, 0 relayProof entries)",
+      "upgradeRegression": {
+        "passed": true,
+        "versions": [
+          "1.4.0",
+          "1.4.1",
+          "1.5.0-preview.1",
+          "1.8.0"
+        ]
+      }
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0
+    },
+    "note": "Local bootstrap acceptance ledger prepared before any remote push or tag. Bind hosted CI workflow run ID, 40-char commit SHA, tarballSha256, and contentManifestSha256 from the authorized release workflow run prior to OIDC preview publication."
+  }
+}

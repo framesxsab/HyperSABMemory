@@ -135,6 +135,16 @@ function readRelevantMemories(workspaceDir: string, report: SessionRecoveryRepor
   }
 }
 
+function isFreshCleanActiveClaim(report: SessionRecoveryReport): boolean {
+  const ev = report.observed.lastSessionActivity?.lastEvent;
+  return Boolean(
+    report.uncleanTerminationDetected &&
+    report.observed.leaseStatus === 'active' &&
+    ev?.kind === 'recover_claim' &&
+    !String(ev.outcome ?? '').includes('after_unclean')
+  );
+}
+
 function formatHandoffMarkdown(
   workspaceDir: string,
   report: SessionRecoveryReport,
@@ -143,9 +153,16 @@ function formatHandoffMarkdown(
 ): string {
   const obs = report.observed;
   const memoryFacts = readRelevantMemories(workspaceDir, report, budget);
+  const freshActiveClaim = isFreshCleanActiveClaim(report);
+
+  const statusSuffix = freshActiveClaim
+    ? ' (active lease — not yet released)'
+    : report.uncleanTerminationDetected
+      ? ' (unclean exit detected)'
+      : '';
 
   const statusItems = [
-    `Status: ${report.recoveryStatus}${report.uncleanTerminationDetected ? ' (unclean exit detected)' : ''}${report.snapshotStatus === 'corrupt' ? ' (snapshot corrupt — recovered from ledger/git)' : ''}`,
+    `Status: ${report.recoveryStatus}${statusSuffix}${report.snapshotStatus === 'corrupt' ? ' (snapshot corrupt — recovered from ledger/git)' : ''}`,
     ...(report.activeTaskShortId
       ? [`Task: ${report.activeTaskShortId} [${obs.taskState ?? 'unknown'} r${obs.revision ?? 0}]${obs.owner ? ` owner:${obs.owner}` : ' unclaimed'}${obs.leaseStatus ? ` lease:${obs.leaseStatus}` : ''}`]
       : []),
@@ -154,6 +171,18 @@ function formatHandoffMarkdown(
       ? [`Git: ${obs.git.branch ?? 'detached'}${obs.git.head ? ` @ ${obs.git.head}` : ''}${obs.git.dirtyFiles.length ? ` | ${obs.git.dirtyFiles.length} dirty file(s)` : ' | clean'}`]
       : ['Git: unavailable'])
   ];
+
+  const warningItems = freshActiveClaim
+    ? [
+        ...report.warnings.filter((w) => !/clean exit/i.test(w)).map((w) => `- ${w}`),
+        `- Lease is actively held by ${obs.owner ?? 'current agent'} (acquired via recover --claim; run \`hypersabmemory task release\` when finished).`
+      ]
+    : [
+        ...report.warnings.map((w) => `- ${w}`),
+        ...(report.uncleanTerminationDetected && obs.leaseStatus === 'active'
+          ? ['- Note: lease is still active (not yet released). Run `hypersabmemory task release` for a clean handoff, or review changed files if the prior agent crashed.']
+          : [])
+      ];
 
   const candidateItems = report.candidateTasks.map(
     (c, idx) =>
@@ -185,13 +214,13 @@ function formatHandoffMarkdown(
           items: [obs.objective]
         }]
       : []),
-    ...(report.warnings.length > 0
+    ...(warningItems.length > 0
       ? [{
           id: 'warnings',
           protect: true,
           priority: 94,
           heading: '## Warnings & invalidated evidence',
-          items: report.warnings.map((w) => `- ${w}`)
+          items: warningItems
         }]
       : []),
     ...(candidateItems.length > 0
@@ -277,12 +306,12 @@ function formatHandoffMarkdown(
           items: obs.completedWork.map((w) => `- ${w}`)
         }]
       : []),
-    ...(report.inferred.length > 0
+    ...((freshActiveClaim ? report.inferred.filter((line) => !/clean exit/i.test(line)) : report.inferred).length > 0
       ? [{
           id: 'inferred',
           priority: 40,
           heading: '## Inferred (unverified leads)',
-          items: report.inferred.map((line) => `- ${line}`)
+          items: (freshActiveClaim ? report.inferred.filter((line) => !/clean exit/i.test(line)) : report.inferred).map((line) => `- ${line}`)
         }]
       : []),
     ...((report.recoveryStatus === 'git_only' || report.recoveryStatus === 'empty') && report.candidateTasks.length === 0
@@ -332,13 +361,30 @@ function formatTextReport(
   options: { explain?: boolean; claimedLine?: string }
 ): string {
   const obs = report.observed;
+  const freshActiveClaim = isFreshCleanActiveClaim(report);
+  const textStatusSuffix = freshActiveClaim
+    ? ' · ACTIVE LEASE'
+    : report.uncleanTerminationDetected
+      ? ' · UNCLEAN EXIT'
+      : '';
+  const textWarningItems = freshActiveClaim
+    ? [
+        ...report.warnings.filter((w) => !/clean exit/i.test(w)).map((w) => `  ! ${w}`),
+        `  i Lease is actively held by ${obs.owner ?? 'current agent'} (acquired via recover --claim; run \`hypersabmemory task release\` when finished).`
+      ]
+    : [
+        ...report.warnings.map((w) => `  ! ${w}`),
+        ...(report.uncleanTerminationDetected && obs.leaseStatus === 'active'
+          ? ['  i Note: lease is still active (not yet released). Run `hypersabmemory task release` for a clean handoff, or review changed files if the prior agent crashed.']
+          : [])
+      ];
   const sections = [
     {
       id: 'head',
       protect: true,
       priority: 100,
       items: [
-        `HyperSABMemory Recovery [${report.recoveryStatus}${report.uncleanTerminationDetected ? ' · UNCLEAN EXIT' : ''}${report.snapshotStatus === 'corrupt' ? ' · SNAPSHOT CORRUPT' : ''}]`,
+        `HyperSABMemory Recovery [${report.recoveryStatus}${textStatusSuffix}${report.snapshotStatus === 'corrupt' ? ' · SNAPSHOT CORRUPT' : ''}]`,
         ...(report.activeTaskShortId
           ? [`Task: ${report.activeTaskShortId} [${obs.taskState ?? 'unknown'} r${obs.revision ?? 0}] owner=${obs.owner ?? 'unclaimed'} lease=${obs.leaseStatus ?? 'unknown'}`]
           : []),
@@ -346,18 +392,13 @@ function formatTextReport(
         ...(obs.objective ? [`Objective: ${obs.objective}`] : (report.candidateTasks.length ? [] : ['Objective: (unknown)']))
       ]
     },
-    ...(report.warnings.length > 0
+    ...(textWarningItems.length > 0
       ? [{
           id: 'warn',
           protect: true,
           priority: 95,
           heading: 'Warnings:',
-          items: [
-            ...report.warnings.map((w) => `  ! ${w}`),
-            ...(report.uncleanTerminationDetected && obs.leaseStatus === 'active'
-              ? ['  i Note: lease is still active (not yet released). Run `hypersabmemory task release` for a clean handoff, or review changed files if the prior agent crashed.']
-              : [])
-          ]
+          items: textWarningItems
         }]
       : []),
     ...(report.candidateTasks.length > 0
@@ -608,7 +649,12 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
         taskRevision: resumed.task.revision,
         objective: resumed.task.goal,
         nextAction: resumed.task.nextAction,
-        lastEvent: { kind: 'recover_claim', actor: resumed.agentId, outcome: resumed.action, at: new Date().toISOString() }
+        lastEvent: {
+          kind: 'recover_claim',
+          actor: resumed.agentId,
+          outcome: initial.uncleanTerminationDetected ? `${resumed.action}_after_unclean` : resumed.action,
+          at: new Date().toISOString()
+        }
       });
     }
   }
