@@ -18,6 +18,7 @@ import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
 import { readPersistedTaskTraces, type PersistedTaskTraceEvent } from '../harness/relay.js';
 import { restoreTaskContext } from '../harness/taskContext.js';
+import { captureSessionRecovery } from '../harness/sessionRecovery.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
@@ -315,6 +316,25 @@ export class DashboardServer {
           );
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ nodes: data.nodes, edges }));
+          return;
+        }
+
+        // Endpoint: /api/recovery (read-only session continuity snapshot)
+        if (url.pathname === '/api/recovery') {
+          if (!this.isAllowedLocalHost(req.headers.host)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Forbidden host' }));
+            return;
+          }
+          if (req.method !== 'GET') {
+            res.writeHead(405, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Method not allowed' }));
+            return;
+          }
+          const taskId = url.searchParams.get('taskId') || undefined;
+          const recovery = captureSessionRecovery(this.workspaceDir, { taskId });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(recovery));
           return;
         }
 
@@ -678,6 +698,16 @@ export class DashboardServer {
     .gap-badge { color:#ffbd76; background:rgba(255,180,84,0.12); border-color:rgba(255,180,84,0.4); margin-right:6px }
     .trace-receipt { background:#06121b; border:1px dashed #2a4859; border-radius:6px; padding:8px 10px; font-size:11.5px; color:#b9d0e2; margin-top:6px }
     .trace-receipt code { color:#69e7c1 }
+    #recovery-card { grid-column: 1 / -1; }
+    .rec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 8px; }
+    .rec-box { border: 1px solid var(--hairline); padding: 10px 12px; min-width: 0; }
+    .rec-box h4 { margin: 0 0 6px; font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.12em; color: var(--fg-dim); }
+    .rec-box p, .rec-box li { margin: 0; font-size: 12px; color: var(--fg); overflow-wrap: break-word; }
+    .rec-box ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+    .rec-cmd { display: inline-block; margin-top: 10px; padding: 3px 8px; border: 1px solid var(--hairline); color: var(--accent); font-size: 11px; }
+    .rec-warn { color: #ff8e84; }
+    .rec-ok { color: #69e7c1; }
+    .rec-meta { color: var(--fg-dim); font-size: 11px; margin-top: 8px; }
     .refresh-controls { display:inline-flex; align-items:center; gap:10px }
     #refresh-now { background:transparent; color:var(--fg-dim); border:1px solid var(--border); border-radius:4px; padding:2px 8px; font:11px var(--mono); cursor:pointer }
     #refresh-now:hover { color:var(--accent); border-color:var(--accent) }
@@ -729,6 +759,13 @@ export class DashboardServer {
         <span class="pane-meta">git · local only</span>
       </div>
       <ul class="history-list" id="history-log"><li class="empty">fetching checkpoints…</li></ul>
+    </section>
+    <section class="card" id="recovery-card" aria-label="Session Continuity">
+      <div class="pane-head">
+        <span class="pane-label">Session Continuity</span>
+        <span class="pane-meta" id="recovery-status">syncing…</span>
+      </div>
+      <div id="recovery-body"><p class="empty">checking recovery snapshot…</p></div>
     </section>
     <section class="card" id="relay" aria-label="Agent Relay Timeline">
       <h2>Agent Relay Timeline</h2>
@@ -1002,9 +1039,59 @@ export class DashboardServer {
         return '<li><span class="cat">[' + esc(t.state) + ']</span><span class="fact">' + esc(t.shortId) + ' r' + t.revision + ' · ' + esc(t.goal) + (t.nextAction ? ' → ' + esc(t.nextAction) : '') + '</span><span class="date">' + esc(lease + stale) + '</span></li>';
       }).join('');
     }
+    function renderRecoveryCard(r) {
+      if (!r || !r.observed) return '<p class="empty">Recovery status unavailable.</p>';
+      var obs = r.observed;
+      var statusBadge = '<span class="prov-pill ' + (r.uncleanTerminationDetected ? 'prov-fail' : (r.recoveryStatus === 'complete' ? 'prov-pass' : 'prov-unknown')) + '">' +
+        esc(r.recoveryStatus) + (r.uncleanTerminationDetected ? ' · unclean exit' : '') + '</span>';
+      var warnHtml = (r.warnings && r.warnings.length)
+        ? '<p class="rec-warn">' + r.warnings.map(function (w) { return '! ' + esc(w); }).join('<br>') + '</p>'
+        : '';
+      var objText = obs.objective ? esc(obs.objective) : '<span class="empty">unknown (not recorded)</span>';
+      var nextHtml = (obs.nextActions && obs.nextActions.length)
+        ? '<ul>' + obs.nextActions.map(function (n) { return '<li>→ ' + esc(n) + '</li>'; }).join('') + '</ul>'
+        : '<p class="empty">unknown (not recorded)</p>';
+      var blockerItems = (obs.blockers || []).concat(obs.openIssues || []);
+      var blockerHtml = blockerItems.length
+        ? '<ul>' + blockerItems.map(function (b) { return '<li class="rec-warn">' + esc(b) + '</li>'; }).join('') + '</ul>'
+        : '<p class="empty">none recorded</p>';
+      var fileHtml = (obs.relevantFiles && obs.relevantFiles.length)
+        ? '<ul>' + obs.relevantFiles.slice(0, 6).map(function (f) {
+            var stale = r.staleSources && r.staleSources.indexOf(f) >= 0;
+            return '<li>' + esc(f) + (stale ? ' <span class="rec-warn">[stale]</span>' : '') + '</li>';
+          }).join('') + '</ul>'
+        : '<p class="empty">none observed</p>';
+      var unknownNote = (r.unknown && r.unknown.length) ? 'unknown: ' + esc(r.unknown.join(', ')) : 'no missing fields';
+      var policyNote = r.retainedPolicy && r.retainedPolicy.excluded
+        ? 'Never stored: ' + esc(r.retainedPolicy.excluded.join(' · '))
+        : '';
+      return '<div class="trace-meta">' + statusBadge +
+        (r.activeTaskShortId ? ' <code>' + esc(r.activeTaskShortId) + '</code>' : '') +
+        (obs.owner ? ' <span>owner: ' + esc(obs.owner) + '</span>' : '') +
+        '</div>' + warnHtml +
+        '<div class="rec-grid">' +
+        '<div class="rec-box"><h4>Active objective</h4><p>' + objText + '</p></div>' +
+        '<div class="rec-box"><h4>Next action</h4>' + nextHtml + '</div>' +
+        '<div class="rec-box"><h4>Blockers &amp; issues</h4>' + blockerHtml + '</div>' +
+        '<div class="rec-box"><h4>Relevant files</h4>' + fileHtml + '</div>' +
+        '</div>' +
+        '<div class="rec-cmd">hypersabmemory recover --format handoff --write HANDOFF.md</div>' +
+        '<p class="rec-meta">' + unknownNote + (policyNote ? '<br>' + policyNote : '') + '</p>';
+    }
+    async function loadRecovery() {
+      var res = await fetch('/api/recovery');
+      var data = await res.json();
+      var badge = document.getElementById('recovery-status');
+      if (badge) {
+        badge.textContent = (data.recoveryStatus || 'unknown') + (data.uncleanTerminationDetected ? ' · unclean exit' : '') + (data.staleSources && data.staleSources.length ? ' · ' + data.staleSources.length + ' stale' : '');
+      }
+      var body = document.getElementById('recovery-body');
+      if (body) body.innerHTML = renderRecoveryCard(data);
+    }
     loadSwarm();
     loadTasks();
     loadTraces();
+    loadRecovery();
     var pollTimer = null;
     var autoRefreshToggle = document.getElementById('auto-refresh-toggle');
     var refreshBtn = document.getElementById('refresh-now');
@@ -1016,6 +1103,7 @@ export class DashboardServer {
       loadTraces();
       loadContext();
       loadSwarm();
+      loadRecovery();
     }
     function pollIfVisible() {
       if (document.hidden || !isAutoRefreshEnabled()) return;

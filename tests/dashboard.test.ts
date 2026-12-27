@@ -541,4 +541,95 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('serves read-only /api/recovery and renders Session Continuity card with XSS escaping', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-recovery-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'auth.ts'), 'export const ok = true;\n', 'utf8');
+    const started = startTask(dir, {
+      goal: 'Recover auth bug seamlessly',
+      sourcePaths: ['src/auth.ts'],
+      agent: 'claude-code',
+      nextAction: 'Verify constant-time compare'
+    });
+    checkpointTask(dir, started.shortId, {
+      agent: 'claude-code',
+      blockers: ['CI fixture pending'],
+      nextAction: 'Verify constant-time compare'
+    });
+    // Mutate file so recovery flags stale source.
+    fs.writeFileSync(path.join(dir, 'src', 'auth.ts'), 'export const ok = false;\n', 'utf8');
+
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: '/api/recovery', method: 'GET', headers: { host: 'evil.example' } },
+          (res) => { res.resume(); resolve(res.statusCode ?? 0); }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      expect(rebindStatus).toBe(403);
+
+      const methodRes = await fetch(`http://127.0.0.1:${port}/api/recovery`, { method: 'DELETE' });
+      expect(methodRes.status).toBe(405);
+
+      const res = await fetch(`http://127.0.0.1:${port}/api/recovery`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      const data = await res.json() as {
+        recoveryStatus: string;
+        activeTaskShortId: string;
+        staleSources: string[];
+        observed: { objective: string; blockers: string[]; nextActions: string[] };
+      };
+      expect(data.activeTaskShortId).toBe(started.shortId);
+      expect(data.observed.objective).toBe('Recover auth bug seamlessly');
+      expect(data.observed.blockers).toContain('CI fixture pending');
+      expect(data.staleSources).toContain('src/auth.ts');
+
+      const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+      const html = await htmlRes.text();
+      expect(html).toContain('id="recovery-card"');
+      expect(html).toContain("fetch('/api/recovery')");
+      expect(html).toContain('hypersabmemory recover --format handoff --write HANDOFF.md');
+
+      // Verify renderRecoveryCard escapes untrusted strings safely.
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const scriptSrc = scriptMatch![1];
+      const escStart = scriptSrc.indexOf('function esc(s)');
+      const escEnd = scriptSrc.indexOf('async function loadData()');
+      const cardStart = scriptSrc.indexOf('function renderRecoveryCard(r)');
+      const cardEnd = scriptSrc.indexOf('async function loadRecovery()');
+      const ctx = vm.createContext({});
+      vm.runInContext(`${scriptSrc.slice(escStart, escEnd)}\n${scriptSrc.slice(cardStart, cardEnd)}`, ctx);
+      const renderRecoveryCard = ctx.renderRecoveryCard as (r: unknown) => string;
+      const escaped = renderRecoveryCard({
+        recoveryStatus: 'partial',
+        uncleanTerminationDetected: true,
+        warnings: ['<img src=x onerror=alert(1)>'],
+        staleSources: ['src/<script>.ts'],
+        unknown: ['verification_results'],
+        observed: {
+          objective: '<script>evil()</script>',
+          nextActions: ['<b>step</b>'],
+          blockers: ['<svg onload=alert(2)>'],
+          openIssues: [],
+          relevantFiles: ['src/<script>.ts']
+        },
+        retainedPolicy: { excluded: ['API keys'] }
+      });
+      expect(escaped).not.toContain('<script>');
+      expect(escaped).not.toContain('<svg onload=');
+      expect(escaped).not.toContain('<img src=x onerror=');
+      expect(escaped).toContain('&lt;script&gt;evil()&lt;/script&gt;');
+      expect(escaped).toContain('[stale]');
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

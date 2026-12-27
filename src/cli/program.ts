@@ -33,6 +33,7 @@ import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
 import { buildHandoffBrief } from './handoffCommand.js';
 import { runRecover, type RecoverFormat } from './recoverCommand.js';
+import { captureSessionRecovery } from '../harness/sessionRecovery.js';
 import { removeInjection } from './removeCommand.js';
 import { setupNextStepsFlow } from './setupOutput.js';
 
@@ -429,7 +430,22 @@ program
       }
     }
     const activeTasks = readActiveTasks(root).length;
+    const recovery = captureSessionRecovery(root);
     console.log(picocolors.cyan(`\nLocal store: ${activeRecords} active memory record(s), ${activeTasks} active task(s)`));
+    console.log(
+      picocolors.cyan(
+        `Session continuity: ${recovery.recoveryStatus}` +
+        (recovery.uncleanTerminationDetected ? ' (unclean exit detected)' : '') +
+        (recovery.staleSources.length > 0 ? ` | ${recovery.staleSources.length} stale source(s)` : '')
+      )
+    );
+    if (recovery.observed.objective) {
+      console.log(picocolors.gray(`  Objective: ${recovery.observed.objective}`));
+    }
+    if (recovery.observed.nextActions.length > 0) {
+      console.log(picocolors.gray(`  Next action: ${recovery.observed.nextActions[0]}`));
+    }
+    console.log(picocolors.gray('  Retained locally: tasks, bounded file paths, SHA-256 pins, redacted status (never secrets or raw transcripts).'));
     console.log(picocolors.cyan('\nAgent tools:'));
     for (const tool of MCP_TOOL_FLOW) {
       console.log(picocolors.gray(`  ${tool}`));

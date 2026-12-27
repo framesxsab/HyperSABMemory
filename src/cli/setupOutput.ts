@@ -7,9 +7,10 @@ import { McpAccessEngine, resolveMcpLaunch, type McpHost } from '../harness/mcpA
 
 export function setupNextStepsFlow(workspaceDir: string, hosts?: McpHost[]): string {
   const access = new McpAccessEngine(workspaceDir);
-  return access.describeFlow({
+  const base = access.describeFlow({
     launch: resolveMcpLaunch(workspaceDir),
     written: [],
     ...(hosts ? { hosts } : {})
   });
+  return `${base}\n\nSession continuity:\n  - Recover or switch agents anytime: hypersabmemory recover\n  - Export portable HANDOFF.md:       hypersabmemory recover --format handoff --write HANDOFF.md`;
 }
