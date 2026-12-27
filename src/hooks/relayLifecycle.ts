@@ -57,6 +57,7 @@ import {
   skipWsAndComments
 } from '../harness/jsonc.js';
 import { inspectTaskSources } from '../harness/taskSources.js';
+import { recordSessionSnapshot } from '../harness/sessionRecovery.js';
 
 export type EventKind =
   | 'start'
@@ -1921,6 +1922,17 @@ export class RelayLifecycleEngine {
           eventId: ev.eventId,
           sourceDigests: Object.fromEntries(paths.map((p) => [p.path, p.sha256]))
         });
+        if (fs.existsSync(path.join(binding.workspaceDir, '.hypersabmemory'))) {
+          recordSessionSnapshot(binding.workspaceDir, {
+            source: 'lifecycle',
+            cleanExit: false,
+            agentId: binding.actor,
+            taskId,
+            modifiedFiles: paths.map((p) => p.path),
+            verificationResults: [ev.checkId ? `${ev.checkId}: pass` : 'lifecycle check: pass'],
+            lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'pass', at: new Date(nowMs).toISOString() }
+          });
+        }
         return { kind: 'silent' };
       }
 
@@ -2120,6 +2132,18 @@ export class RelayLifecycleEngine {
         eventId: ev.eventId,
         sourceDigests: Object.fromEntries(sourcePins.map((p) => [p.path, p.sha256]))
       });
+      if (fs.existsSync(path.join(binding.workspaceDir, '.hypersabmemory'))) {
+        recordSessionSnapshot(binding.workspaceDir, {
+          source: 'lifecycle',
+          cleanExit: false,
+          agentId: binding.actor,
+          taskId: binding.taskId,
+          modifiedFiles: sourcePins.map((p) => p.path),
+          ...(task?.goal ? { objective: task.goal } : {}),
+          ...(task?.nextAction ? { nextActions: [task.nextAction] } : {}),
+          lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'observed', at: new Date(nowMs).toISOString() }
+        });
+      }
       return { kind: 'silent' };
     }
 

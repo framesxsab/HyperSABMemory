@@ -29,6 +29,7 @@ import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
 import { executeTaskTool } from '../mcp/taskTools.js';
 import { sourceKey } from '../memory/groundedSearch.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { recordSessionSnapshot } from '../harness/sessionRecovery.js';
 
 export class TaskWorkflowError extends Error {
   constructor(
@@ -378,6 +379,19 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     throw error;
   }
 
+  recordSessionSnapshot(workspaceDir, {
+    source: 'task',
+    cleanExit: false,
+    agentId,
+    taskId: task.id,
+    objective: task.goal,
+    modifiedFiles: task.sourceRefs.map((ref) => ref.path),
+    decisions: task.decisions,
+    blockers: task.blockers,
+    nextActions: task.nextAction ? [task.nextAction] : undefined,
+    lastEvent: { kind: 'task_start', actor: agentId, outcome: task.state, at: task.updatedAt }
+  });
+
   return {
     task: projectTask(task).active,
     shortId: shortTaskId(task.id),
@@ -720,6 +734,22 @@ export function checkpointTask(
   const updated = input.release
     ? ledger.checkpointAndRelease(checkpointPayload)
     : ledger.checkpoint(checkpointPayload);
+
+  recordSessionSnapshot(workspaceDir, {
+    source: 'task',
+    cleanExit: input.release === true || updated.state === 'reported_complete',
+    agentId,
+    taskId: updated.id,
+    objective: updated.goal,
+    modifiedFiles: [...updated.sourceRefs, ...updated.evidenceRefs].map((ref) => ref.path),
+    decisions: updated.decisions,
+    completedWork: updated.completedWork,
+    blockers: updated.blockers,
+    verificationResults: updated.checks,
+    attemptedSolutions: input.rejectedApproaches?.map((q) => `${q.hypothesis} — ${q.failureSignature}`),
+    nextActions: updated.nextAction ? [updated.nextAction] : undefined,
+    lastEvent: { kind: 'task_checkpoint', actor: agentId, outcome: updated.state, at: updated.updatedAt }
+  });
 
   const postContext = restoreTaskContext(workspaceDir, updated);
   const rememberedDecisions: string[] = [];

@@ -11,6 +11,7 @@ import { StructuralGraphEngine } from '../memory/structuralGraph.js';
 import { ContextHarness, HarnessState } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from './autoCommit.js';
 import { defaultIgnoredPath } from '../harness/safeWorkspaceSource.js';
+import { markSessionCleanExit, recordSessionSnapshot } from '../harness/sessionRecovery.js';
 
 export interface FileWatcherOptions {
   workspaceDir?: string;
@@ -103,6 +104,7 @@ export class FileWatcherHook {
       void activeWatcher.close();
     }
     this.autoCommit.stop();
+    markSessionCleanExit(this.workspaceDir, 'watcher');
   }
 
   /**
@@ -170,6 +172,16 @@ export class FileWatcherHook {
     };
 
     this.lastStateHeader = this.harness.generateHeader(state);
+    // Incrementally persist bounded relative paths (never file contents or durable memory facts)
+    // so unexpected termination can still recover modified files without a manual checkpoint.
+    if (this.modifiedFiles.size > 0 || activeFile) {
+      recordSessionSnapshot(this.workspaceDir, {
+        source: 'watcher',
+        cleanExit: false,
+        activeFile,
+        modifiedFiles: Array.from(this.modifiedFiles)
+      });
+    }
     console.log(`[HyperSABMemory :: Hook] Re-synthesized state after edit on [${activeFile ?? ''}]`);
   }
 
