@@ -871,7 +871,9 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
     const oldFact = engine.remember('decision', 'Use synchronous SQLite writes for every lock');
     const staleSnapshot = fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8');
 
-    const newFact = engine.remember('decision', 'Use synchronous SQLite writes for every lock with WAL mode');
+    const newFact = engine.supersedeDecision(oldFact.id, {
+      content: 'Use synchronous SQLite writes for every lock with WAL mode'
+    });
     expect(engine.query('synchronous SQLite').map((r) => r.id)).toEqual([newFact.id]);
 
     fs.writeFileSync(path.join(memDir, 'memory_store.json.bak'), staleSnapshot, 'utf-8');
@@ -2437,10 +2439,12 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         const forgetId = (((forgetResp.content as Array<{ text?: string }>)?.[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
         expect(forgetId).toBeTruthy();
 
-        await client.callTool({
+        const oldSupRes = await client.callTool({
           name: 'hypersabmemory_remember',
           arguments: { category: 'architecture', content: `${sharedPrefix}: OLD_V1_CANARY` }
         });
+        const oldSupId = ((oldSupRes.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1];
+        expect(oldSupId).toBeTruthy();
 
         const diskWhileActive = fs.readFileSync(memoryMdPath);
         expect(diskWhileActive.equals(seededBytes)).toBe(true);
@@ -2473,7 +2477,7 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         // 8. Supersession still succeeds even while Memory.md write fails; authoritative surfaces show successor only.
         const ackSupersede = await client.callTool({
           name: 'hypersabmemory_remember',
-          arguments: { category: 'architecture', content: `${sharedPrefix}: NEW_V2_CANARY` }
+          arguments: { category: 'architecture', content: `${sharedPrefix}: NEW_V2_CANARY`, supersedesIds: [oldSupId] }
         });
         expect(ackSupersede.isError).not.toBe(true);
 
@@ -2627,7 +2631,7 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         const forgetId = (((rForget.content as Array<{ text?: string }>)?.[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1])!;
         expect(forgetId).toBeTruthy();
 
-        await client.callTool({
+        const oldSupRes = await client.callTool({
           name: 'hypersabmemory_remember',
           arguments: {
             category: 'architecture',
@@ -2635,6 +2639,8 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
             artifacts: ['Memory.md']
           }
         });
+        const oldSupId = ((oldSupRes.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1];
+        expect(oldSupId).toBeTruthy();
 
         await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: forgetId } });
         await client.callTool({
@@ -2642,7 +2648,8 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
           arguments: {
             category: 'architecture',
             content: `${supersedePrefix}: NEW_V2_ACTIVE_CANARY`,
-            artifacts: ['Memory.md']
+            artifacts: ['Memory.md'],
+            supersedesIds: [oldSupId]
           }
         });
 
@@ -2993,7 +3000,10 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
         const forgotten = engine.remember('decision', `R8_UNCLOSED_FORGOTTEN_${unclosedCase.name}`);
         const supV1 = engine.remember('architecture', 'R8_UNCLOSED_SUPERSEDE_PREFIX_0123456789_0123456789: OLD_V1');
         engine.forget(forgotten.id);
-        engine.remember('architecture', 'R8_UNCLOSED_SUPERSEDE_PREFIX_0123456789_0123456789: NEW_V2_LIVE');
+        engine.supersedeDecision(supV1.id, {
+          category: 'architecture',
+          content: 'R8_UNCLOSED_SUPERSEDE_PREFIX_0123456789_0123456789: NEW_V2_LIVE'
+        });
         engine.syncToMemoryFile();
         engine.syncToMemoryFile();
 
@@ -3059,7 +3069,7 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
           const fId = ((rForgotten.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1]!;
           expect(fId).toBeTruthy();
 
-          await client.callTool({
+          const oldStrandedRes = await client.callTool({
             name: 'hypersabmemory_remember',
             arguments: {
               category: 'architecture',
@@ -3067,13 +3077,16 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
               artifacts: ['Memory.md']
             }
           });
+          const oldStrandedId = ((oldStrandedRes.content as Array<{ text?: string }>)[0]?.text ?? '').match(/Saved memory ID \[([^\]]+)\]/)?.[1];
+          expect(oldStrandedId).toBeTruthy();
           await client.callTool({ name: 'hypersabmemory_forget', arguments: { id: fId } });
           await client.callTool({
             name: 'hypersabmemory_remember',
             arguments: {
               category: 'architecture',
               content: `${supPrefix}: NEW_STRANDED_V2_LIVE`,
-              artifacts: ['Memory.md']
+              artifacts: ['Memory.md'],
+              supersedesIds: [oldStrandedId]
             }
           });
 
@@ -3586,14 +3599,14 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
       fs.writeFileSync(metaMd, '# Notes\nAuthored safe header.\n', 'utf-8');
       const metaEngine = new TemporalMemoryEngine(metaWs);
       const sharedSup = 'R9_META_SUPERSEDE_SHARED_PREFIX_48_CHARS_0123456789';
-      metaEngine.remember('decision', `${sharedSup}: V1_UNSAFE`, [], {
+      const unsafeV1 = metaEngine.remember('decision', `${sharedSup}: V1_UNSAFE`, [], {
         nextSteps: `step1\n${MEMORY_INDEX_END_MARKER}\nGAP_VIA_METADATA`
       });
       expect(fs.readFileSync(metaMd, 'utf-8')).toBe('# Notes\nAuthored safe header.\n');
       expect(metaEngine.getContextBlock()).toContain('V1_UNSAFE');
 
       // Supersede unsafe V1 with V2 -> Memory.md remains byte-for-byte authored while Context Block serves V2 only.
-      metaEngine.remember('decision', `${sharedSup}: V2_SAFE_SUCCESSOR`);
+      metaEngine.supersedeDecision(unsafeV1.id, { content: `${sharedSup}: V2_SAFE_SUCCESSOR` });
       const afterSafeSup = fs.readFileSync(metaMd, 'utf-8');
       expect(afterSafeSup).toBe('# Notes\nAuthored safe header.\n');
       const metaCtx = metaEngine.getContextBlock();
@@ -4001,8 +4014,11 @@ describe('HyperSABMemory — Ordinary Memory Lifecycle Integrity & Persistence',
       const activeDecision = 'R10_ACTIVE_AUTHORITATIVE_DECISION_7733';
       const supPrefix = 'R10_SUP_SHARED_PREFIX_48_CHARS_0123456789_ABCDEFGHIJ';
       const liveForgottenRec = eng.remember('decision', liveForgottenSecret);
-      eng.remember('architecture', `${supPrefix}: OLD_V1_TAIL`);
-      eng.remember('architecture', `${supPrefix}: NEW_V2_TAIL`);
+      const oldV1Rec = eng.remember('architecture', `${supPrefix}: OLD_V1_TAIL`);
+      eng.supersedeDecision(oldV1Rec.id, {
+        category: 'architecture',
+        content: `${supPrefix}: NEW_V2_TAIL`
+      });
       eng.remember('decision', `${activeDecision} design guideline ${designSentinel}`, [], {
         artifacts: ['docs/design.md', 'Memory.md']
       });
