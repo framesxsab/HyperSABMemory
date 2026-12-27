@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0-preview.2] - 2026-12-28
+
+Coordination integrity and reliability hardening release addressing two independent Codex reviews of `v1.9.0-preview.1`.
+
+### Fixed (P0 — Session Ownership Integrity)
+
+- **Session-bound lease credentials (`src/memory/sessionCredentials.ts`, `src/memory/taskLedger.ts`)**: Separates reusable agent identity (`agentId`) from per-session ownership identity (`sessionId` + 256-bit `leaseToken`). Only the domain-separated SHA-256 hash of `leaseToken` is stored in the `task_leases` table inside `tasks-coordinator.sqlite` (same `BEGIN IMMEDIATE` transaction as `tasks.json`, zero `tasks.json` schema break, zero plaintext tokens in ledgers or logs). Private credentials are stored under OS user-private state (`0o700`/`0o600`, keyed by `(canonicalWorkspace, taskId, sessionId)` — never by `agentId` alone).
+- **Eliminated same-name takeover & silent credential adoption (`src/memory/taskLedger.ts`, `src/cli/taskWorkflow.ts`, `src/cli/recoverCommand.ts`, `src/hooks/relayLifecycle.ts`, `src/mcp/taskTools.ts`)**:
+  - `TaskLedger.claim(action: 'acquire')` now rejects **every** active unexpired lease with `CLAIM_CONFLICT`, including same-`agentId` attempts.
+  - `checkpointTask()` and `releaseTask()` never silently adopt `current.revision` or `current.leaseGeneration` from `tasks.json`. Session-bound leases require matching `sessionId` + `leaseToken` (`SESSION_OWNERSHIP_REQUIRED` / `SESSION_OWNERSHIP_CONFLICT`); unbound legacy leases require explicit `--revision` and `--lease-gen`.
+  - `resumeTask()` and `recover --claim` renew an active lease only when the caller holds the matching session credential.
+  - Added `--session <id>`, `--lease-token <token>`, and `--lease-gen <n>` across CLI `task` and `recover` commands (`HYPERSABMEMORY_SESSION_ID` / `HYPERSABMEMORY_LEASE_TOKEN` env support) and optional `sessionId` / `leaseToken` in MCP `full` and `relay` task tool schemas.
+  - `RelayLifecycleEngine.recordObservedCheckpoint()` enforces session credentials instead of silently adopting ledger revision/generation.
+  - Coordinator/ledger mismatches (`task_leases` vs `tasks.json`) fail closed with `OWNERSHIP_CONFLICT`.
+
+### Fixed (P1 — Supersession Precision)
+
+- **Deterministic Unicode-aware statement semantics (`src/harness/taskProjection.ts`)**: Replaces ASCII `\w` substring matching with Unicode NFC normalization, collapsed whitespace matching, `\p{L}\p{N}_` boundaries, hyphenated identifier protection (`cache-v2`), direct inline negation exemption (`Do not use old cache`, `Never use old cache`), and post-qualified/exception exemption (`Use old cache only in fixtures`, `Use old cache except when offline`, `Use old cache unless invalidated`, `Use old cache for testing`, `Use old cache (fixtures only)`). Adds `filterStatementLines()` for mixed multi-line evidence while preserving all previous leak protections (`Decision:`, `Rationale:`, `1|`, `L2:`, `Supersedes <retired>`, `Do not revert to <retired>`, `Replaced <retired> because ...`), historical records, and source bytes.
+
+### Fixed (P1 — Context Reliability)
+
+- **Contradictory decision classification (`src/harness/taskContext.ts`)**: `decisionPins` no longer marks decisions `VERIFIED` when unresolved conflicts exist.
+- **Corrupt graph visibility (`src/memory/structuralGraph.ts`)**: Corrupt or unreadable `graph.json` now sets `corrupt: true` / `error` and surfaces an explicit warning in `getGraphSummary()` instead of silently reporting `0 nodes mapped | Graph active`.
+- **Dashboard supersession & drift filtering (`src/server/dashboardServer.ts`)**: Excludes `SUPERSEDED` sources from `staleSources` and filters `nextAction` via `projectTask()`.
+- **Upgrade regression baseline (`scripts/upgrade-regression.mjs`)**: Added published `1.9.0-preview.1` alongside `1.4.0`, `1.4.1`, `1.5.0-preview.1`, and `1.8.0`.
+
 ## [1.9.0-preview.1] - 2026-12-27
 
 Opt-in developer preview (`--tag preview`) delivering **intelligent session continuity**, **task-scoped secret-redacted recovery**, **one-command cross-agent handoffs**, **priority-based context compression**, and **snapshot-cached hybrid search** — fully local-first and offline-capable with zero paid services required.
