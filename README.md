@@ -16,9 +16,21 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
+## What's new in 1.8.0
+
+Stable release (`latest` candidate — promoted from published `1.8.0-preview.1`, `src/` unchanged). Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal, exact per-edge provenance validation, sanitized per-tool telemetry, and hardened sandbox preflight teardown. Python 3 is **optional** with graceful fallback to source-pinned framing. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget are preserved.
+
+- **Safe optional Python AST (`src/harness/pythonAst.ts`)**: Uses Python's stdlib `ast` module inside an isolated `python -I -B -S` subprocess (`800 ms` timeout); never executes or imports repository code.
+- **Bounded 4-hop bidirectional traversal & chain ranking**: Forward/reverse BFS up to `MAX_PYTHON_HOPS = 4` with cycle detection, cross-package import discovery, chain prioritization, and `(fromPath, toPath, symbol)` deduplication inside `<= 600` tokens.
+- **Exact provenance, cache isolation & telemetry**: Binds sensitive symbol/path exemptions strictly to anchored SHA-256-verified rendered `Caller`/`Dep` lines (`relayProof.ts`); isolates `pythonExecutable: null` before cache lookups; captures sanitized per-tool metrics (`relayCodex.ts`).
+- **Benchmark results (pilot scope only)**:
+  - **Phase 1H.4 (3 synthetic fixtures, 18 balanced assignments, `gpt-6.3-astra`, `18/18` strict acceptance, zero retries)**: `38.73%` ratio-of-sums token reduction vs structured no-AST (`289,429` vs `472,389`) and `40.80%` vs prose summary-note (`488,865`). Applies strictly to these three synthetic fixtures.
+  - **Earlier mixed `shiftgrid-python` results**: `1G.3` (`n = 2`) `C − B` mean `+262` tok (`0W/0T/2L`); `1G.6` (`n = 4`) `C − B` mean `−2,143` tok (`2W/0T/2L`); combined descriptive (`n = 6`, `7,533 s` gap) `C − B` mean `−1,341.33` tok (`2W/0T/4L`).
+- **Known limitation**: Pre-existing since `v1.7.0`, opt-in `--surgical` slices (`src/harness/surgicalSlice.ts:1682-1685`) do not filter `task.supersededDecisions` when rendering `Prior notes(data)` on non-drifted tasks. Default `handoff` / `task_context`, `Memory.md`, `context_block`, and search tools filter superseded decisions properly. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) (item 14) and [docs/RELEASE_NOTES_v1.8.0.md](docs/RELEASE_NOTES_v1.8.0.md).
+
 ## What's new in 1.8.0-preview.1
 
-Opt-in developer preview (`--tag preview`; stable `latest` remains `1.7.0`). Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget.
+Opt-in developer preview (`--tag preview`; baseline for `1.8.0`). Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget.
 
 - **Safe optional Python AST (`src/harness/pythonAst.ts`)**: Uses Python's stdlib `ast` module in an isolated `python -I -B -S` subprocess (never executes or imports repository code). Supports `def`, `async def`, `class`, absolute/relative/aliased imports, `__all__` and `__init__.py` re-exports, scoped call shadowing checks, and syntax-error isolation. Python 3 is **optional** — if missing, disabled (`pythonExecutable: null`), or timed out (`800 ms`), slices fall back gracefully to source-pinned framing with a warning.
 - **Bounded 4-hop bidirectional traversal & chain ranking**: Traverses forward and reverse dependencies up to `MAX_PYTHON_HOPS = 4` with cycle detection and cross-package discovery (existence-checked before batched git-ignore checks). Ranks active non-leaf call chains ahead of direct imports, facade re-exports, and redundant `__init__.py` re-exports, with deduplicated rendered lines. Existing `SURGICAL_SLICE_LIMITS` are unchanged (`maxCandidatePaths: 64`, `maxParsedFiles: 20`, `maxFileBytes: 256 KiB`, `maxTotalBytes: 1 MiB`, `maxImportDepth: 2` for JS/TS, `deadlineMs: 150`).
@@ -31,7 +43,7 @@ See [docs/RELEASE_NOTES_v1.8.0.md](docs/RELEASE_NOTES_v1.8.0.md) for full method
 
 ## What's new in 1.7.0
 
-Stable release (`latest`). Legacy default `handoff` and default MCP `task_context` remain unchanged.
+Prior stable release. Legacy default `handoff` and default MCP `task_context` remain unchanged.
 
 - **Fast zero-dep MCP stdio (`fastStdio.ts`) & `--mcp-profile relay`**: Cold handshake drops from **`1,236.6 ms` to `67.56 ms`** (`0.187 ms` warm p50). `--mcp-profile relay` exposes 4 surgical tools (**`678` est. schema tokens**, **-79.4%** vs `3,286` on `full` with 18 tools), verified against the official `@modelcontextprotocol/sdk` client (`relay` + `full`), with FIFO stdout backpressure/`drain` queueing, JSON-RPC 2.0 validation, and `initialize.protocolVersion` allowlist negotiation.
 - **Opt-in verified AST edit slice** (`hypersabmemory handoff --task <id> --surgical`, MCP `hypersabmemory_task_context({ surgical: true })`): Defaults to `full` (SHA-256 pinned edges, body-aware target excerpts past leading imports, preserved `decisions`, portable `Reported check` paths, conservative `<= 600` token cap). Pass `--slice-mode framing-only` for ablation.

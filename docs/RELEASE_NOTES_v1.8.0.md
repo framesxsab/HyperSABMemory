@@ -1,8 +1,8 @@
-# HyperSABMemory v1.8.0-preview.1 Release Notes
+# HyperSABMemory v1.8.0 Release Notes
 
-> **Developer Preview (`--tag preview`)**: Qualification preview for `v1.8.0`. Stable `latest` remains `1.7.0`.
+> **Stable Qualification (`latest` candidate)**: Promoted from the published `v1.8.0-preview.1` baseline (`4a0650563b971bb998308c0a78bff1b101dc2190`) with `src/` unchanged (`srcChangedFromPreview: false`).
 
-Release `1.8.0-preview.1` adds **optional native Python AST resolution**, **bounded 4-hop bidirectional traversal**, **exact per-edge provenance validation**, **sanitized per-tool telemetry**, and **hardened sandbox preflight teardown** — while preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling.
+Release `1.8.0` adds **optional native Python AST resolution**, **bounded 4-hop bidirectional traversal**, **exact per-edge provenance validation**, **sanitized per-tool telemetry**, and **hardened sandbox preflight teardown** — while preserving existing CLI/MCP compatibility, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling.
 
 ## Highlights
 
@@ -59,3 +59,25 @@ All existing `SURGICAL_SLICE_LIMITS` remain unchanged:
 - **Phase 1G.6 Cohort 2 recovery live run (`BAC`, `BCA`, `CAB`, `CBA`, `n = 4`; registered in 1G.5):** `C − B` mean **`−2,143`** total tokens (**2W / 0T / 2L**), uncached `−2,639.5`, `wallMs` `−327 ms`; `C − A` mean `−5,793.75` (**2W / 0T / 2L**).
 - **Combined descriptive (`n = 6`, `7,533 s` complete-block end-to-start gap disclosed; archived incomplete `BAC` slots `sg-3-1`/`sg-3-2` excluded):** `C − B` mean **`−1,341.33`** total tokens (**2W / 0T / 4L**), uncached `−1,730.17`, `wallMs` `−385 ms`; `C − A` mean `−2,792` (**2W / 0T / 4L**).
 - Note: On `shiftgrid-python` (a small 5-module package where most symbols fit in minimal file reads), Python AST results were mixed across blocks — demonstrating that lift is strongest on multi-hop, cross-package, and larger-repo dependency chains.
+
+## Known Issues & Release Impact Assessment
+
+### 1. Superseded-Decision Filtering Gap in `--surgical` Edit Slices (Pre-Existing Since `v1.7.0`)
+
+- **Source location:** `src/harness/surgicalSlice.ts:1682-1685` (`buildSurgicalSlice()`).
+- **Behavior:** When `!drifted`, `decisionLines` renders `task.decisions.slice(0, 2).filter((d) => d.trim()).map(...)` as `Prior notes(data): ...` **without filtering `task.supersededDecisions`**, and slices `(0, 2)` before filtering empty entries.
+- **Comparison:** Default `handoff` / MCP `task_context` (`renderTaskCapsule()` at `src/harness/taskContext.ts:97`) properly filters `!task.supersededDecisions?.includes(d)`. Inside `surgicalSlice.ts`, `task.supersededPaths` is properly excluded at lines `565`, `578`, and `595`.
+- **Origin:** Introduced in `v1.7.0` commit `6f43f677` (`fix(slice): body-aware excerpts, preserved decisions, README stubs, portable checks`). **Not introduced by `v1.8.0` Python AST work.**
+- **Trigger & Severity:** Low-to-moderate hygiene/correctness defect (non-security). Triggers only when (1) opt-in `--surgical` / `surgical: true` is requested, (2) `supersededDecisions` is populated, (3) a superseded decision appears in `task.decisions[0..1]`, and (4) no task pin is `DRIFTED`.
+- **Unaffected guarantees:** Zero impact on `context_block`, `query`, `query_evidence`, `task_grounded_query`, `MemoryBench` (`0` forgotten/superseded leaks), default `task_context` capsules, SHA-256 freshness pinning, or workspace containment.
+- **Release impact:** Non-blocking for `1.8.0` stable qualification — preserves `src/` parity with published `v1.8.0-preview.1` (`srcChangedFromPreview: false`) and does not regress `v1.7.0`. Recommended follow-up: targeted patch in `1.8.1` to filter `task.supersededDecisions` before `.slice(0, 2)` with regression tests.
+- **Workaround:** Use default (non-`--surgical`) `handoff` / `task_context` when a task records `supersededDecisions`, or omit superseded strings when creating a fresh checkpoint.
+
+### 2. Non-Fatal Windows Sandbox Temp-Dir Cleanup (`EBUSY`)
+
+- In Phase 1H.4 (`scratch/launch-audit-phase5-h4/evidence-1h4/live/stage-diagnostics.jsonl`), 3 of 18 `sandbox-preflight-cleanup` calls logged non-fatal `EBUSY` after 7 attempts (`pathRetained: true`, isolated from task execution; all 18/18 pilot slots passed strict acceptance).
+
+### 3. Production Dependency Audit & Dev-Only Advisory
+
+- `npm audit --omit=dev --json` reports **`0` production vulnerabilities**.
+- Disclosed dev-only advisory: `vite` `8.3.0-8.3.6` (`GHSA-p4f5-76q4-ffq7`, critical, `fixAvailable: true`) — dev dependency only, not shipped in the published npm tarball.

@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-27
+
+Promotes HyperSABMemory `1.8.0` to stable qualification from the published `1.8.0-preview.1` baseline (`src/` unchanged from `4a06505`). Adds optional native Python AST dependency resolution inside `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal with dependency-chain prioritization, exact per-edge oracle provenance validation, sanitized per-tool telemetry, and hardened sandbox preflight teardown. Python 3 is **optional** with graceful fallback. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling are preserved.
+
+### Added
+
+- **Optional native Python AST extractor (`src/harness/pythonAst.ts`)**: Parses Python source files via stdlib `ast` in an isolated subprocess (`python -I -B -S`, `800 ms` timeout) over JSON stdin/stdout without importing, compiling, or executing repository code.
+- **Bounded 4-hop bidirectional Python traversal & chain ranking (`src/harness/surgicalSlice.ts`)**: Deterministic forward/reverse BFS up to `MAX_PYTHON_HOPS = 4` with cycle detection, cross-package import discovery, transitive alias/`__all__` resolution, chain prioritization, and `(fromPath, toPath, symbol)` deduplication within `<= 600` tokens.
+- **Exact per-edge provenance validation (`src/eval/relayProof.ts`)**: Binds sensitive symbol/path exemptions outside non-oracle `sourceRefs` strictly to anchored SHA-256-verified rendered `Caller`/`Dep` lines.
+- **Sanitized per-tool telemetry & sandbox preflight hardening (`src/eval/relayCodex.ts`)**: Adds `summarizeToolTelemetry()` (zero raw command strings, paths, or aggregated outputs) and bounded retry/backoff cleanup (`maxCleanupRetries: 6`) in `probeCodexSandbox()` with separate non-fatal cleanup diagnostics.
+
+### Benchmark Results (Scope Disclosed)
+
+- **Three-fixture, 18-assignment balanced live Codex pilot on synthetic fixtures (Phase 1H.4: `multihop-payroll-py`, `crosspkg-ledger-py`, `largerepo-telemetry-py`; `gpt-6.3-astra`, `18/18` strict acceptance, zero retries, subscription-only):** `38.73%` ratio-of-sums total token reduction vs structured no-AST (`C`: `289,429` vs `B`: `472,389`) and `40.80%` vs prose summary-note (`A`: `488,865`); `B` vs `A`: `3.37%`. Applies strictly to these three synthetic fixtures (not independent real-world repositories).
+- **Earlier mixed `shiftgrid-python` results**: Phase 1G.3 (`n = 2`) `C − B` mean `+262` tok (`0W/0T/2L`); Phase 1G.6 (`n = 4`) `C − B` mean `−2,143` tok (`2W/0T/2L`); combined descriptive (`n = 6`, `7,533 s` complete-block end-to-start gap) `C − B` mean `−1,341.33` tok (`2W/0T/4L`).
+
+### Known Issues
+
+- **Superseded-decision filtering gap in `--surgical` edit slices (pre-existing since `v1.7.0` `6f43f677`)**: `buildSurgicalSlice()` (`src/harness/surgicalSlice.ts:1682-1685`) renders up to two entries from `task.decisions.slice(0, 2)` as `Prior notes(data): ...` when `!drifted` without filtering `task.supersededDecisions` (and slices before filtering empty strings). Default `handoff` / `task_context` (`renderTaskCapsule()` at `src/harness/taskContext.ts:97`), `context_block`, `query`, `query_evidence`, `task_grounded_query`, `MemoryBench`, and `supersededPaths` exclusion inside `surgicalSlice.ts` are unaffected. See `docs/KNOWN_LIMITATIONS.md` item 14 and `docs/RELEASE_NOTES_v1.8.0.md` for impact assessment and workaround.
+- **Non-fatal Windows sandbox temp-dir cleanup (`EBUSY`)**: In Phase 1H.4, 3 of 18 `sandbox-preflight-cleanup` probes logged non-fatal `EBUSY` after 7 attempts (`pathRetained: true`, isolated from task verdicts).
+- **Dev-only advisory**: `npm audit --omit=dev` reports `0` production vulnerabilities. Dev-only `vite` (`8.3.0-8.3.6`, `GHSA-p4f5-76q4-ffq7`) is not shipped in the runtime tarball.
+
 ## [1.8.0-preview.1] - 2026-12-26
 
 > **Developer Preview (`--tag preview`)**: Pre-release qualification candidate for `1.8.0`; stable `latest` remains `1.7.0`.
