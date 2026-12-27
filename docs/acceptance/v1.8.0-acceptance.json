@@ -3,16 +3,19 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.8.0",
-  "evaluatedAt": "2026-12-27T10:19:52.000Z",
+  "evaluatedAt": "2026-12-27T10:26:27.000Z",
+  "qualifiedArtifactRunId": "52094019830",
   "previousQualifiedArtifactRunId": "52055376378",
-  "candidateCommit": "1a8f6b7dffa962eb63778718208395d2754286d1",
-  "artifactId": "sha256:0fc3d047f52026e2ea380c19f6d7cbeca06e8e13d5965b71afe8c4cc402bebfd",
-  "tarballSha256": "0fc3d047f52026e2ea380c19f6d7cbeca06e8e13d5965b71afe8c4cc402bebfd",
-  "tarballIntegrity": "sha512-X9/3s4q9TAvJY2D4437MJMzuuX5HrPzRv3/9F8h6RSrc2CCEfv4QiZjTYiubtLKgVfuxSIw5Qn5reYGI2ejoTw==",
-  "contentManifestSha256": "2ca50e4a5d871f8e77fc6c4585f88ea7d09f039615e9877c25328cf78bb7f989",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52094019830",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52094020075",
+  "candidateCommit": "00cf46aa16d2d9f8ecbec58d9964b87058ed80a9",
+  "artifactId": "sha256:21a7a8879876d757daea802284e4e61573f133c3324d4818e0551a28edcd8c21",
+  "tarballSha256": "21a7a8879876d757daea802284e4e61573f133c3324d4818e0551a28edcd8c21",
+  "tarballIntegrity": "sha512-RPXSv0Tc8Aa1GN+JouoTAv5CxW5SbgssT+wjidqD83tM7yAP8Pwu5lJfA7+0M81UjF4wSEShXzbtB2EKkg7lwA==",
+  "contentManifestSha256": "7fba7de770b44ea327eccb0bd8ef35a9145627f08a66c3811accc672449e591d",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 requalification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 70,
   "srcTreeSha256": "415dda438ce092155becddedd069638194959c6539c0f56c77d062e595b51c3d",
   "previewBaseline": {
@@ -36,9 +39,11 @@
     "fullSuite": {
       "filesPassed": 80,
       "filesTotal": 80,
-      "testsPassed": 702,
-      "testsTotal": 702,
-      "sourceRun": "local win32-x64 (--maxWorkers=1; pending fresh Ubuntu node-24 run)"
+      "testsPassed": 701,
+      "testsTotal": 701,
+      "skipped": 1,
+      "skippedReason": "win32-only test in tests/adaptiveTaskContext.test.ts:139 (Windows Node 24 and local --maxWorkers=1 both ran 702/702 passed)",
+      "sourceRun": "52094019830 (ubuntu-latest, node 24)"
     },
     "memoryBench": {
       "passed": true,
@@ -49,8 +54,8 @@
     },
     "retrievalBaseline": {
       "passed": true,
-      "latencyP50Ms": 2.02,
-      "latencyP95Ms": 3.08,
+      "latencyP50Ms": 0.46,
+      "latencyP95Ms": 0.82,
       "estimatedTokens": 276,
       "staleLeaks": 0
     },
@@ -61,11 +66,11 @@
     "upgradeSafety": {
       "passed": true,
       "fromVersion": "1.5.0-preview.1,1.7.0",
-      "candidateIntegrity": "sha512-X9/3s4q9TAvJY2D4437MJMzuuX5HrPzRv3/9F8h6RSrc2CCEfv4QiZjTYiubtLKgVfuxSIw5Qn5reYGI2ejoTw=="
+      "candidateIntegrity": "sha512-RPXSv0Tc8Aa1GN+JouoTAv5CxW5SbgssT+wjidqD83tM7yAP8Pwu5lJfA7+0M81UjF4wSEShXzbtB2EKkg7lwA=="
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance. Supersession backport (35a49d8, 33b31fd) verified locally across CLI and all MCP modes."
+      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance. Supersession backport (35a49d8, 33b31fd) verified locally and across 3/3 OS lanes (run 52094019830) and 9/9 CI matrix lanes (run 52094020075)."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
