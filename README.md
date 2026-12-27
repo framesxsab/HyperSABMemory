@@ -16,6 +16,22 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
+## What's new in 1.9.0 (development, unpublished)
+
+Focused on **intelligent session continuity** for switching coding agents, recovering interrupted sessions, and keeping context compact and relevant — fully local-first and offline-capable (no mandatory cloud/paid APIs, no version bump yet).
+
+- **One-command cross-agent recovery (`hypersabmemory recover`)**:
+  ```bash
+  hypersabmemory recover                                      # Concise status, warnings & next action
+  hypersabmemory recover --format handoff --write HANDOFF.md  # Portable Markdown for non-MCP hosts
+  hypersabmemory recover --agent codex --claim                # Safe lease switch without remembering task ID
+  hypersabmemory recover --format json --explain              # Observed/inferred/unknown + retention policy
+  ```
+- **Automatic secret-redacted session recovery (`.hypersabmemory/session_recovery.json`)**: Incrementally records bounded relative file paths, redacted task metadata, and lifecycle outcomes from `FileWatcherHook`, authenticated `RelayLifecycleEngine` transitions, and `taskWorkflow`. Distinguishes **observed**, **inferred**, and **unknown** fields honestly — never fabricates missing objectives or stores secrets/transcripts.
+- **Intelligent context compression**: Fixes the reproduced `TokenCompressor.compressText()` token overflow at budgets `0–24`, adds surrogate-pair-safe `sliceUtf16Safe()` and priority-based `compressStructuredSections()`, and protects objectives, blockers, next actions, warnings, and delimiters in `contextBlock`, `contextHarness`, `handoff`, and `recover`.
+- **Faster snapshot-cached hybrid search**: `HybridSearchEngine` caches an inverted posting index keyed by `ActiveMemorySnapshotToken` (invalidated immediately on writes, forgets, supersedes, and external same-size/same-mtime rewrites) and eliminates double tokenization in fused `search()`. On a 500-record corpus: BM25 warm avg `4.69 ms → 2.07 ms` (`2.27×`), fused `search()` warm avg `21.41 ms → 2.26 ms` (`9.47×`).
+- **Dashboard Session Continuity**: Adds read-only loopback-guarded `GET /api/recovery` and an XSS-escaped **Session Continuity** card in `hypersabmemory dashboard`. See [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for host capability limits across Codex, Claude Code, and Gemini/Antigravity.
+
 ## What's new in 1.8.0
 
 Stable release (`latest` candidate — promoted from published `1.8.0-preview.1` with the supersession correctness backport, `srcChangedFromPreview: true`). Adds **optional native Python AST resolution** inside opt-in `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal, exact per-edge provenance validation, sanitized per-tool telemetry, hardened sandbox preflight teardown, and deterministic active-decision supersession projection across CLI and all MCP modes. Python 3 is **optional** with graceful fallback to source-pinned framing. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the `<= 600`-token handoff budget are preserved.
