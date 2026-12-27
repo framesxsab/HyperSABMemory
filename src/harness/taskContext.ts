@@ -1,3 +1,4 @@
+import { projectTask } from './taskProjection.js';
 import { baseline, driftHunk, quarantineState, receipt, type SessionReceipt } from './relay.js';
 import { verifyQuotedTextClaim } from '../memory/claimVerification.js';
 import type { TaskRecord } from '../memory/taskLedger.js';
@@ -85,19 +86,20 @@ function recordedLine(source: TaskSourceContentInspection, notes: string, root: 
 /** Render all accepted state without clipping facts. The ledger enforces the 600-token bound before saving. */
 export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ?? [],
   pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> }): string {
+  const { active: view } = projectTask(task);
   const lines = [
     `Task ${task.id} r${task.revision} [${task.state}]${task.owner ? ` owner:${text(task.owner)}` : ''}`,
     `Goal: ${text(task.goal)}`,
     ...(task.constraints.length ? [`Constraints: ${items(task.constraints)}`] : []),
     `Acceptance: ${items(task.acceptanceCriteria)}`,
-    `Source refs: ${references(pins?.sources ?? task.sourceRefs, pins?.anchors)}`
+    `Source refs: ${references(pins?.sources ?? view.sourceRefs, pins?.anchors)}`
   ];
   for (const q of active) lines.push('DO NOT RETRY: ' + text(q.hypothesis) + ' [' + text(q.failureSignature) + ']');
   if (task.summary) lines.push(`Progress (reported): ${text(task.summary)}`);
-  const decisions = task.decisions.filter(d => !task.supersededDecisions?.includes(d));
+  const decisions = view.decisions;
   if (decisions.length) lines.push(`Decisions (reported/unverified): ${items(decisions)}`);
   if (task.completedWork.length) lines.push(`Done (reported): ${items(task.completedWork)}`);
-  if (task.evidenceRefs.length) lines.push(`Evidence refs: ${references(pins?.evidence ?? task.evidenceRefs, pins?.anchors)}`);
+  if (view.evidenceRefs.length) lines.push(`Evidence refs: ${references(pins?.evidence ?? view.evidenceRefs, pins?.anchors)}`);
   if (task.checks.length) lines.push(`Checks (agent-reported): ${items(task.checks)}`);
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
@@ -194,18 +196,22 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   const active = quarantines.filter(q => q.status === 'ACTIVE');
   const anchors = new Map<string, Anchor>();
   const showDetails = typeof options !== 'object' || options.includeDiff !== false;
-  const notes = [task.nextAction, task.summary, ...task.decisions, ...task.checks].join('\n');
+  const projection = projectTask(task);
+  const view = projection.active;
+  const notes = [task.nextAction, task.summary, ...view.decisions, ...task.checks].join('\n');
   const cold = new Map<string, number>();
   const current = (s: TaskSourceContentInspection) => {
+    if (!projection.eligible(s.path)) return;
     if (!s.isProtectedMemoryFile) cold.set(s.path, TokenCompressor.estimateTokens(s.safeText ?? ''));
-    const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2 && !task.supersededPaths?.includes(s.path));
-    if (anchor) anchors.set(s.path, anchor);
+    const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2);
+    if (anchor && (!anchor.excerpt || projection.allowsStatement(anchor.excerpt))) anchors.set(s.path, anchor);
     onContent?.(s);
   };
   const historicalLinks = new Map<string, string>();
   const drift = (s: TaskSourceContentInspection) => {
-    const showDiff = showDetails && !task.supersededPaths?.includes(s.path);
-    const checkLinks = task.decisions.length && /\.md$/i.test(s.path);
+    if (!projection.eligible(s.path)) return;
+    const showDiff = showDetails;
+    const checkLinks = view.decisions.length && /\.md$/i.test(s.path);
     if (!showDiff && !checkLinks) return;
     const raw = baseline(workspaceDir, s);
     if (!raw) return;
@@ -223,9 +229,9 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   const conflicts = reportedIssues.filter((issue) => /\b(conflict\w*|contradict\w*|inconsistent|disagree\w*)\b/i.test(issue));
   const inspections = [...sources, ...evidence];
   const decisionEvidence: RestoredTaskContext['decisionEvidence'] = [];
-  if (task.decisions.length && !conflicts.length) {
-    const refs = [...task.sourceRefs, ...task.evidenceRefs];
-    const statements = new Map(task.decisions.map(decision => [`Decision: ${decision}`, decision]));
+  if (view.decisions.length && !conflicts.length) {
+    const refs = [...view.sourceRefs, ...view.evidenceRefs];
+    const statements = new Map(view.decisions.map(decision => [`Decision: ${decision}`, decision]));
     const key = (filename: string) => process.platform === 'win32' ? filename.replace(/\\/g, '/').toLowerCase() : filename;
     const hashes = new Map<string, Set<string>>();
     for (const ref of refs) {
@@ -267,29 +273,32 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
     for (let index = decisionEvidence.length - 1; index >= 0; index--) if (checked.get(key(decisionEvidence[index].sourcePath))?.status !== 'current') decisionEvidence.splice(index, 1);
   }
   for (const pin of inspections) {
-    pin.classification = task.supersededPaths?.includes(pin.path) ? 'SUPERSEDED' :
-      pin.status === 'current' ? 'VERIFIED' : 'DRIFTED';
+    pin.classification = projection.classify(pin);
     if (pin.classification !== 'VERIFIED') cold.delete(pin.path);
   }
-  const capsule = renderTaskCapsule(task, active, { sources, evidence, anchors });
+  const capsule = renderTaskCapsule(view, active, {
+    sources: sources.filter(s => projection.eligible(s.path)),
+    evidence: evidence.filter(s => projection.eligible(s.path)),
+    anchors
+  });
   const estimatedTokens = TokenCompressor.estimateTokens(capsule);
   if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);
   const decisionPins = task.decisions.map(decision => {
     const link = decisionEvidence.find(e => e.decision === decision);
     const path = historicalLinks.get(decision) ?? link?.sourcePath;
     const pins = path ? inspections.filter(p => p.path === path) : inspections;
-    const classification = task.supersededDecisions?.includes(decision) ||
+    const classification = !projection.allowsDecision(decision) ||
       (pins.length && pins.every(p => p.classification === 'SUPERSEDED')) ? 'SUPERSEDED' as const :
       pins.length && !pins.some(p => p.classification === 'DRIFTED') ? 'VERIFIED' as const : 'DRIFTED' as const;
     return { decision, classification, paths: pins.map(p => p.path) };
   });
-  const changed = inspections.filter(({ status }) => status !== 'current');
+  const changed = inspections.filter(pin => pin.classification === 'DRIFTED');
   const warnings = changed.map(({ path, status, detail }) =>
     `${path}: ${status}${detail ? ` (${detail})` : ''}; re-read before relying on its recorded conclusions`);
-  if (sources.length === 0) warnings.push('No source references are recorded; the task scope and decisions are unverified.');
+  if (view.sourceRefs.length === 0) warnings.push('No source references are recorded; the task scope and decisions are unverified.');
   if (task.state === 'reported_complete') warnings.push('Completion and check results are agent-reported, not independently verified.');
   const unsupportedAssumptions = reportedIssues.filter((issue) => /\b(assum\w*|unsupported|unverified|unknown)\b/i.test(issue));
-  if (changed.length || sources.length === 0) {
+  if (changed.length || view.sourceRefs.length === 0) {
     unsupportedAssumptions.push('Recorded decisions have no guarantee of current source support; treat them as historical/unverified until sources are re-read.');
   }
   if (conflicts.length) warnings.push('Recorded conflicts remain unresolved; do not choose a source silently.');
@@ -316,10 +325,10 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
     sources,
     evidence,
     warnings,
-    reread: [...new Set(inspections.map(({ path }) => path))],
+    reread: [...new Set(inspections.filter(pin => projection.eligible(pin.path)).map(({ path }) => path))],
     conflicts,
     unsupportedAssumptions,
-    decisionsStatus: changed.length || sources.length === 0 ? 'historical_unverified' : 'reported_unverified',
+    decisionsStatus: changed.length || view.sourceRefs.length === 0 ? 'historical_unverified' : 'reported_unverified',
     decisionEvidence
   };
 }

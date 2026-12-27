@@ -1,3 +1,4 @@
+import { projectTask } from './taskProjection.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
@@ -167,6 +168,8 @@ export function adaptiveTaskContext(
   onContent?: (source: TaskSourceContentInspection) => void,
   options: SelectionOptions = {}
 ) {
+  const projection = projectTask(task);
+  task = projection.active;
   const groups = new Map<string, TaskSource[]>();
   for (const ref of [...task.sourceRefs, ...task.evidenceRefs]) {
     const key = sourceKey(ref.path);
@@ -270,7 +273,7 @@ export function adaptiveTaskContext(
   }
   const terms = new Set(tokenizeSearchQuery([task.goal, task.nextAction, focus].join(' ')));
   const overlap = (value: string) => new Set(tokenizeSearchText(value).filter(term => terms.has(term))).size;
-  const lesson = memories(current).filter(item => item.category === 'decision' || item.category === 'bug')
+  const lesson = memories(current).filter(item => projection.allowsStatement(item.statement)).filter(item => item.category === 'decision' || item.category === 'bug')
     .sort((a, b) => overlap(b.statement) - overlap(a.statement))[0];
   if (lesson) {
     const relatedMemory = { ...lesson, reason: 'active_memory_linked_to_current_task_source', freshness: 'statement_unverified' };

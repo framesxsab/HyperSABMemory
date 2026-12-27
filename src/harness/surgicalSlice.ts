@@ -1,3 +1,4 @@
+import { projectTask } from './taskProjection.js';
 /**
  * HyperSABMemory — Bounded Verified Edit Slice (Phase 1 / Pillar 1, hardened)
  *
@@ -536,6 +537,8 @@ export function buildSurgicalEditSlice(
 ): SurgicalEditSliceResult {
   const started = performance.now();
   const deadlineMs = Math.min(options.deadlineMs ?? SURGICAL_SLICE_LIMITS.deadlineMs, SURGICAL_SLICE_LIMITS.deadlineMs);
+  const projection = projectTask(task);
+  task = projection.active;
   const sliceMode: SurgicalSliceMode = options.sliceMode ?? 'full';
   const extraWrapperChars = options.extraWrapperChars ?? 0;
 
@@ -562,7 +565,6 @@ export function buildSurgicalEditSlice(
   const onDrift = (s: TaskSourceContentInspection) => {
     coverage.totalBytesRead += s.content?.length ?? 0;
     if (s.currentSha256) pinShaByPath.set(s.path, s.currentSha256);
-    if (task.supersededPaths?.includes(s.path)) return;
     const raw = baseline(workspaceDir, s);
     if (!raw) return;
     const details = driftHunkDetails(raw, s);
@@ -575,11 +577,7 @@ export function buildSurgicalEditSlice(
   const evidence = inspectTaskSources(workspaceDir, task.evidenceRefs, onCurrent, onDrift);
   const allPins = [...sources, ...evidence];
   for (const pin of allPins) {
-    pin.classification = task.supersededPaths?.includes(pin.path)
-      ? 'SUPERSEDED'
-      : pin.status === 'current'
-        ? 'VERIFIED'
-        : 'DRIFTED';
+    pin.classification = projection.classify(pin);
   }
   const driftedPins = allPins.filter((p) => p.classification === 'DRIFTED');
   let drifted = driftedPins.length > 0;
@@ -587,10 +585,11 @@ export function buildSurgicalEditSlice(
   const warnings = driftedPins.map((p) => `${p.path}: ${p.status}${p.detail ? ` (${p.detail})` : ''}`);
 
   // Batch Git-ignore check for package.json + README.md once; keep read/parse budget separate from git subprocess latency.
-  const metaAllowed = filterAllowedGitPaths(workspaceDir, ['package.json', 'README.md']);
+  const metaAllowed = filterAllowedGitPaths(workspaceDir, ['package.json', 'README.md'].filter(projection.eligible));
   const metaBudgetStart = performance.now();
   const checkPlan = readCheckPlan(workspaceDir, task.checks, coverage, metaBudgetStart, deadlineMs, metaAllowed);
   const readmeInfo = readReadmeConstraints(workspaceDir, coverage, metaBudgetStart, deadlineMs, metaAllowed);
+  readmeInfo.lines = readmeInfo.lines.filter(projection.allowsStatement);
 
   // NEVER seed graph discovery from superseded refs!
   const seedPaths = [...new Set(allPins.filter((p) => p.classification !== 'SUPERSEDED').map((p) => p.path))];
@@ -603,7 +602,7 @@ export function buildSurgicalEditSlice(
     const excludedSet = new Set((options.excludePaths ?? []).map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '')));
     const discoveryDeadlineMs = Math.max(deadlineMs, 800);
     const rawCandidates = collectCandidatePaths(workspaceDir, seedPaths, performance.now(), discoveryDeadlineMs, coverage);
-    const candidates = excludedSet.size > 0 ? rawCandidates.filter((p) => !excludedSet.has(p)) : rawCandidates;
+    const candidates = rawCandidates.filter((p) => projection.eligible(p) && !excludedSet.has(p));
     coverage.candidatesConsidered = candidates.length;
     const allowedSet = filterAllowedGitPaths(workspaceDir, candidates);
     const allowedCandidates = candidates.filter((p) => allowedSet.has(p)).sort((a, b) => a.localeCompare(b));
@@ -963,7 +962,7 @@ export function buildSurgicalEditSlice(
           if (pyLevel < MAX_PYTHON_HOPS && !PYTHON_TEST_RE.test(loaded.path)) {
             for (const t of collectPyImportTargets(loaded.path, loaded.safeText)) {
               const norm = t.replace(/\\/g, '/').replace(/^\.\//, '');
-              if (!norm || pyPreProbed.has(norm) || excludedSet.has(norm)) continue;
+              if (!norm || pyPreProbed.has(norm) || !projection.eligible(norm) || excludedSet.has(norm)) continue;
               if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) continue;
               if (!PYTHON_RE.test(norm)) continue;
               pyPreProbed.add(norm);
@@ -1054,7 +1053,7 @@ export function buildSurgicalEditSlice(
               if (base) rawTargets.push(path.posix.join(base, '__init__.py'));
               for (const t of rawTargets) {
                 const norm = t.replace(/\\/g, '/').replace(/^\.\//, '');
-                if (!norm || discoveredDynamic.has(norm) || excludedSet.has(norm)) continue;
+                if (!norm || discoveredDynamic.has(norm) || !projection.eligible(norm) || excludedSet.has(norm)) continue;
                 if (defaultIgnoredPath(norm) || defaultIgnoredPath(norm.toLowerCase())) continue;
                 if (!PYTHON_RE.test(norm)) continue;
                 const existsCheck = checkContainedWorkspacePath(workspaceDir, norm, 'file');
@@ -1676,12 +1675,12 @@ export function buildSurgicalEditSlice(
     !driftedPins.some((p) => p.path === primaryTarget)
   );
   const excerptLines = primaryTarget && primaryIsCurrent
-    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget))
+    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget)).filter(projection.allowsStatement)
     : [];
   const excerptLinePrefix = primaryTarget ? `Excerpt ${JSON.stringify(primaryTarget)}: ` : '';
-  // Preserve concise decisions (Prior notes) ahead of lower-priority filler when not drifted.
+  // Preserve concise active decisions (Prior notes) ahead of lower-priority filler when not drifted.
   const decisionLines = !drifted
-    ? task.decisions.slice(0, 2).filter((d) => d.trim()).map((d) => `Prior notes(data): ${quoteData(d, 110)}`)
+    ? task.decisions.filter((d) => d.trim()).slice(0, 2).map((d) => `Prior notes(data): ${quoteData(d, 110)}`)
     : [];
   for (const dl of decisionLines) {
     optionalLines.push(dl);

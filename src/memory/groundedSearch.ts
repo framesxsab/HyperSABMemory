@@ -10,6 +10,7 @@ import { verifyJsonScalarClaim, verifyQuotedTextClaim, verifyRecordedClaims, typ
 export interface GroundedTiming { candidateMs: number; rankingMs: number; indexingMs?: number; pathMs: number; readMs: number; hashMs: number; excerptMs: number; decisionMs: number }
 
 export interface GroundedSearchOptions {
+  allowsDecision?: (value: string) => boolean;
   precomputedCandidates?: ScoredMemoryRecord[];
   preinspectedSources?: Map<string, TaskSourceContentInspection> | TaskSourceContentInspection[];
   sharedParentRealCache?: Map<string, string>;
@@ -475,7 +476,8 @@ export function searchGrounded(
     return selectedDecisions.some(decision => lines.some(line => line.startsWith('Decision-Source: ') && sourceKey(line.slice('Decision-Source: '.length)) === sourceKey(decision.path)));
   });
   const recorded = verifyRecordedClaims(query, recordedInputs);
-  if (recorded.status === 'supported') {
+  if (recorded.status === 'supported' && !recorded.claims.some(c =>
+    c.type === 'recorded_decision' && options?.allowsDecision?.(c.value) === false)) {
     for (const item of recorded.claims) {
       claims.push(item);
       if (!assertions.some(assertion => assertion.sourcePath === item.source.path && assertion.excerpt === item.source.excerpt)) assertions.push({ claim: item.claim, sourcePath: item.source.path, excerpt: item.source.excerpt });
