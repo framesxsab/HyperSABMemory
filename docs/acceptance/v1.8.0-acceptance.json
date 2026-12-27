@@ -3,37 +3,42 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.8.0",
-  "evaluatedAt": "2026-12-27T04:20:08.000Z",
-  "qualifiedArtifactRunId": "52055376378",
-  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52055376378",
-  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52055370317",
-  "candidateCommit": "3ba36b2bcb8aac353b6396948ff820173f32654b",
-  "artifactId": "sha256:50bf4f71b77e7355827cff2433becfa56e9ad25cb897a3210d457fa88ad3f910",
-  "tarballSha256": "50bf4f71b77e7355827cff2433becfa56e9ad25cb897a3210d457fa88ad3f910",
-  "tarballIntegrity": "sha512-TZ2pOeeBGemDgCgqgGjuWmYl4aN2qLA2hhJ+FUovsE1QCcvQHq5gIsLbWfkCAyejGQqE+o6kzpQiCKDit2SrQw==",
-  "contentManifestSha256": "04d79e73bd7ec8d38e0a33c027e98c31886baa7d4a5e9f24a6fb91b3e5481f58",
+  "evaluatedAt": "2026-12-27T10:19:52.000Z",
+  "previousQualifiedArtifactRunId": "52055376378",
+  "candidateCommit": "1a8f6b7dffa962eb63778718208395d2754286d1",
+  "artifactId": "sha256:0fc3d047f52026e2ea380c19f6d7cbeca06e8e13d5965b71afe8c4cc402bebfd",
+  "tarballSha256": "0fc3d047f52026e2ea380c19f6d7cbeca06e8e13d5965b71afe8c4cc402bebfd",
+  "tarballIntegrity": "sha512-X9/3s4q9TAvJY2D4437MJMzuuX5HrPzRv3/9F8h6RSrc2CCEfv4QiZjTYiubtLKgVfuxSIw5Qn5reYGI2ejoTw==",
+  "contentManifestSha256": "2ca50e4a5d871f8e77fc6c4585f88ea7d09f039615e9877c25328cf78bb7f989",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "linux-x64 / node-24",
-  "srcFileCount": 69,
-  "srcTreeSha256": "a67605b9516728bcb0bcc61024410047207465e8bded9fe0973ba693437a78be",
+  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 requalification)",
+  "srcFileCount": 70,
+  "srcTreeSha256": "415dda438ce092155becddedd069638194959c6539c0f56c77d062e595b51c3d",
   "previewBaseline": {
     "version": "1.8.0-preview.1",
     "commit": "4a0650563b971bb998308c0a78bff1b101dc2190",
     "npmDistTag": "preview",
     "verified": true,
-    "srcChangedFromPreview": false
+    "srcChangedFromPreview": true,
+    "changedSrcPathsFromPreview": [
+      "src/cli/taskWorkflow.ts",
+      "src/harness/adaptiveTaskContext.ts",
+      "src/harness/surgicalSlice.ts",
+      "src/harness/taskContext.ts",
+      "src/harness/taskProjection.ts",
+      "src/mcp/taskTools.ts",
+      "src/memory/groundedSearch.ts"
+    ]
   },
   "stableCandidateVerification": {
     "typecheckPassed": true,
     "fullSuite": {
       "filesPassed": 80,
       "filesTotal": 80,
-      "testsPassed": 695,
-      "testsTotal": 695,
-      "skipped": 1,
-      "skippedReason": "win32-only test in tests/adaptiveTaskContext.test.ts:139 (Windows Node 24 ran 696/696 passed)",
-      "sourceRun": "52055376378 (ubuntu-latest, node 24)"
+      "testsPassed": 702,
+      "testsTotal": 702,
+      "sourceRun": "local win32-x64 (--maxWorkers=1; pending fresh Ubuntu node-24 run)"
     },
     "memoryBench": {
       "passed": true,
@@ -44,8 +49,8 @@
     },
     "retrievalBaseline": {
       "passed": true,
-      "latencyP50Ms": 0.44,
-      "latencyP95Ms": 0.89,
+      "latencyP50Ms": 2.02,
+      "latencyP95Ms": 3.08,
       "estimatedTokens": 276,
       "staleLeaks": 0
     },
@@ -56,11 +61,11 @@
     "upgradeSafety": {
       "passed": true,
       "fromVersion": "1.5.0-preview.1,1.7.0",
-      "candidateIntegrity": "sha512-TZ2pOeeBGemDgCgqgGjuWmYl4aN2qLA2hhJ+FUovsE1QCcvQHq5gIsLbWfkCAyejGQqE+o6kzpQiCKDit2SrQw=="
+      "candidateIntegrity": "sha512-X9/3s4q9TAvJY2D4437MJMzuuX5HrPzRv3/9F8h6RSrc2CCEfv4QiZjTYiubtLKgVfuxSIw5Qn5reYGI2ejoTw=="
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance. 3/3 OS lanes (ubuntu-latest, macos-latest, windows-latest, node 24) passed in run 52055376378 and 9/9 CI matrix lanes passed in run 52055370317."
+      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance. Supersession backport (35a49d8, 33b31fd) verified locally across CLI and all MCP modes."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
@@ -68,7 +73,7 @@
       "armsPassed": 18,
       "armsTotal": 18,
       "allPassed": true,
-      "note": "Reused Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). Known non-blocking pre-existing issue: surgicalSlice.ts:1682-1685 does not filter supersededDecisions when rendering Prior notes(data) on non-drifted --surgical slices (disclosed in KNOWN_LIMITATIONS.md item 14)."
+      "note": "Reused Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). src/eval/relayProof.ts untouched by supersession backport; zero new live AI benchmarks run."
     }
   }
 }
