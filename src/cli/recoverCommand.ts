@@ -32,6 +32,8 @@ export type RecoverFormat = 'text' | 'handoff' | 'markdown' | 'json';
 export interface RecoverOptions {
   taskId?: string;
   agent?: string;
+  sessionId?: string;
+  leaseToken?: string;
   claim?: boolean;
   format?: RecoverFormat;
   budget?: number;
@@ -51,6 +53,9 @@ export interface RecoverResult {
     taskId: string;
     shortId: string;
     agentId: string;
+    sessionId?: string;
+    sessionIdGenerated?: boolean;
+    leaseToken?: string;
     action: 'acquired' | 'renewed';
     leaseWasExpired: boolean;
   };
@@ -562,9 +567,13 @@ function buildValidJsonOutput(
   }
 
   // Progressive valid-JSON projections — NEVER truncate JSON mid-string.
+  // Never expose plaintext leaseToken inside compact fallback projections unless present in fullPayload.
+  const safeClaimed = claimedTask
+    ? { taskId: claimedTask.taskId, shortId: claimedTask.shortId, agentId: claimedTask.agentId, ...(claimedTask.sessionId ? { sessionId: claimedTask.sessionId } : {}), action: claimedTask.action, leaseWasExpired: claimedTask.leaseWasExpired }
+    : undefined;
   const compactCandidates = [
     JSON.stringify(fullPayload),
-    JSON.stringify({ ok: true, ...(claimedTask ? { claimedTask } : {}), ambiguousSelection, recovery: report }),
+    JSON.stringify({ ok: true, ...(safeClaimed ? { claimedTask: safeClaimed } : {}), ambiguousSelection, recovery: report }),
     JSON.stringify({
       ok: true,
       status: report.recoveryStatus,
@@ -631,12 +640,16 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
     }
     if (initial.activeTaskSelection !== 'none') {
       const resumed = resumeTask(workspaceDir, options.taskId ?? initial.activeTaskId, {
-        agent: options.agent
+        agent: options.agent,
+        sessionId: options.sessionId,
+        leaseToken: options.leaseToken
       });
       claimedTask = {
         taskId: resumed.task.id,
         shortId: resumed.shortId,
         agentId: resumed.agentId,
+        ...(resumed.sessionId ? { sessionId: resumed.sessionId, sessionIdGenerated: resumed.sessionIdGenerated } : {}),
+        ...(resumed.leaseToken ? { leaseToken: resumed.leaseToken } : {}),
         action: resumed.action,
         leaseWasExpired: resumed.leaseWasExpired
       };

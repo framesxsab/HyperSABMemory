@@ -2,6 +2,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import {
+  constantTimeLeaseTokenMatch,
+  hashLeaseToken,
+  isValidLeaseToken,
+  isValidSessionId,
+  mintLeaseToken,
+  mintSessionId
+} from './sessionCredentials.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { snapshotPins, type Quarantine, type Rejection, type RelayEvent } from '../harness/relay.js';
 import { captureTaskSourceContents, type TaskSource } from '../harness/taskSources.js';
@@ -52,9 +60,28 @@ export interface CreateTaskInput {
   rejectDuplicateGoal?: boolean;
 }
 
+export interface LeaseSessionReceipt {
+  sessionId: string;
+  leaseToken: string;
+  leaseGeneration: number;
+  revision: number;
+  bindingMode: 'session';
+}
+
+export interface LeaseBindingInspection {
+  bindingMode: 'session' | 'legacy' | 'none';
+  ownerAgentId?: string;
+  leaseGeneration?: number;
+  hasSessionId: boolean;
+  hasTokenHash: boolean;
+  mismatchesLedger: boolean;
+}
+
 export interface CreateAndClaimTaskInput extends CreateTaskInput {
   agentId: string;
   leaseMinutes?: number;
+  sessionId?: string;
+  leaseToken?: string;
 }
 
 export interface ClaimTaskInput {
@@ -63,6 +90,8 @@ export interface ClaimTaskInput {
   action?: 'acquire' | 'renew' | 'release';
   leaseMinutes?: number;
   leaseGeneration?: number;
+  sessionId?: string;
+  leaseToken?: string;
 }
 
 export interface CheckpointTaskInput {
@@ -73,6 +102,8 @@ export interface CheckpointTaskInput {
   agentId: string;
   expectedRevision: number;
   leaseGeneration: number;
+  sessionId?: string;
+  leaseToken?: string;
   state?: 'claimed' | 'blocked' | 'reported_complete';
   summary?: string;
   decisions?: string[];
@@ -110,7 +141,60 @@ const TASK_KEYS = [
   'summary', 'checks', 'revision', 'leaseGeneration', 'state', 'owner', 'leaseExpiresAt', 'createdAt', 'updatedAt'
 ];
 const CREATE_KEYS = ['goal', 'constraints', 'acceptanceCriteria', 'sourceRefs', 'decisions', 'completedWork', 'openIssues', 'blockers', 'nextAction', 'summary', 'checks', 'rejectDuplicateGoal'];
-const CHECKPOINT_KEYS = ['rejectedApproaches', 'supersededPaths', 'supersededDecisions', 'taskId', 'agentId', 'expectedRevision', 'leaseGeneration', 'state', 'summary', 'decisions', 'completedWork', 'evidencePaths', 'sourcePaths', 'openIssues', 'blockers', 'nextAction', 'checks'];
+const CHECKPOINT_KEYS = ['rejectedApproaches', 'supersededPaths', 'supersededDecisions', 'taskId', 'agentId', 'expectedRevision', 'leaseGeneration', 'sessionId', 'leaseToken', 'state', 'summary', 'decisions', 'completedWork', 'evidencePaths', 'sourcePaths', 'openIssues', 'blockers', 'nextAction', 'checks'];
+
+interface TaskLeaseRow {
+  task_id: string;
+  owner_agent_id: string;
+  binding_mode: 'session' | 'legacy';
+  owner_session_id: string | null;
+  lease_token_hash: string | null;
+  lease_generation: number;
+  lease_expires_at: string;
+  acquired_at: string;
+  updated_at: string;
+}
+
+interface SessionCredentialsInput {
+  sessionId?: string;
+  leaseToken?: string;
+}
+
+function parseSessionCredentials(record: Record<string, unknown>): SessionCredentialsInput {
+  let sessionId: string | undefined;
+  let leaseToken: string | undefined;
+  if (record.sessionId !== undefined) {
+    if (!isValidSessionId(record.sessionId)) {
+      throw new TaskError('INVALID_INPUT', 'sessionId must be 1-128 characters matching [A-Za-z0-9._:-].');
+    }
+    sessionId = record.sessionId;
+  }
+  if (record.leaseToken !== undefined) {
+    if (!isValidLeaseToken(record.leaseToken)) {
+      throw new TaskError('INVALID_INPUT', 'leaseToken must be a 16-256 character non-whitespace string.');
+    }
+    leaseToken = record.leaseToken;
+  }
+  return { sessionId, leaseToken };
+}
+
+function ensureCoordinatorSchema(db: Database.Database): void {
+  db.exec(
+    'CREATE TABLE IF NOT EXISTS task_writer (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL);' +
+    'INSERT OR IGNORE INTO task_writer (id, generation) VALUES (1, 0);' +
+    'CREATE TABLE IF NOT EXISTS task_leases (' +
+    '  task_id TEXT PRIMARY KEY,' +
+    '  owner_agent_id TEXT NOT NULL,' +
+    "  binding_mode TEXT NOT NULL CHECK (binding_mode IN ('session', 'legacy'))," +
+    '  owner_session_id TEXT,' +
+    '  lease_token_hash TEXT,' +
+    '  lease_generation INTEGER NOT NULL,' +
+    '  lease_expires_at TEXT NOT NULL,' +
+    '  acquired_at TEXT NOT NULL,' +
+    '  updated_at TEXT NOT NULL' +
+    ');'
+  );
+}
 const ARRAY_FIELDS = ['constraints', 'acceptanceCriteria', 'decisions', 'completedWork', 'openIssues', 'blockers', 'checks'] as const;
 const MAX_CAPSULE_TOKENS = 600;
 
@@ -338,18 +422,18 @@ export class TaskLedger {
     return now;
   }
 
-  private mutate(fn: (state: TaskFile) => TaskRecord): TaskRecord {
+  private mutate(fn: (state: TaskFile, db: Database.Database) => TaskRecord): TaskRecord {
     this.safeStorage(true);
     const persistence: { taskId?: string; revision?: number } = {};
     let db: Database.Database | undefined;
     try {
       db = new Database(this.coordinator, { timeout: 4000 });
       db.pragma('synchronous = FULL');
-      db.exec('CREATE TABLE IF NOT EXISTS task_writer (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL); INSERT OR IGNORE INTO task_writer (id, generation) VALUES (1, 0);');
+      ensureCoordinatorSchema(db);
       const transaction = db.transaction(() => {
         db!.prepare('UPDATE task_writer SET generation = generation WHERE id = 1').run();
         const state = this.load();
-        const result = fn(state);
+        const result = fn(state, db!);
         this.validate(result);
         this.save(state);
         persistence.taskId = result.id;
@@ -366,6 +450,54 @@ export class TaskLedger {
     }
   }
 
+  private readLeaseRow(db: Database.Database, taskId: string): TaskLeaseRow | undefined {
+    return db.prepare('SELECT * FROM task_leases WHERE task_id = ?').get(taskId) as TaskLeaseRow | undefined;
+  }
+
+  private upsertLeaseRow(
+    db: Database.Database,
+    task: TaskRecord,
+    agentId: string,
+    bindingMode: 'session' | 'legacy',
+    creds: SessionCredentialsInput,
+    nowIso: string,
+    isAcquire: boolean
+  ): void {
+    const existing = isAcquire ? undefined : this.readLeaseRow(db, task.id);
+    const tokenHash = bindingMode === 'session'
+      ? (creds.leaseToken ? hashLeaseToken(creds.leaseToken) : existing?.lease_token_hash ?? null)
+      : null;
+    const sessionId = bindingMode === 'session'
+      ? (creds.sessionId ?? existing?.owner_session_id ?? null)
+      : null;
+    db.prepare(
+      'INSERT INTO task_leases (task_id, owner_agent_id, binding_mode, owner_session_id, lease_token_hash, lease_generation, lease_expires_at, acquired_at, updated_at) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(task_id) DO UPDATE SET ' +
+      '  owner_agent_id = excluded.owner_agent_id, ' +
+      '  binding_mode = excluded.binding_mode, ' +
+      '  owner_session_id = excluded.owner_session_id, ' +
+      '  lease_token_hash = excluded.lease_token_hash, ' +
+      '  lease_generation = excluded.lease_generation, ' +
+      '  lease_expires_at = excluded.lease_expires_at, ' +
+      '  updated_at = excluded.updated_at'
+    ).run(
+      task.id,
+      agentId,
+      bindingMode,
+      sessionId,
+      tokenHash,
+      task.leaseGeneration,
+      task.leaseExpiresAt ?? nowIso,
+      existing?.acquired_at ?? nowIso,
+      nowIso
+    );
+  }
+
+  private deleteLeaseRow(db: Database.Database, taskId: string): void {
+    db.prepare('DELETE FROM task_leases WHERE task_id = ?').run(taskId);
+  }
+
   private find(state: TaskFile, id: unknown): TaskRecord {
     const taskId = text(id, 'taskId', true, 100);
     const task = state.tasks.find((entry) => entry.id === taskId);
@@ -373,9 +505,103 @@ export class TaskLedger {
     return task;
   }
 
-  private requireOwner(task: TaskRecord, agentId: string, now: Date): void {
+  private requireOwner(
+    db: Database.Database,
+    task: TaskRecord,
+    agentId: string,
+    now: Date,
+    creds: SessionCredentialsInput
+  ): TaskLeaseRow | undefined {
     if (task.owner !== agentId) throw new TaskError('NOT_TASK_OWNER', 'Only the current task owner may update this task.', { owner: task.owner ?? null });
     if (!task.leaseExpiresAt || Date.parse(task.leaseExpiresAt) <= now.getTime()) throw new TaskError('LEASE_EXPIRED', 'Task claim has expired; reacquire it before updating.');
+    const row = this.readLeaseRow(db, task.id);
+    if (row) {
+      if (row.owner_agent_id !== task.owner || row.lease_generation !== task.leaseGeneration) {
+        throw new TaskError(
+          'OWNERSHIP_CONFLICT',
+          'Task lease coordinator state does not match tasks.json; inspect the task and reacquire after expiry or clean release.',
+          { taskId: task.id, ledgerGeneration: task.leaseGeneration, coordinatorGeneration: row.lease_generation }
+        );
+      }
+      if (row.binding_mode === 'session') {
+        if (row.owner_session_id && !creds.sessionId) {
+          throw new TaskError(
+            'SESSION_OWNERSHIP_REQUIRED',
+            'This task lease is bound to a specific session; pass matching --session / HYPERSABMEMORY_SESSION_ID and ownership credential.',
+            { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+          );
+        }
+        if (row.owner_session_id && creds.sessionId !== row.owner_session_id) {
+          throw new TaskError(
+            'SESSION_OWNERSHIP_CONFLICT',
+            'Session identity does not match the active lease owner.',
+            { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+          );
+        }
+        if (row.lease_token_hash && !creds.leaseToken) {
+          throw new TaskError(
+            'SESSION_OWNERSHIP_REQUIRED',
+            'This task lease requires its session ownership credential (leaseToken).',
+            { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+          );
+        }
+        if (row.lease_token_hash && !constantTimeLeaseTokenMatch(row.lease_token_hash, creds.leaseToken)) {
+          throw new TaskError(
+            'SESSION_OWNERSHIP_CONFLICT',
+            'Lease ownership credential does not match the active session.',
+            { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+          );
+        }
+      } else if (creds.sessionId !== undefined || creds.leaseToken !== undefined) {
+        throw new TaskError(
+          'SESSION_OWNERSHIP_CONFLICT',
+          'This task lease is not bound to the presented session credential.',
+          { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+        );
+      }
+    } else if (creds.sessionId !== undefined || creds.leaseToken !== undefined) {
+      throw new TaskError(
+        'SESSION_OWNERSHIP_CONFLICT',
+        'No matching session lease binding exists for the presented credential.',
+        { taskId: task.id, owner: task.owner, leaseGeneration: task.leaseGeneration }
+      );
+    }
+    return row;
+  }
+
+  /**
+   * Read-only inspection of the coordinator lease binding for a task.
+   * Never exposes `owner_session_id` or `lease_token_hash`.
+   */
+  public inspectLeaseBinding(taskId: string): LeaseBindingInspection {
+    const task = this.get(taskId);
+    if (!fs.existsSync(this.coordinator)) {
+      return { bindingMode: 'none', hasSessionId: false, hasTokenHash: false, mismatchesLedger: false };
+    }
+    let db: Database.Database | undefined;
+    try {
+      db = new Database(this.coordinator, { readonly: true, timeout: 2000 });
+      const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_leases'").get();
+      if (!table) {
+        return { bindingMode: 'none', hasSessionId: false, hasTokenHash: false, mismatchesLedger: false };
+      }
+      const row = this.readLeaseRow(db, task.id);
+      if (!row) {
+        return { bindingMode: 'none', hasSessionId: false, hasTokenHash: false, mismatchesLedger: false };
+      }
+      return {
+        bindingMode: row.binding_mode,
+        ownerAgentId: row.owner_agent_id,
+        leaseGeneration: row.lease_generation,
+        hasSessionId: Boolean(row.owner_session_id),
+        hasTokenHash: Boolean(row.lease_token_hash),
+        mismatchesLedger: !task.owner || row.owner_agent_id !== task.owner || row.lease_generation !== task.leaseGeneration
+      };
+    } catch {
+      return { bindingMode: 'none', hasSessionId: false, hasTokenHash: false, mismatchesLedger: false };
+    } finally {
+      try { db?.close(); } catch {}
+    }
   }
 
   public create(input: CreateTaskInput): TaskRecord {
@@ -391,54 +617,110 @@ export class TaskLedger {
   }
 
   public claim(input: ClaimTaskInput): TaskRecord {
-    const record = keys(input, ['taskId', 'agentId', 'action', 'leaseMinutes', 'leaseGeneration']);
+    const record = keys(input, ['taskId', 'agentId', 'action', 'leaseMinutes', 'leaseGeneration', 'sessionId', 'leaseToken']);
     const agentId = text(record.agentId, 'agentId', true, 128);
     const action = record.action ?? 'acquire';
     if (!['acquire', 'renew', 'release'].includes(action as string)) throw new TaskError('INVALID_INPUT', 'Invalid claim action.');
     const leaseMinutes = leaseDuration(record.leaseMinutes);
-    return this.mutate((state) => {
+    const creds = parseSessionCredentials(record);
+    return this.mutate((state, db) => {
       const task = this.find(state, record.taskId);
       const now = this.clock();
+      const nowIso = now.toISOString();
       if (task.state === 'reported_complete') throw new TaskError('TASK_COMPLETE', 'Reported-complete tasks cannot be claimed again.');
+      let existingRow: TaskLeaseRow | undefined;
       if (action === 'release' || action === 'renew') {
-        this.requireOwner(task, agentId, now);
+        existingRow = this.requireOwner(db, task, agentId, now, creds);
         if (record.leaseGeneration !== task.leaseGeneration) throw new TaskError('OWNERSHIP_CONFLICT', 'Lease generation changed; reacquire ownership.');
-      }
-      else if (task.owner && task.owner !== agentId && Date.parse(task.leaseExpiresAt!) > now.getTime()) {
-        throw new TaskError('CLAIM_CONFLICT', 'Task is already claimed.', { owner: task.owner, leaseExpiresAt: task.leaseExpiresAt });
+      } else {
+        // NEVER allow same-name or different-name acquire to silently replace an active unexpired lease.
+        const isActiveLease = Boolean(task.owner && task.leaseExpiresAt && Date.parse(task.leaseExpiresAt) > now.getTime());
+        if (isActiveLease) {
+          throw new TaskError('CLAIM_CONFLICT', 'Task is already claimed.', {
+            owner: task.owner,
+            leaseExpiresAt: task.leaseExpiresAt,
+            leaseGeneration: task.leaseGeneration,
+            sameAgent: task.owner === agentId
+          });
+        }
       }
       if (action === 'release') {
         clearTaskLease(task);
+        this.deleteLeaseRow(db, task.id);
       } else {
         if (action === 'acquire') task.leaseGeneration++;
         task.owner = agentId;
         task.leaseExpiresAt = new Date(now.getTime() + leaseMinutes * 60_000).toISOString();
         task.state = 'claimed';
+        const bindingMode: 'session' | 'legacy' = action === 'acquire'
+          ? (creds.sessionId !== undefined || creds.leaseToken !== undefined ? 'session' : 'legacy')
+          : (existingRow?.binding_mode ?? 'legacy');
+        this.upsertLeaseRow(db, task, agentId, bindingMode, creds, nowIso, action === 'acquire');
       }
       task.revision++;
-      task.updatedAt = now.toISOString();
+      task.updatedAt = nowIso;
       this.step(task, agentId, String(action));
       return task;
     });
   }
 
+  public claimWithSession(input: ClaimTaskInput): { task: TaskRecord; leaseSession?: LeaseSessionReceipt } {
+    const action = input.action ?? 'acquire';
+    if (action === 'acquire') {
+      const sessionId = input.sessionId?.trim() || mintSessionId();
+      const leaseToken = input.leaseToken?.trim() || mintLeaseToken();
+      const task = this.claim({ ...input, action: 'acquire', sessionId, leaseToken });
+      return {
+        task,
+        leaseSession: {
+          sessionId,
+          leaseToken,
+          leaseGeneration: task.leaseGeneration,
+          revision: task.revision,
+          bindingMode: 'session'
+        }
+      };
+    }
+    return { task: this.claim(input) };
+  }
+
   public createAndClaim(input: CreateAndClaimTaskInput): TaskRecord {
-    const record = keys(input, [...CREATE_KEYS, 'agentId', 'leaseMinutes']);
+    const record = keys(input, [...CREATE_KEYS, 'agentId', 'leaseMinutes', 'sessionId', 'leaseToken']);
     const agentId = text(record.agentId, 'agentId', true, 128);
     const minutes = leaseDuration(record.leaseMinutes);
     const rejectDuplicate = rejectDuplicateFlag(record.rejectDuplicateGoal);
-    return this.mutate((state) => {
+    const creds = parseSessionCredentials(record);
+    return this.mutate((state, db) => {
       const now = this.clock();
-      const task = this.buildTask(record, now.toISOString());
+      const nowIso = now.toISOString();
+      const task = this.buildTask(record, nowIso);
       if (rejectDuplicate) rejectDuplicateUnfinishedGoal(state.tasks, task.goal);
       task.state = 'claimed';
       task.owner = agentId;
       task.leaseGeneration = 1;
       this.step(task, agentId, 'start');
       task.leaseExpiresAt = new Date(now.getTime() + minutes * 60_000).toISOString();
+      const bindingMode: 'session' | 'legacy' = creds.sessionId !== undefined || creds.leaseToken !== undefined ? 'session' : 'legacy';
+      this.upsertLeaseRow(db, task, agentId, bindingMode, creds, nowIso, true);
       state.tasks.push(task);
       return task;
     });
+  }
+
+  public createAndClaimWithSession(input: CreateAndClaimTaskInput): { task: TaskRecord; leaseSession: LeaseSessionReceipt } {
+    const sessionId = input.sessionId?.trim() || mintSessionId();
+    const leaseToken = input.leaseToken?.trim() || mintLeaseToken();
+    const task = this.createAndClaim({ ...input, sessionId, leaseToken });
+    return {
+      task,
+      leaseSession: {
+        sessionId,
+        leaseToken,
+        leaseGeneration: task.leaseGeneration,
+        revision: task.revision,
+        bindingMode: 'session'
+      }
+    };
   }
 
   private buildTask(record: Record<string, unknown>, now: string): TaskRecord {
@@ -476,15 +758,16 @@ export class TaskLedger {
   private applyCheckpoint(input: CheckpointTaskInput, release: boolean): TaskRecord {
     const record = keys(input, CHECKPOINT_KEYS);
     const agentId = text(record.agentId, 'agentId', true, 128);
+    const creds = parseSessionCredentials(record);
     if (!Number.isSafeInteger(record.expectedRevision) || (record.expectedRevision as number) < 1) throw new TaskError('INVALID_INPUT', 'expectedRevision must be a positive integer.');
     if (record.state !== undefined && !['claimed', 'blocked', 'reported_complete'].includes(record.state as string)) throw new TaskError('INVALID_INPUT', 'Invalid checkpoint state.');
-    return this.mutate((state) => {
+    return this.mutate((state, db) => {
       const task = this.find(state, record.taskId);
       if (task.revision !== record.expectedRevision) throw new TaskError('REVISION_CONFLICT', 'Task revision changed; reload and reconcile before checkpointing.', {
         expectedRevision: record.expectedRevision, currentRevision: task.revision, currentTask: structuredClone(task)
       });
       const now = this.clock();
-      this.requireOwner(task, agentId, now);
+      this.requireOwner(db, task, agentId, now, creds);
       if (record.leaseGeneration !== task.leaseGeneration) throw new TaskError('OWNERSHIP_CONFLICT', 'Lease generation changed; reacquire ownership.');
       for (const field of ['decisions', 'completedWork', 'openIssues', 'blockers', 'checks'] as const) {
         if (record[field] !== undefined) task[field] = strings(record[field], field);
@@ -507,7 +790,10 @@ export class TaskLedger {
       if (task.state === 'reported_complete') {
         if (!task.evidenceRefs.some((ref) => ref.sha256) || !task.checks.length) throw new TaskError('EVIDENCE_REQUIRED', 'Reported completion requires a readable evidence file and a reported check.');
       }
-      if (release || task.state === 'reported_complete') clearTaskLease(task);
+      if (release || task.state === 'reported_complete') {
+        clearTaskLease(task);
+        this.deleteLeaseRow(db, task.id);
+      }
       task.revision++;
       task.updatedAt = now.toISOString();
       this.step(task, agentId, release ? 'handoff' : 'checkpoint');

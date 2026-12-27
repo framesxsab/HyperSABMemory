@@ -260,7 +260,7 @@ function mergeScalar<T>(field: string, fromFlag: T | undefined, fromInput: T | u
 export function applyStructuredCheckpoint(
   workspaceDir: string,
   structured: StructuredCheckpoint,
-  flags: { selector?: string; agent?: string; revision?: number } = {}
+  flags: { selector?: string; agent?: string; sessionId?: string; leaseToken?: string; leaseGeneration?: number; revision?: number } = {}
 ): StructuredCheckpointResult {
   const selector = mergeScalar('task', flags.selector, structured.task);
   const agent = mergeScalar('agent', flags.agent, structured.agent);
@@ -269,6 +269,9 @@ export function applyStructuredCheckpoint(
   const result = checkpointTask(workspaceDir, selector, {
     ...structured.input,
     agent,
+    ...(flags.sessionId !== undefined ? { sessionId: flags.sessionId } : {}),
+    ...(flags.leaseToken !== undefined ? { leaseToken: flags.leaseToken } : {}),
+    ...(flags.leaseGeneration !== undefined ? { leaseGeneration: flags.leaseGeneration } : {}),
     revision,
     release: structured.release
   });

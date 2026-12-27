@@ -58,6 +58,11 @@ import {
 } from '../harness/jsonc.js';
 import { inspectTaskSources } from '../harness/taskSources.js';
 import { recordSessionSnapshot } from '../harness/sessionRecovery.js';
+import {
+  deleteSessionCredential,
+  readSessionCredential,
+  saveSessionCredential
+} from '../memory/sessionCredentials.js';
 
 export type EventKind =
   | 'start'
@@ -122,6 +127,10 @@ export interface SessionBinding {
   channelToken?: string;
   /** Separate capability token authorizing explicit override bypasses. */
   overrideToken?: string;
+  /** Optional session-bound TaskLedger ownership credential (prevents silent adoption of newer leases). */
+  leaseToken?: string;
+  expectedRevision?: number;
+  leaseGeneration?: number;
   missionId?: string;
 }
 
@@ -1605,23 +1614,65 @@ export class RelayLifecycleEngine {
       return { status: 'unavailable', reason: 'no ledgerProvider configured' };
     }
     const ledger = this.ledgerProvider(workspaceDir);
+    const storedCred = binding.sessionId
+      ? readSessionCredential(workspaceDir, update.taskId, binding.sessionId)
+      : null;
+    const leaseBinding = ledger.inspectLeaseBinding(update.taskId);
     let current: TaskRecord;
     try {
       current = ledger.get(update.taskId);
     } catch (err) {
       return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
     }
+    if (leaseBinding.bindingMode === 'session' && leaseBinding.mismatchesLedger) {
+      return {
+        status: 'unavailable',
+        reason: 'OWNERSHIP_CONFLICT: task lease coordinator state does not match tasks.json'
+      };
+    }
+    const expectedRevision = binding.expectedRevision ?? storedCred?.revision;
+    const leaseGeneration = binding.leaseGeneration ?? storedCred?.leaseGeneration;
+    const leaseToken = binding.leaseToken ?? storedCred?.leaseToken;
+    if (leaseBinding.bindingMode === 'session') {
+      if (expectedRevision === undefined || leaseGeneration === undefined || !leaseToken) {
+        return {
+          status: 'unavailable',
+          reason: 'SESSION_OWNERSHIP_REQUIRED: binding lacks matching session revision/generation/leaseToken; refusing to adopt newer ownership.'
+        };
+      }
+    } else if (binding.leaseToken !== undefined || (binding.sessionId && storedCred)) {
+      if (expectedRevision === undefined || leaseGeneration === undefined) {
+        return {
+          status: 'unavailable',
+          reason: 'SESSION_OWNERSHIP_REQUIRED: incomplete session ownership parameters.'
+        };
+      }
+    }
     try {
       const updated = ledger.checkpoint({
         taskId: current.id,
         agentId: binding.actor,
-        expectedRevision: current.revision,
-        leaseGeneration: current.leaseGeneration,
+        expectedRevision: expectedRevision ?? current.revision,
+        leaseGeneration: leaseGeneration ?? current.leaseGeneration,
+        ...(leaseBinding.bindingMode === 'session' && binding.sessionId ? { sessionId: binding.sessionId } : {}),
+        ...(leaseToken ? { leaseToken } : {}),
         ...(update.summary !== undefined ? { summary: update.summary } : {}),
         ...(update.nextAction !== undefined ? { nextAction: update.nextAction } : {}),
         ...(update.openIssues !== undefined ? { openIssues: update.openIssues } : {}),
         ...(update.checks !== undefined ? { checks: update.checks } : {})
       });
+      if (storedCred) {
+        if (updated.state === 'reported_complete') {
+          deleteSessionCredential(workspaceDir, updated.id, binding.sessionId);
+        } else {
+          saveSessionCredential(workspaceDir, {
+            ...storedCred,
+            revision: updated.revision,
+            leaseGeneration: updated.leaseGeneration,
+            updatedAt: updated.updatedAt
+          });
+        }
+      }
       this.emitTrace(workspaceDir, {
         taskId: updated.id,
         revision: updated.revision,

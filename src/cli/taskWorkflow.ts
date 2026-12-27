@@ -13,6 +13,13 @@ import {
   type TaskRecord,
   type TaskState
 } from '../memory/taskLedger.js';
+import {
+  deleteSessionCredential,
+  readSessionCredential,
+  resolveLeaseToken,
+  resolveSessionId,
+  saveSessionCredential
+} from '../memory/sessionCredentials.js';
 import { inspectTaskSources, type TaskSource } from '../harness/taskSources.js';
 import {
   buildPromotionEvidenceRefs,
@@ -60,6 +67,8 @@ export interface StartTaskInput {
   summary?: string;
   nextAction?: string;
   agent?: string;
+  sessionId?: string;
+  leaseToken?: string;
   leaseMinutes?: number;
   claim?: boolean;
   /** Create even when an unfinished task with the same goal exists (default: fail closed with DUPLICATE_TASK). */
@@ -77,6 +86,9 @@ export interface StartTaskResult {
   context: RestoredTaskContext;
   agentId: string;
   agentIdGenerated: boolean;
+  sessionId?: string;
+  sessionIdGenerated?: boolean;
+  leaseToken?: string;
   claimed: boolean;
   usedDefaultAcceptance: boolean;
 }
@@ -106,6 +118,9 @@ export interface CheckpointTaskWorkflowInput {
   supersededPaths?: string[];
   supersededDecisions?: string[];
   agent?: string;
+  sessionId?: string;
+  leaseToken?: string;
+  leaseGeneration?: number;
   revision?: number;
   state?: 'claimed' | 'blocked' | 'reported_complete';
   complete?: boolean;
@@ -138,6 +153,9 @@ export interface CheckpointTaskWorkflowResult {
 
 export interface ResumeTaskInput extends AdaptiveContextOptions {
   agent?: string;
+  sessionId?: string;
+  leaseToken?: string;
+  leaseGeneration?: number;
   leaseMinutes?: number;
 }
 
@@ -149,6 +167,9 @@ export interface ResumeTaskResult {
   brief?: Record<string, unknown>;
   agentId: string;
   agentIdGenerated: boolean;
+  sessionId?: string;
+  sessionIdGenerated?: boolean;
+  leaseToken?: string;
   action: 'acquired' | 'renewed';
   previousOwner?: string;
   leaseWasExpired: boolean;
@@ -156,6 +177,9 @@ export interface ResumeTaskResult {
 
 export interface ReleaseTaskInput {
   agent?: string;
+  sessionId?: string;
+  leaseToken?: string;
+  leaseGeneration?: number;
   revision?: number;
   summary?: string;
   nextAction?: string;
@@ -346,14 +370,37 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
   };
 
   let task: TaskRecord;
+  let issuedSessionId: string | undefined;
+  let issuedLeaseToken: string | undefined;
+  let sessionIdGenerated = false;
   try {
-    task = shouldClaim
-      ? ledger.createAndClaim({
-          ...baseCreateInput,
-          agentId,
-          leaseMinutes: input.leaseMinutes
-        })
-      : ledger.create(baseCreateInput);
+    if (shouldClaim) {
+      const resolvedSession = resolveSessionId(input.sessionId);
+      const explicitToken = resolveLeaseToken(input.leaseToken);
+      sessionIdGenerated = resolvedSession.source === 'none';
+      const created = ledger.createAndClaimWithSession({
+        ...baseCreateInput,
+        agentId,
+        leaseMinutes: input.leaseMinutes,
+        ...(resolvedSession.sessionId ? { sessionId: resolvedSession.sessionId } : {}),
+        ...(explicitToken ? { leaseToken: explicitToken } : {})
+      });
+      task = created.task;
+      issuedSessionId = created.leaseSession.sessionId;
+      issuedLeaseToken = created.leaseSession.leaseToken;
+      saveSessionCredential(workspaceDir, {
+        sessionId: issuedSessionId,
+        agentId,
+        taskId: task.id,
+        leaseToken: issuedLeaseToken,
+        leaseGeneration: created.leaseSession.leaseGeneration,
+        revision: created.leaseSession.revision,
+        acquiredAt: task.updatedAt,
+        updatedAt: task.updatedAt
+      });
+    } else {
+      task = ledger.create(baseCreateInput);
+    }
   } catch (error) {
     if (error instanceof TaskError && error.code === 'DUPLICATE_TASK') {
       const existingShort = typeof error.details.shortId === 'string' ? error.details.shortId : '<task-id>';
@@ -402,6 +449,8 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     context: restoreTaskContext(workspaceDir, task),
     agentId,
     agentIdGenerated: shouldClaim && identity.generated,
+    ...(issuedSessionId ? { sessionId: issuedSessionId, sessionIdGenerated } : {}),
+    ...(issuedLeaseToken ? { leaseToken: issuedLeaseToken } : {}),
     claimed: shouldClaim,
     usedDefaultAcceptance
   };
@@ -574,14 +623,76 @@ export function checkpointTask(
     );
   }
 
-  if (input.revision !== undefined && input.revision !== current.revision) {
+  if (current.owner !== agentId) {
+    throw new TaskError('NOT_TASK_OWNER', 'Only the current task owner may update this task.', { owner: current.owner ?? null });
+  }
+
+  const resolvedSession = resolveSessionId(input.sessionId);
+  const explicitToken = resolveLeaseToken(input.leaseToken);
+  const storedCred = resolvedSession.sessionId
+    ? readSessionCredential(workspaceDir, current.id, resolvedSession.sessionId)
+    : null;
+  const binding = ledger.inspectLeaseBinding(current.id);
+
+  if (binding.bindingMode === 'session' && binding.mismatchesLedger) {
+    throw new TaskWorkflowError(
+      'OWNERSHIP_CONFLICT',
+      'Task lease coordinator state does not match tasks.json; inspect the task and reacquire after expiry or clean release.',
+      { taskId: current.id, shortId, currentRevision: current.revision }
+    );
+  }
+
+  let effectiveRevision: number;
+  let effectiveLeaseGeneration: number;
+  let effectiveSessionId: string | undefined;
+  let effectiveLeaseToken: string | undefined;
+
+  if (binding.bindingMode === 'session') {
+    // NEVER silently adopt current.revision or current.leaseGeneration for session-bound leases.
+    effectiveSessionId = resolvedSession.sessionId;
+    effectiveLeaseToken = explicitToken ?? storedCred?.leaseToken;
+    const rev = input.revision ?? storedCred?.revision;
+    const gen = input.leaseGeneration ?? storedCred?.leaseGeneration;
+    if (!effectiveSessionId && !effectiveLeaseToken) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `Task ${shortId} is bound to an active session lease; pass --session <id> (or set HYPERSABMEMORY_SESSION_ID) and matching ownership credential.`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    if (rev === undefined || gen === undefined) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `No matching local session credential found for ${shortId} (session=${effectiveSessionId ?? 'unset'}); pass explicit --revision and --lease-gen with --lease-token, or re-run in the owning session.`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    effectiveRevision = rev;
+    effectiveLeaseGeneration = gen;
+  } else {
+    // Legacy unbound lease (e.g., created by v1.8.0/preview.1 or raw TaskLedger API).
+    // NEVER silently adopt current.revision or current.leaseGeneration — require explicit pins or matching creds.
+    effectiveSessionId = resolvedSession.sessionId;
+    effectiveLeaseToken = explicitToken;
+    if (input.revision === undefined || input.leaseGeneration === undefined) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `Task ${shortId} has an unbound legacy lease; pass explicit --revision and --lease-gen from the owning process (or wait for release/expiry and reacquire with a session).`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    effectiveRevision = input.revision;
+    effectiveLeaseGeneration = input.leaseGeneration;
+  }
+
+  if (effectiveRevision !== current.revision) {
     throw new TaskWorkflowError(
       'REVISION_CONFLICT',
       'Task revision changed before this checkpoint was applied.',
       {
         taskId: current.id,
         shortId,
-        expectedRevision: input.revision,
+        expectedRevision: effectiveRevision,
         currentRevision: current.revision
       }
     );
@@ -722,8 +833,10 @@ export function checkpointTask(
     supersededDecisions: input.supersededDecisions,
     taskId: current.id,
     agentId,
-    expectedRevision: input.revision ?? current.revision,
-    leaseGeneration: current.leaseGeneration,
+    expectedRevision: effectiveRevision,
+    leaseGeneration: effectiveLeaseGeneration,
+    ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+    ...(effectiveLeaseToken ? { leaseToken: effectiveLeaseToken } : {}),
     ...(nextState !== undefined ? { state: nextState } : {}),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {}),
@@ -738,6 +851,19 @@ export function checkpointTask(
   const updated = input.release
     ? ledger.checkpointAndRelease(checkpointPayload)
     : ledger.checkpoint(checkpointPayload);
+
+  if (effectiveSessionId && storedCred) {
+    if (input.release || updated.state === 'reported_complete') {
+      deleteSessionCredential(workspaceDir, updated.id, effectiveSessionId);
+    } else {
+      saveSessionCredential(workspaceDir, {
+        ...storedCred,
+        revision: updated.revision,
+        leaseGeneration: updated.leaseGeneration,
+        updatedAt: updated.updatedAt
+      });
+    }
+  }
 
   const projectedUpdated = projectTask(updated).active;
   recordSessionSnapshot(workspaceDir, {
@@ -871,23 +997,112 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
   const current = resolveTask(ledger, selector);
   const identity = resolveAgentIdentity(input.agent);
   const agentId = identity.agentId;
+  const resolvedSession = resolveSessionId(input.sessionId);
+  const explicitToken = resolveLeaseToken(input.leaseToken);
+  const storedCred = resolvedSession.sessionId
+    ? readSessionCredential(workspaceDir, current.id, resolvedSession.sessionId)
+    : null;
+  const binding = ledger.inspectLeaseBinding(current.id);
   const preContext = restoreTaskContext(workspaceDir, current);
-  const isSameOwnerActive = current.owner === agentId && preContext.lease.status === 'active';
+  const sameOwnerActive = current.owner === agentId && preContext.lease.status === 'active';
 
-  const updated = isSameOwnerActive
-    ? ledger.claim({
-        taskId: current.id,
-        agentId,
-        action: 'renew',
-        leaseMinutes: input.leaseMinutes,
-        leaseGeneration: current.leaseGeneration
-      })
-    : ledger.claim({
-        taskId: current.id,
-        agentId,
-        action: 'acquire',
-        leaseMinutes: input.leaseMinutes
+  // Renew ONLY when the caller actually holds the active session credential (never adopt by agentId alone).
+  let shouldRenew = false;
+  if (sameOwnerActive) {
+    if (binding.bindingMode === 'session') {
+      const effectiveToken = explicitToken ?? storedCred?.leaseToken;
+      if (resolvedSession.sessionId && effectiveToken) {
+        shouldRenew = true;
+      } else {
+        throw new TaskWorkflowError(
+          'CLAIM_CONFLICT',
+          `Task is already actively claimed by ${agentId} under a different session; pass matching --session / HYPERSABMEMORY_SESSION_ID (and lease credential) to renew, or wait for release/expiry.`,
+          {
+            taskId: current.id,
+            shortId: shortTaskId(current.id),
+            owner: current.owner ?? null,
+            leaseExpiresAt: current.leaseExpiresAt ?? null,
+            sameAgent: true
+          }
+        );
+      }
+    } else if (resolvedSession.sessionId === undefined && explicitToken === undefined && input.leaseGeneration !== undefined) {
+      shouldRenew = true;
+    } else if (resolvedSession.sessionId === undefined && explicitToken === undefined) {
+      // Same-name acquire on an active legacy lease must NOT silently replace ownership.
+      throw new TaskWorkflowError(
+        'CLAIM_CONFLICT',
+        `Task is already actively claimed by ${agentId}. Supply --lease-gen ${current.leaseGeneration} only to renew a legacy unbound lease from its owning process, or wait for release/expiry.`,
+        {
+          taskId: current.id,
+          shortId: shortTaskId(current.id),
+          owner: current.owner ?? null,
+          leaseExpiresAt: current.leaseExpiresAt ?? null,
+          sameAgent: true
+        }
+      );
+    }
+  }
+
+  let updated: TaskRecord;
+  let issuedSessionId: string | undefined;
+  let issuedLeaseToken: string | undefined;
+  let sessionIdGenerated = false;
+
+  if (shouldRenew) {
+    const renewGen = input.leaseGeneration ?? storedCred?.leaseGeneration;
+    const renewToken = explicitToken ?? storedCred?.leaseToken;
+    if (binding.bindingMode === 'session' && renewGen === undefined) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        'No matching lease generation found for this session credential.',
+        { taskId: current.id, shortId: shortTaskId(current.id), owner: current.owner ?? null }
+      );
+    }
+    updated = ledger.claim({
+      taskId: current.id,
+      agentId,
+      action: 'renew',
+      leaseMinutes: input.leaseMinutes,
+      leaseGeneration: renewGen ?? current.leaseGeneration,
+      ...(resolvedSession.sessionId ? { sessionId: resolvedSession.sessionId } : {}),
+      ...(renewToken ? { leaseToken: renewToken } : {})
+    });
+    issuedSessionId = resolvedSession.sessionId;
+    if (issuedSessionId && storedCred) {
+      saveSessionCredential(workspaceDir, {
+        ...storedCred,
+        revision: updated.revision,
+        leaseGeneration: updated.leaseGeneration,
+        updatedAt: updated.updatedAt
       });
+    }
+  } else {
+    sessionIdGenerated = resolvedSession.source === 'none';
+    const acquired = ledger.claimWithSession({
+      taskId: current.id,
+      agentId,
+      action: 'acquire',
+      leaseMinutes: input.leaseMinutes,
+      ...(resolvedSession.sessionId ? { sessionId: resolvedSession.sessionId } : {}),
+      ...(explicitToken ? { leaseToken: explicitToken } : {})
+    });
+    updated = acquired.task;
+    if (acquired.leaseSession) {
+      issuedSessionId = acquired.leaseSession.sessionId;
+      issuedLeaseToken = acquired.leaseSession.leaseToken;
+      saveSessionCredential(workspaceDir, {
+        sessionId: issuedSessionId,
+        agentId,
+        taskId: updated.id,
+        leaseToken: issuedLeaseToken,
+        leaseGeneration: acquired.leaseSession.leaseGeneration,
+        revision: acquired.leaseSession.revision,
+        acquiredAt: updated.updatedAt,
+        updatedAt: updated.updatedAt
+      });
+    }
+  }
 
   const adaptive = loadAdaptiveTaskView(workspaceDir, ledger, updated, input);
   const brief = loadBriefTaskView(workspaceDir, ledger, updated, input);
@@ -900,7 +1115,9 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
     ...(brief ? { brief } : {}),
     agentId,
     agentIdGenerated: identity.generated,
-    action: isSameOwnerActive ? 'renewed' : 'acquired',
+    ...(issuedSessionId ? { sessionId: issuedSessionId, sessionIdGenerated } : {}),
+    ...(issuedLeaseToken ? { leaseToken: issuedLeaseToken } : {}),
+    action: shouldRenew ? 'renewed' : 'acquired',
     previousOwner: current.owner,
     leaseWasExpired: preContext.lease.status === 'expired'
   };
@@ -911,15 +1128,72 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
   const current = resolveTask(ledger, selector);
   const shortId = shortTaskId(current.id);
   const agentId = requireMutationAgentId(input.agent, current, 'release');
+  if (current.owner !== agentId) {
+    throw new TaskError('NOT_TASK_OWNER', 'Only the current task owner may update this task.', { owner: current.owner ?? null });
+  }
+  const resolvedSession = resolveSessionId(input.sessionId);
+  const explicitToken = resolveLeaseToken(input.leaseToken);
+  const storedCred = resolvedSession.sessionId
+    ? readSessionCredential(workspaceDir, current.id, resolvedSession.sessionId)
+    : null;
+  const binding = ledger.inspectLeaseBinding(current.id);
 
-  if (input.revision !== undefined && input.revision !== current.revision) {
+  let effectiveRevision: number;
+  let effectiveLeaseGeneration: number;
+  let effectiveSessionId: string | undefined;
+  let effectiveLeaseToken: string | undefined;
+
+  if (binding.bindingMode === 'session') {
+    if (binding.mismatchesLedger) {
+      throw new TaskWorkflowError(
+        'OWNERSHIP_CONFLICT',
+        'Task lease coordinator state does not match tasks.json; inspect the task before releasing.',
+        { taskId: current.id, shortId, currentRevision: current.revision }
+      );
+    }
+    effectiveSessionId = resolvedSession.sessionId;
+    effectiveLeaseToken = explicitToken ?? storedCred?.leaseToken;
+    const rev = input.revision ?? storedCred?.revision;
+    const gen = input.leaseGeneration ?? storedCred?.leaseGeneration;
+    if (!effectiveSessionId && !effectiveLeaseToken) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `Task ${shortId} is bound to an active session lease; pass --session <id> (or set HYPERSABMEMORY_SESSION_ID) and matching ownership credential to release.`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    if (rev === undefined || gen === undefined) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `No matching local session credential found for ${shortId} (session=${effectiveSessionId ?? 'unset'}); pass explicit --revision and --lease-gen with --lease-token.`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    effectiveRevision = rev;
+    effectiveLeaseGeneration = gen;
+  } else {
+    // Legacy unbound lease — NEVER silently adopt current.revision or current.leaseGeneration.
+    effectiveSessionId = resolvedSession.sessionId;
+    effectiveLeaseToken = explicitToken;
+    if (input.revision === undefined || input.leaseGeneration === undefined) {
+      throw new TaskWorkflowError(
+        'SESSION_OWNERSHIP_REQUIRED',
+        `Task ${shortId} has an unbound legacy lease; pass explicit --revision and --lease-gen from the owning process to release (or wait for expiry and reacquire with a session).`,
+        { taskId: current.id, shortId, owner: current.owner ?? null }
+      );
+    }
+    effectiveRevision = input.revision;
+    effectiveLeaseGeneration = input.leaseGeneration;
+  }
+
+  if (effectiveRevision !== current.revision) {
     throw new TaskWorkflowError(
       'REVISION_CONFLICT',
       'Task revision changed before this release was applied.',
       {
         taskId: current.id,
         shortId,
-        expectedRevision: input.revision,
+        expectedRevision: effectiveRevision,
         currentRevision: current.revision
       }
     );
@@ -928,11 +1202,17 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
   const released = ledger.checkpointAndRelease({
     taskId: current.id,
     agentId,
-    expectedRevision: input.revision ?? current.revision,
-    leaseGeneration: current.leaseGeneration,
+    expectedRevision: effectiveRevision,
+    leaseGeneration: effectiveLeaseGeneration,
+    ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+    ...(effectiveLeaseToken ? { leaseToken: effectiveLeaseToken } : {}),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
     ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {})
   });
+
+  if (effectiveSessionId) {
+    deleteSessionCredential(workspaceDir, released.id, effectiveSessionId);
+  }
 
   const projectedReleased = projectTask(released).active;
   recordSessionSnapshot(workspaceDir, {
@@ -972,6 +1252,12 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
       const exp = typeof error.details.leaseExpiresAt === 'string' ? error.details.leaseExpiresAt : 'unknown';
       return `${error.message} Held by ${owner} until ${exp}. Wait for expiry or ask ${owner} to run: hypersabmemory task release ${target} --agent ${owner}`;
     }
+    case 'SESSION_OWNERSHIP_REQUIRED':
+      return `${error.message} Set HYPERSABMEMORY_SESSION_ID=<sessionId> once per shell/session, or pass --session <id> (plus --lease-token/--revision/--lease-gen for stateless callers).`;
+    case 'SESSION_OWNERSHIP_CONFLICT':
+      return `${error.message} Another session holds or replaced ownership of ${target}. Inspect with \`hypersabmemory task show ${target}\` before retrying; never force-overwrite newer work.`;
+    case 'OWNERSHIP_CONFLICT':
+      return `${error.message} Inspect authoritative state with \`hypersabmemory task show ${target}\` before retrying.`;
     case 'NOT_TASK_OWNER': {
       const owner = typeof error.details.owner === 'string' ? error.details.owner : 'nobody';
       return `${error.message} Current owner: ${owner}. Inspect with \`hypersabmemory task show ${target}\` or claim with \`hypersabmemory task resume ${target}\` if released/expired.`;

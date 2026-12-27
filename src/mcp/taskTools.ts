@@ -1153,12 +1153,17 @@ export function executeTaskTool(
     }
     if (name === 'hypersabmemory_task_create') {
       const createAgentId = stringArg(args, 'agentId');
+      const createSessionId = stringArg(args, 'sessionId');
+      const createLeaseToken = stringArg(args, 'leaseToken');
       const leaseMinutes = args.leaseMinutes;
       if (leaseMinutes !== undefined) {
         if (!createAgentId) throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes requires agentId');
         if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) {
           throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes must be a positive finite number no greater than 1440');
         }
+      }
+      if ((createSessionId || createLeaseToken) && !createAgentId) {
+        throw new TaskError('INVALID_ARGUMENT', 'sessionId/leaseToken require agentId');
       }
       const rejectDuplicateGoal = args.rejectDuplicateGoal;
       if (rejectDuplicateGoal !== undefined && typeof rejectDuplicateGoal !== 'boolean') {
@@ -1172,6 +1177,20 @@ export function executeTaskTool(
         nextAction: stringArg(args, 'nextAction'),
         ...(rejectDuplicateGoal !== undefined ? { rejectDuplicateGoal } : {})
       };
+      if (createAgentId && (createSessionId || createLeaseToken)) {
+        const created = ledger.createAndClaimWithSession({
+          ...baseCreate,
+          agentId: createAgentId,
+          leaseMinutes,
+          ...(createSessionId ? { sessionId: createSessionId } : {}),
+          ...(createLeaseToken ? { leaseToken: createLeaseToken } : {})
+        });
+        return result({
+          ...taskMetadata(created.task),
+          sessionId: created.leaseSession.sessionId,
+          leaseToken: created.leaseSession.leaseToken
+        });
+      }
       const created = createAgentId
         ? ledger.createAndClaim({ ...baseCreate, agentId: createAgentId, leaseMinutes })
         : ledger.create(baseCreate);
@@ -1390,6 +1409,8 @@ export function executeTaskTool(
       return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
     }
     const agentId = stringArg(args, 'agentId', true)!;
+    const sessionId = stringArg(args, 'sessionId');
+    const leaseToken = stringArg(args, 'leaseToken');
     if (name === 'hypersabmemory_task_claim') {
       const action = stringArg(args, 'action') ?? 'acquire';
       if (!['acquire', 'renew', 'release'].includes(action)) throw new TaskError('INVALID_ARGUMENT', 'invalid claim action');
@@ -1399,7 +1420,31 @@ export function executeTaskTool(
       }
       const leaseGeneration = args.leaseGeneration;
       if (action !== 'acquire' && (!Number.isSafeInteger(leaseGeneration) || (leaseGeneration as number) < 1)) throw new TaskError('INVALID_ARGUMENT', 'leaseGeneration is required for renewal and release');
-      return result(taskMetadata(ledger.claim({ taskId, agentId, action: action as 'acquire' | 'renew' | 'release', leaseMinutes, leaseGeneration: leaseGeneration as number | undefined })));
+      if (action === 'acquire' && (sessionId || leaseToken)) {
+        const acquired = ledger.claimWithSession({
+          taskId,
+          agentId,
+          action: 'acquire',
+          leaseMinutes,
+          ...(sessionId ? { sessionId } : {}),
+          ...(leaseToken ? { leaseToken } : {})
+        });
+        return result({
+          ...taskMetadata(acquired.task),
+          ...(acquired.leaseSession
+            ? { sessionId: acquired.leaseSession.sessionId, leaseToken: acquired.leaseSession.leaseToken }
+            : {})
+        });
+      }
+      return result(taskMetadata(ledger.claim({
+        taskId,
+        agentId,
+        action: action as 'acquire' | 'renew' | 'release',
+        leaseMinutes,
+        leaseGeneration: leaseGeneration as number | undefined,
+        ...(sessionId ? { sessionId } : {}),
+        ...(leaseToken ? { leaseToken } : {})
+      })));
     }
     const expectedRevision = args.expectedRevision;
     if (typeof expectedRevision !== 'number' || !Number.isInteger(expectedRevision) || expectedRevision < 0) {
@@ -1491,6 +1536,8 @@ export function executeTaskTool(
       agentId,
       expectedRevision,
       leaseGeneration: args.leaseGeneration as number,
+      ...(sessionId ? { sessionId } : {}),
+      ...(leaseToken ? { leaseToken } : {}),
       state: state as 'claimed' | 'blocked' | 'reported_complete' | undefined,
       summary: stringArg(args, 'summary'),
       decisions,

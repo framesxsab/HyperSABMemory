@@ -212,6 +212,8 @@ program
   .description('One-command session recovery & cross-agent continuity (auto-selects sole active task; flags unclean exits & stale evidence)')
   .option('--task <id>', 'Select a specific task ID or unique prefix when multiple active tasks exist')
   .option('--agent <id>', 'Agent identity when switching/claiming (e.g. codex, claude-code, antigravity, gemini-cli)')
+  .option('--session <id>', 'Session ID binding/renewing ownership on --claim (or set HYPERSABMEMORY_SESSION_ID)')
+  .option('--lease-token <token>', 'Lease ownership credential when renewing on --claim (or set HYPERSABMEMORY_LEASE_TOKEN)')
   .option('--claim', 'Acquire or renew the active task lease during recovery (safe conflict check)', false)
   .addOption(new Option('--format <format>', 'Output format').choices(['text', 'handoff', 'markdown', 'json']).default('text'))
   .option('--json', 'Alias for --format json', false)
@@ -223,6 +225,8 @@ program
   .action((options: {
     task?: string;
     agent?: string;
+    session?: string;
+    leaseToken?: string;
     claim?: boolean;
     format: RecoverFormat;
     json?: boolean;
@@ -261,6 +265,8 @@ program
       const result = runRecover(targetDir, {
         taskId: options.task,
         agent: options.agent,
+        sessionId: options.session,
+        leaseToken: options.leaseToken,
         claim: options.claim === true,
         format: effectiveFormat,
         ...(budget !== undefined ? { budget } : {}),
@@ -269,6 +275,11 @@ program
         explain: options.explain === true
       });
       console.log(result.output);
+      if (result.claimedTask?.sessionId && result.claimedTask.sessionIdGenerated && effectiveFormat !== 'json') {
+        console.log(picocolors.yellow(
+          `  Session ID: ${result.claimedTask.sessionId} (credential stored privately). Reuse it with --session ${result.claimedTask.sessionId} or set HYPERSABMEMORY_SESSION_ID=${result.claimedTask.sessionId}`
+        ));
+      }
       if (result.writtenFile) {
         console.log(picocolors.green(`\n✔ Wrote portable handoff to ${result.writtenFile}`));
       }

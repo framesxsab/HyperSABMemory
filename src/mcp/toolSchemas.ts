@@ -79,6 +79,8 @@ export const TASK_TOOL_SCHEMAS: McpToolSchema[] = [
         sourceRefs: textList,
         nextAction: text,
         agentId: nonemptyText,
+        sessionId: nonemptyText,
+        leaseToken: nonemptyText,
         leaseMinutes: { type: 'number', exclusiveMinimum: 0, maximum: 1440 },
         rejectDuplicateGoal: { type: 'boolean' }
       },
@@ -94,6 +96,8 @@ export const TASK_TOOL_SCHEMAS: McpToolSchema[] = [
       properties: {
         taskId: nonemptyText,
         agentId: nonemptyText,
+        sessionId: nonemptyText,
+        leaseToken: nonemptyText,
         action: { type: 'string', enum: ['acquire', 'renew', 'release'] },
         leaseGeneration: { type: 'integer', minimum: 1 },
         leaseMinutes: { type: 'number', exclusiveMinimum: 0, maximum: 1440 }
@@ -110,6 +114,8 @@ export const TASK_TOOL_SCHEMAS: McpToolSchema[] = [
       properties: {
         taskId: nonemptyText,
         agentId: nonemptyText,
+        sessionId: nonemptyText,
+        leaseToken: nonemptyText,
         expectedRevision: { type: 'integer', minimum: 0 },
         leaseGeneration: { type: 'integer', minimum: 1 },
         state: { type: 'string', enum: ['claimed', 'blocked', 'reported_complete'] },
@@ -381,6 +387,8 @@ export const RELAY_TOOL_SCHEMAS: McpToolSchema[] = [
       properties: {
         taskId: nonemptyText,
         agentId: nonemptyText,
+        sessionId: nonemptyText,
+        leaseToken: nonemptyText,
         action: { type: 'string', enum: ['acquire', 'renew', 'release'] },
         leaseGeneration: { type: 'integer', minimum: 1 },
         leaseMinutes: { type: 'number', exclusiveMinimum: 0, maximum: 1440 }
@@ -397,6 +405,8 @@ export const RELAY_TOOL_SCHEMAS: McpToolSchema[] = [
       properties: {
         taskId: nonemptyText,
         agentId: nonemptyText,
+        sessionId: nonemptyText,
+        leaseToken: nonemptyText,
         expectedRevision: { type: 'integer', minimum: 0 },
         leaseGeneration: { type: 'integer', minimum: 1 },
         state: { type: 'string', enum: ['claimed', 'blocked', 'reported_complete'] },
