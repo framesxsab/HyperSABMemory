@@ -365,8 +365,8 @@ describe('release candidate policy', () => {
       const stableJob = workflow.split('publish-stable:')[1]?.split('smoke-published:')[0] ?? '';
       expect(previewJob).not.toContain('npm pack');
       expect(stableJob).not.toContain('npm pack');
-      expect(previewJob).toContain('download-artifact@v4');
-      expect(stableJob).toContain('download-artifact@v4');
+      expect(previewJob).toContain('download-artifact@v8');
+      expect(stableJob).toContain('download-artifact@v8');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
