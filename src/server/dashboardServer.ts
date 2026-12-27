@@ -18,7 +18,7 @@ import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
 import { readPersistedTaskTraces, type PersistedTaskTraceEvent } from '../harness/relay.js';
 import { restoreTaskContext } from '../harness/taskContext.js';
-import { captureSessionRecovery } from '../harness/sessionRecovery.js';
+import { captureSessionRecovery, redactSessionText } from '../harness/sessionRecovery.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 
@@ -148,13 +148,13 @@ export class DashboardServer {
           quarantine: ctx.quarantines.map(({ hypothesis, status, reason }) => ({ hypothesis, status, reason })),
           shortId: task.id.length > 13 ? task.id.slice(0, 13) : task.id,
           state: task.state,
-          goal: truncateText(task.goal, 160),
-          owner: task.owner ? truncateText(task.owner, 64) : null,
+          goal: truncateText(redactSessionText(task.goal, 240), 160),
+          owner: task.owner ? truncateText(redactSessionText(task.owner, 64), 64) : null,
           leaseStatus: ctx.lease.status,
           leaseExpiresAt: ctx.lease.expiresAt ?? null,
           revision: task.revision,
           leaseGeneration: task.leaseGeneration,
-          nextAction: truncateText(task.nextAction, 140),
+          nextAction: staleSources.length > 0 ? `Re-read changed file(s): ${staleSources.slice(0, 2).join(', ')}` : truncateText(redactSessionText(task.nextAction, 240), 140),
           openIssueCount: task.openIssues.length,
           blockerCount: task.blockers.length,
           staleSourceCount: staleSources.length,
@@ -1042,8 +1042,8 @@ export class DashboardServer {
     function renderRecoveryCard(r) {
       if (!r || !r.observed) return '<p class="empty">Recovery status unavailable.</p>';
       var obs = r.observed;
-      var statusBadge = '<span class="prov-pill ' + (r.uncleanTerminationDetected ? 'prov-fail' : (r.recoveryStatus === 'complete' ? 'prov-pass' : 'prov-unknown')) + '">' +
-        esc(r.recoveryStatus) + (r.uncleanTerminationDetected ? ' · unclean exit' : '') + '</span>';
+      var statusBadge = '<span class="prov-pill ' + (r.uncleanTerminationDetected || r.snapshotStatus === 'corrupt' ? 'prov-fail' : (r.recoveryStatus === 'complete' ? 'prov-pass' : 'prov-unknown')) + '">' +
+        esc(r.recoveryStatus) + (r.uncleanTerminationDetected ? ' · unclean exit' : '') + (r.snapshotStatus === 'corrupt' ? ' · corrupt snapshot' : '') + '</span>';
       var warnHtml = (r.warnings && r.warnings.length)
         ? '<p class="rec-warn">' + r.warnings.map(function (w) { return '! ' + esc(w); }).join('<br>') + '</p>'
         : '';

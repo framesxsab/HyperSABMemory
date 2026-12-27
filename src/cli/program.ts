@@ -70,6 +70,8 @@ program
     '\nPreview flags:\n' +
       '  setup --zero-tax            Skip static rule files (AGENTS.md) and report schema/rule token overhead\n' +
       '  setup --native-hooks        Opt-in experimental warm Codex mcp_tool lifecycle hooks\n' +
+      '  recover [--task <id>] [--agent <id> --claim] [--format text|handoff|json] [--write <path> [--force]]\n' +
+      '                              Task-scoped session recovery & cross-agent handoff (never overwrites without --force)\n' +
       '  handoff --task <id> --surgical [--slice-mode full|framing-only]\n' +
       '                              Opt-in <=600-token verified AST edit slice (default: full)\n' +
       '  remove --purge-data         Explicitly delete .hypersabmemory/ task and memory data (preserved by default)\n'
@@ -213,7 +215,8 @@ program
   .option('--claim', 'Acquire or renew the active task lease during recovery (safe conflict check)', false)
   .addOption(new Option('--format <format>', 'Output format').choices(['text', 'handoff', 'markdown', 'json']).default('text'))
   .option('--budget <tokens>', 'Strict estimated-token budget (default: 600 for text/handoff; unbounded valid JSON unless set)')
-  .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace')
+  .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace (refuses overwrite unless --force)')
+  .option('--force', 'Allow overwriting an existing --write target file atomically', false)
   .option('--explain', 'Include retained vs excluded data transparency policy', false)
   .action((options: {
     task?: string;
@@ -222,6 +225,7 @@ program
     format: RecoverFormat;
     budget?: string;
     write?: string;
+    force?: boolean;
     explain?: boolean;
   }) => {
     try {
@@ -229,7 +233,11 @@ program
       if (options.budget !== undefined) {
         const parsedBudget = Number(options.budget);
         if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
-          console.error(picocolors.red('✖ Invalid --budget: expected a non-negative integer token count.'));
+          if (options.format === 'json') {
+            console.error(JSON.stringify({ ok: false, code: 'INVALID_BUDGET', error: 'Invalid --budget: expected a non-negative integer token count.' }));
+          } else {
+            console.error(picocolors.red('✖ Invalid --budget: expected a non-negative integer token count.'));
+          }
           process.exitCode = 1;
           return;
         }
@@ -242,6 +250,7 @@ program
         format: options.format,
         ...(budget !== undefined ? { budget } : {}),
         writePath: options.write,
+        force: options.force === true,
         explain: options.explain === true
       });
       console.log(result.output);
@@ -252,8 +261,13 @@ program
         process.exitCode = 2;
       }
     } catch (err) {
-      const code = err instanceof Error && 'code' in err ? ` [${String((err as { code?: unknown }).code)}]` : '';
-      console.error(picocolors.red(`✖ Recover failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
+      const message = err instanceof Error ? err.message : String(err);
+      if (options.format === 'json') {
+        console.error(JSON.stringify({ ok: false, code, error: message }));
+      } else {
+        console.error(picocolors.red(`✖ Recover failed [${code}]: ${message}`));
+      }
       process.exitCode = 1;
     }
   });

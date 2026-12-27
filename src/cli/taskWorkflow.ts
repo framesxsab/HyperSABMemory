@@ -379,16 +379,20 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     throw error;
   }
 
+  const projectedStart = projectTask(task).active;
   recordSessionSnapshot(workspaceDir, {
     source: 'task',
     cleanExit: false,
     agentId,
     taskId: task.id,
+    taskRevision: task.revision,
     objective: task.goal,
-    modifiedFiles: task.sourceRefs.map((ref) => ref.path),
-    decisions: task.decisions,
+    modifiedFiles: projectedStart.sourceRefs.map((ref) => ref.path),
+    replaceFiles: true,
+    decisions: projectedStart.decisions,
     blockers: task.blockers,
-    nextActions: task.nextAction ? [task.nextAction] : undefined,
+    replaceLists: true,
+    nextAction: task.nextAction,
     lastEvent: { kind: 'task_start', actor: agentId, outcome: task.state, at: task.updatedAt }
   });
 
@@ -735,19 +739,23 @@ export function checkpointTask(
     ? ledger.checkpointAndRelease(checkpointPayload)
     : ledger.checkpoint(checkpointPayload);
 
+  const projectedUpdated = projectTask(updated).active;
   recordSessionSnapshot(workspaceDir, {
     source: 'task',
     cleanExit: input.release === true || updated.state === 'reported_complete',
     agentId,
     taskId: updated.id,
+    taskRevision: updated.revision,
     objective: updated.goal,
-    modifiedFiles: [...updated.sourceRefs, ...updated.evidenceRefs].map((ref) => ref.path),
-    decisions: updated.decisions,
+    modifiedFiles: [...projectedUpdated.sourceRefs, ...projectedUpdated.evidenceRefs].map((ref) => ref.path),
+    replaceFiles: true,
+    decisions: projectedUpdated.decisions,
     completedWork: updated.completedWork,
     blockers: updated.blockers,
     verificationResults: updated.checks,
-    attemptedSolutions: input.rejectedApproaches?.map((q) => `${q.hypothesis} — ${q.failureSignature}`),
-    nextActions: updated.nextAction ? [updated.nextAction] : undefined,
+    // Quarantines are authoritatively read from taskCtx.quarantines (avoid duplicating or hiding older ones).
+    replaceLists: true,
+    nextAction: updated.nextAction,
     lastEvent: { kind: 'task_checkpoint', actor: agentId, outcome: updated.state, at: updated.updatedAt }
   });
 
@@ -926,8 +934,27 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
     ...(input.nextAction !== undefined ? { nextAction: input.nextAction } : {})
   });
 
+  const projectedReleased = projectTask(released).active;
+  recordSessionSnapshot(workspaceDir, {
+    source: 'task',
+    cleanExit: true,
+    agentId,
+    taskId: released.id,
+    taskRevision: released.revision,
+    objective: released.goal,
+    modifiedFiles: [...projectedReleased.sourceRefs, ...projectedReleased.evidenceRefs].map((ref) => ref.path),
+    replaceFiles: true,
+    decisions: projectedReleased.decisions,
+    completedWork: released.completedWork,
+    blockers: released.blockers,
+    verificationResults: released.checks,
+    replaceLists: true,
+    nextAction: released.nextAction,
+    lastEvent: { kind: 'task_release', actor: agentId, outcome: released.state, at: released.updatedAt }
+  });
+
   return {
-    task: projectTask(released).active,
+    task: projectedReleased,
     shortId,
     context: restoreTaskContext(workspaceDir, released),
     agentId

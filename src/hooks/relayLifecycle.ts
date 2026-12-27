@@ -1928,6 +1928,7 @@ export class RelayLifecycleEngine {
             cleanExit: false,
             agentId: binding.actor,
             taskId,
+            taskRevision,
             modifiedFiles: paths.map((p) => p.path),
             verificationResults: [ev.checkId ? `${ev.checkId}: pass` : 'lifecycle check: pass'],
             lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'pass', at: new Date(nowMs).toISOString() }
@@ -2138,9 +2139,10 @@ export class RelayLifecycleEngine {
           cleanExit: false,
           agentId: binding.actor,
           taskId: binding.taskId,
+          taskRevision: revision,
           modifiedFiles: sourcePins.map((p) => p.path),
           ...(task?.goal ? { objective: task.goal } : {}),
-          ...(task?.nextAction ? { nextActions: [task.nextAction] } : {}),
+          ...(task?.nextAction !== undefined ? { nextAction: task.nextAction } : {}),
           lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'observed', at: new Date(nowMs).toISOString() }
         });
       }
