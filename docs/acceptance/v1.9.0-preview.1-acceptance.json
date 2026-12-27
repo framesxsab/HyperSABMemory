@@ -3,42 +3,56 @@
   "profile": "HyperSABMemory Developer Preview",
   "releaseChannel": "preview",
   "targetVersion": "1.9.0-preview.1",
-  "evaluatedAt": "2026-12-27T17:53:14.000Z",
-  "status": "bootstrap_local_only",
-  "hostedCiStatus": "pending_push",
-  "qualifiedArtifactRunId": null,
-  "ciRunUrl": null,
-  "candidateCommit": null,
-  "tarballFilename": "hypersabmemory-1.9.0-preview.1.tgz",
-  "tarballSizeKb": 608.3,
-  "tarballUnpackedMb": 2.9,
-  "tarballFileCount": 270,
-  "tarballShasumSha1": "d1fd767ecdc9ba9e4796fa62d71bcd13d11949f0",
-  "tarballIntegrity": "sha512-Esjtfwa5X7sHNko+1iJCmNKyXNMgvOkh7Fj4Y2ojzjCEJWe3FlfBbKpIHp5wNx7eBv4Ozcfdliq2CBViwODZOg==",
-  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "evaluatedAt": "2026-12-27T18:30:54.000Z",
+  "qualifiedArtifactRunId": "52151407736",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52151407736",
+  "candidateCommit": "261454120492eaad93a767fac5546a2f533cd805",
+  "artifactId": "sha256:2274c647e4f81f735bf59f1e2347df126d1815a752d2c42ea8f58f747ff5b8ba",
+  "tarballSha256": "2274c647e4f81f735bf59f1e2347df126d1815a752d2c42ea8f58f747ff5b8ba",
+  "tarballIntegrity": "sha512-4oGMKZtAJ6uyGoYqXBhAl9eHbS49wtCLrCND54fe+AKVttgMSHrMXhha+5/J5uBQnPsAshG7VdjPaoQZUjc6aQ==",
+  "contentManifestSha256": "6b71878faac7c4d7ad2b1466038c8faa64a61ae39264493cb99878813828174d",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 72,
   "srcTreeSha256": "d561a46e21adbb7338d923295d8414afc4befe466936deaaa2b5d9c924322fbb",
   "previewVerification": {
-    "localPreQualification": {
+    "ciMatrix": {
       "passed": true,
-      "fullSuiteSinglePass": "84/85 files, 750/751 tests (1 new test CLAIM_CONFLICT fixed; recoverCommand.test.ts re-run 9/9 passed)",
-      "memoryBench": "8/8 passed (0 stale/forgotten leaks)",
-      "retrievalBaseline": "passed: true (recallAt5: 1, MRR: 1, staleLeaks: 0, p50: 1.48 ms, p95: 3.69 ms, estimatedTokens: 276/1500)",
-      "packageSmoke": "passed: hypersabmemory@1.9.0-preview.1 (608.3 kB packed, 2.9 MB unpacked, 270 files, 0 relayProof entries)",
-      "upgradeRegression": {
-        "passed": true,
-        "versions": [
-          "1.4.0",
-          "1.4.1",
-          "1.5.0-preview.1",
-          "1.8.0"
-        ]
-      }
+      "ciWorkflowRunId": "52151403026",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52151403026",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ]
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "85/85 files, 751/751 tests passed (local + 9-lane CI + 3-OS release.yml)",
+      "memoryBench": "8/8 tests (1/1 file passed)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.08 ms, p95 0.17 ms, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.9.0-preview.1 (607,953 bytes, 270 files, 0 relayProof entries)"
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.8.0"
+      ],
+      "note": "Verified locally against published npm releases including v1.8.0."
     },
     "dependencyAudit": {
       "command": "npm audit --audit-level=moderate",
       "vulnerabilitiesTotal": 0
-    },
-    "note": "Local bootstrap acceptance ledger prepared before any remote push or tag. Bind hosted CI workflow run ID, 40-char commit SHA, tarballSha256, and contentManifestSha256 from the authorized release workflow run prior to OIDC preview publication."
+    }
   }
 }
