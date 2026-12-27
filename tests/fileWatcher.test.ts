@@ -35,6 +35,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const hook of hooks.splice(0)) hook.stop();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   // maxRetries: the hook's fire-and-forget initial git checkpoint can briefly
   // hold the tmp dir as its cwd on Windows (EBUSY) after stop().
@@ -66,17 +67,20 @@ function watcherOptions(): chokidar.ChokidarOptions {
 }
 
 describe('FileWatcherHook — event flood taming (C4b)', () => {
-  it('reports a persistence failure and retries the next event without crashing', () => {
+  it('handles memory summary read failure gracefully without crashing and recovers on next event', () => {
     const workspace = startHook();
-    const remember = vi.spyOn(TemporalMemoryEngine.prototype, 'remember')
+    fs.mkdirSync(path.join(workspace, '.hypersabmemory'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.hypersabmemory', 'memory_store.json'), '[]', 'utf8');
+    const summarySpy = vi.spyOn(TemporalMemoryEngine.prototype, 'getSummary')
       .mockImplementationOnce(() => { throw new Error('disk unavailable'); });
     const onChange = fakeWatcher.on.mock.calls.find(([event]) => event === 'change')?.[1] as (file: string) => void;
     const file = path.join(workspace, 'src', 'app.ts');
 
     expect(() => onChange(file)).not.toThrow();
     expect(console.error).toHaveBeenCalled();
+    expect(hooks[0].getLatestHeader()).toContain('Memory summary unavailable');
     onChange(file);
-    expect(remember).toHaveBeenCalledTimes(2);
+    expect(summarySpy).toHaveBeenCalledTimes(2);
     expect(hooks[0].getLatestHeader()).toContain('src');
   });
 
@@ -125,22 +129,43 @@ describe('FileWatcherHook — event flood taming (C4b)', () => {
     expect(awf.pollInterval).toBe(100);
   });
 
-  it('emits at most one remember per file within the cooldown window', () => {
-    // Given: a started watcher and a spy on the memory engine
+  it('never persists file-watcher change, add, or unlink events into durable architectural memory', () => {
     const workspace = startHook();
     const rememberSpy = vi.spyOn(TemporalMemoryEngine.prototype, 'remember');
-    const changeCall = fakeWatcher.on.mock.calls.find((args) => args[0] === 'change');
-    if (!changeCall) throw new Error('watcher did not subscribe to change events');
-    const onChange = changeCall[1] as (filePath: string) => void;
-
-    // When: two rapid change events arrive for one file, then one for another
+    const handlerFor = (event: string) =>
+      fakeWatcher.on.mock.calls.find((args) => args[0] === event)?.[1] as (filePath: string) => void;
     const fileA = path.join(workspace, 'src', 'a.ts');
     const fileB = path.join(workspace, 'src', 'b.ts');
-    onChange(fileA);
-    onChange(fileA);
-    onChange(fileB);
 
-    // Then: the second burst on fileA is suppressed by the per-file cooldown
-    expect(rememberSpy).toHaveBeenCalledTimes(2);
+    handlerFor('add')(fileA);
+    handlerFor('change')(fileA);
+    handlerFor('change')(fileB);
+    handlerFor('unlink')(fileA);
+
+    expect(rememberSpy).not.toHaveBeenCalled();
+    const memory = new TemporalMemoryEngine(workspace);
+    expect(memory.getActive()).toEqual([]);
+    expect(fs.existsSync(path.join(workspace, '.hypersabmemory', 'memory_store.json'))).toBe(false);
+    // Unlinked file is removed from tracked modifiedFiles while remaining file stays visible.
+    const modifiedFiles = (hooks[0] as unknown as { modifiedFiles: Set<string> }).modifiedFiles;
+    expect(modifiedFiles.has(path.relative(workspace, fileA))).toBe(false);
+    expect(modifiedFiles.has(path.relative(workspace, fileB))).toBe(true);
+  });
+
+  it('bounds tracked modifiedFiles state across high-churn file event streams', () => {
+    vi.stubEnv('HYPERSABMEMORY_GHOST_PATHS', 'off');
+    const workspace = startHook();
+    const onChange = fakeWatcher.on.mock.calls.find((args) => args[0] === 'change')?.[1] as (filePath: string) => void;
+    const total = FileWatcherHook.MAX_TRACKED_FILES + 50;
+
+    for (let i = 0; i < total; i++) {
+      onChange(path.join(workspace, 'src', `file-${i}.ts`));
+    }
+
+    const modifiedFiles = (hooks[0] as unknown as { modifiedFiles: Set<string> }).modifiedFiles;
+    expect(modifiedFiles.size).toBe(FileWatcherHook.MAX_TRACKED_FILES);
+    expect(modifiedFiles.has(path.relative(workspace, path.join(workspace, 'src', 'file-0.ts')))).toBe(false);
+    expect(modifiedFiles.has(path.relative(workspace, path.join(workspace, 'src', `file-${total - 1}.ts`)))).toBe(true);
+    vi.unstubAllEnvs();
   });
 });

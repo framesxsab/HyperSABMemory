@@ -8,7 +8,6 @@ import chokidar, { FSWatcher } from 'chokidar';
 import * as path from 'path';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
-import { formatFileEventFact } from '../memory/contextBlock.js';
 import { ContextHarness, HarnessState } from '../harness/contextHarness.js';
 import { AutoCommitEngine } from './autoCommit.js';
 import { defaultIgnoredPath } from '../harness/safeWorkspaceSource.js';
@@ -27,10 +26,9 @@ export class FileWatcherHook {
   private graph: StructuralGraphEngine;
   private harness: ContextHarness;
   private autoCommit: AutoCommitEngine;
+  public static readonly MAX_TRACKED_FILES = 200;
   private modifiedFiles: Set<string> = new Set();
   private lastStateHeader: string = '';
-  private lastRememberAt: Map<string, number> = new Map();
-  private static readonly REMEMBER_COOLDOWN_MS = 30_000;
 
   constructor(options: FileWatcherOptions = {}) {
     this.options = options;
@@ -89,20 +87,30 @@ export class FileWatcherHook {
 
   /**
    * Triggered after every file edit/create/delete event.
+   * Refreshes the in-memory harness header without polluting durable architectural memory.
    */
   private onFileEvent(type: 'change' | 'add' | 'unlink', filePath: string): void {
     const relativePath = path.relative(this.workspaceDir, filePath);
-    this.modifiedFiles.add(relativePath);
+    if (type === 'unlink') {
+      this.modifiedFiles.delete(relativePath);
+    } else {
+      // Refresh insertion order and bound tracked state to prevent unbounded growth in long sessions.
+      this.modifiedFiles.delete(relativePath);
+      this.modifiedFiles.add(relativePath);
+      while (this.modifiedFiles.size > FileWatcherHook.MAX_TRACKED_FILES) {
+        const oldest = this.modifiedFiles.values().next().value;
+        if (oldest === undefined) break;
+        this.modifiedFiles.delete(oldest);
+      }
+    }
 
-    // Debounce memory records: one architecture fact per file per 30s window
-    const now = Date.now();
-    const lastRemember = this.lastRememberAt.get(relativePath) ?? 0;
-    if (now - lastRemember >= FileWatcherHook.REMEMBER_COOLDOWN_MS) {
+    let memorySummary = 'No stored memories yet.';
+    if (TemporalMemoryEngine.hasStoreArtifacts(this.workspaceDir)) {
       try {
-        this.memory.remember('architecture', formatFileEventFact(type, relativePath));
-        this.lastRememberAt.set(relativePath, now);
+        memorySummary = this.memory.getSummary();
       } catch (error) {
-        console.error(`[HyperSABMemory :: Hook] Could not persist file event for ${relativePath}:`, error);
+        console.error(`[HyperSABMemory :: Hook] Could not read memory summary for ${relativePath}:`, error);
+        memorySummary = 'Memory summary unavailable';
       }
     }
 
@@ -111,7 +119,7 @@ export class FileWatcherHook {
       workspaceName: path.basename(this.workspaceDir),
       activeFile: relativePath,
       modifiedFiles: Array.from(this.modifiedFiles),
-      memorySummary: this.memory.getSummary(),
+      memorySummary,
       structuralGraphSummary: this.graph.getGraphSummary()
     };
 

@@ -396,7 +396,6 @@ export class TemporalMemoryEngine {
     const explicitIds = structured?.supersedesIds?.length
       ? [...new Set(structured.supersedesIds.map((item) => item.trim()))]
       : undefined;
-    const useExactOnly = Boolean(options?.exactDedupeOnly || explicitIds?.length);
     const reason = structured?.invalidationReason?.trim();
     const id = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     return this.store.setAndSupersede({
@@ -412,7 +411,7 @@ export class TemporalMemoryEngine {
       ...(structured?.nextSteps ? { nextSteps: structured.nextSteps } : {})
     }, explicitIds?.length
       ? () => false
-      : (existing, incoming) => this.shouldAutoSupersede(existing, incoming, useExactOnly), {
+      : (existing, incoming) => this.shouldAutoSupersede(existing, incoming), {
       ...(explicitIds?.length ? { explicitSupersedeIds: explicitIds } : {}),
       ...(reason ? { invalidationReason: reason } : {})
     });
@@ -622,61 +621,43 @@ export class TemporalMemoryEngine {
     return this.getContextSnapshot().contextBlock;
   }
 
-  private shouldAutoSupersede(existing: MemoryRecord, incoming: MemoryRecord, exactOnly: boolean): boolean {
+  private shouldAutoSupersede(existing: MemoryRecord, incoming: MemoryRecord): boolean {
     if (existing.category !== incoming.category) return false;
     if ((existing.tags ?? []).includes(SEED_TAG)) return false;
 
     const normField = (value?: string) => (value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
-    const exactContent = normField(existing.content) === normField(incoming.content);
-    if (exactOnly ? !exactContent : !this.isDuplicateOrContradiction(existing.content, incoming.content)) {
+    // Automatic supersession is restricted to genuine normalized duplicates with equivalent
+    // structured metadata. Materially different facts (including shared prefixes, embedded
+    // shorter statements, or differing tags/evidence/guidance) require explicit supersession
+    // via supersedeDecision() or supersedesIds.
+    if (normField(existing.content) !== normField(incoming.content)) {
       return false;
     }
 
-    // Preserve materially distinct creation-time evidence digests/paths unless replaced explicitly.
     const normEvidence = (refs?: MemoryRecord['evidence']) =>
-      (refs ?? [])
-        .map((ref) => `${ref.path.replace(/\\/g, '/').toLowerCase()}\0${ref.sha256.toLowerCase()}`)
+      [...new Set(
+        (refs ?? [])
+          .map((ref) => `${ref.path.replace(/\\/g, '/').toLowerCase()}\0${ref.sha256.toLowerCase()}\0${ref.sourceKind ?? ''}`)
+      )]
         .sort()
         .join('\n');
-    if (normEvidence(existing.evidence) !== normEvidence(incoming.evidence)) {
-      return false;
-    }
-
     const normArtifacts = (items?: string[]) =>
-      [...(items ?? [])].map((item) => item.replace(/\\/g, '/').trim().toLowerCase()).sort().join('\0');
+      [...new Set((items ?? []).map((item) => item.replace(/\\/g, '/').trim().toLowerCase()).filter(Boolean))]
+        .sort()
+        .join('\0');
+    const normTags = (items?: string[]) =>
+      [...new Set((items ?? []).map((item) => item.trim().toLowerCase()).filter(Boolean))]
+        .sort()
+        .join('\0');
 
-    if (exactContent) {
-      if (
-        normField(existing.nextSteps) !== normField(incoming.nextSteps) ||
-        normField(existing.errorsAndFixes) !== normField(incoming.errorsAndFixes) ||
-        normField(existing.intent) !== normField(incoming.intent) ||
-        normArtifacts(existing.artifacts) !== normArtifacts(incoming.artifacts)
-      ) {
-        return false;
-      }
-    } else {
-      const incNext = normField(incoming.nextSteps);
-      const incErr = normField(incoming.errorsAndFixes);
-      const incIntent = normField(incoming.intent);
-      if (
-        (incNext && incNext !== normField(existing.nextSteps)) ||
-        (incErr && incErr !== normField(existing.errorsAndFixes)) ||
-        (incIntent && incIntent !== normField(existing.intent))
-      ) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  private isDuplicateOrContradiction(existing: string, incoming: string): boolean {
-    const a = existing.toLowerCase().replace(/\s+/g, ' ').trim();
-    const b = incoming.toLowerCase().replace(/\s+/g, ' ').trim();
-    if (a === b) return true;
-    const prefixLen = Math.min(48, b.length, a.length);
-    if (prefixLen < 16) return false;
-    return a.includes(b.slice(0, prefixLen)) || b.includes(a.slice(0, prefixLen));
+    return (
+      normEvidence(existing.evidence) === normEvidence(incoming.evidence) &&
+      normArtifacts(existing.artifacts) === normArtifacts(incoming.artifacts) &&
+      normTags(existing.tags) === normTags(incoming.tags) &&
+      normField(existing.nextSteps) === normField(incoming.nextSteps) &&
+      normField(existing.errorsAndFixes) === normField(incoming.errorsAndFixes) &&
+      normField(existing.intent) === normField(incoming.intent)
+    );
   }
 
   /**

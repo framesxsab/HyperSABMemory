@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed (Intentional Behavior Changes — v1.9.0 Sprint 1)
+
+- **Strict automatic supersession (`src/memory/temporalMemory.ts`)**: `TemporalMemoryEngine.remember()` now auto-supersedes an active record in the same category **only** when normalized content (`lowercase`, collapsed whitespace, trimmed) matches identically **and** structured metadata (`tags`, `intent`, `artifacts`, `evidence` path/SHA-256/`sourceKind`, `errorsAndFixes`, `nextSteps`) is equivalent. Removed the legacy 48-character shared-prefix / embedded-substring heuristic that caused false auto-supersession across distinct decisions. Materially different facts now remain active alongside each other until explicitly replaced via `supersedeDecision()` / `supersedesIds` (preserving tombstones, `superseded-by` links, `invalidAt`, and invalidation history).
+- **Non-polluting, bounded file watcher (`src/hooks/fileWatcher.ts`)**: `FileWatcherHook` no longer persists ephemeral `change`/`add`/`unlink` events as durable `architecture` records in `memory_store.json`. `modifiedFiles` tracking state is now bounded (`MAX_TRACKED_FILES = 200`, refreshing recency on touch and removing unlinked paths), dead `lastRememberAt` state is removed, and `getSummary()` failures degrade gracefully without crashing the watcher. Historical file-event records in existing stores remain down-ranked by `contextBlock.ts`.
+- **Adversarial `superseded-stale` fixture chaining (`src/eval/memoryBench.ts`)**: `seedAdversarialClasses()` now links `A ← B ← C` chains explicitly via `supersedesIds` instead of relying on the removed 48-character prefix heuristic.
+
 ## [1.8.0] - 2026-12-27
 
 Promotes HyperSABMemory `1.8.0` to stable qualification from the published `1.8.0-preview.1` baseline (`srcChangedFromPreview: true` due to the supersession projection backport below). Adds optional native Python AST dependency resolution inside `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal with dependency-chain prioritization, exact per-edge oracle provenance validation, sanitized per-tool telemetry, hardened sandbox preflight teardown, and deterministic active-decision supersession projection across CLI and all MCP modes. Python 3 is **optional** with graceful fallback. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling are preserved.
