@@ -32,6 +32,7 @@ import { registerTaskCommands } from './taskCommands.js';
 import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
 import { buildHandoffBrief } from './handoffCommand.js';
+import { runRecover, type RecoverFormat } from './recoverCommand.js';
 import { removeInjection } from './removeCommand.js';
 import { setupNextStepsFlow } from './setupOutput.js';
 
@@ -200,6 +201,60 @@ program
       console.log(`  ${picocolors.green(entry.hash)}  ${entry.date}  ${entry.message}`);
     }
     console.log(picocolors.gray(`\nPreview a rollback with: hypersabmemory diff <hash>`));
+  });
+
+// Command: recover (Unified cross-agent session recovery)
+program
+  .command('recover')
+  .description('One-command session recovery & cross-agent continuity (auto-selects sole active task; flags unclean exits & stale evidence)')
+  .option('--task <id>', 'Select a specific task ID or unique prefix when multiple active tasks exist')
+  .option('--agent <id>', 'Agent identity when switching/claiming (e.g. codex, claude-code, antigravity, gemini-cli)')
+  .option('--claim', 'Acquire or renew the active task lease during recovery (safe conflict check)', false)
+  .addOption(new Option('--format <format>', 'Output format').choices(['text', 'handoff', 'markdown', 'json']).default('text'))
+  .option('--budget <tokens>', 'Strict estimated-token budget (default: 600 for text/handoff; unbounded valid JSON unless set)')
+  .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace')
+  .option('--explain', 'Include retained vs excluded data transparency policy', false)
+  .action((options: {
+    task?: string;
+    agent?: string;
+    claim?: boolean;
+    format: RecoverFormat;
+    budget?: string;
+    write?: string;
+    explain?: boolean;
+  }) => {
+    try {
+      let budget: number | undefined;
+      if (options.budget !== undefined) {
+        const parsedBudget = Number(options.budget);
+        if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
+          console.error(picocolors.red('✖ Invalid --budget: expected a non-negative integer token count.'));
+          process.exitCode = 1;
+          return;
+        }
+        budget = Math.floor(parsedBudget);
+      }
+      const result = runRecover(process.cwd(), {
+        taskId: options.task,
+        agent: options.agent,
+        claim: options.claim === true,
+        format: options.format,
+        ...(budget !== undefined ? { budget } : {}),
+        writePath: options.write,
+        explain: options.explain === true
+      });
+      console.log(result.output);
+      if (result.writtenFile) {
+        console.log(picocolors.green(`\n✔ Wrote portable handoff to ${result.writtenFile}`));
+      }
+      if (result.ambiguousSelection && options.format !== 'json') {
+        process.exitCode = 2;
+      }
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? ` [${String((err as { code?: unknown }).code)}]` : '';
+      console.error(picocolors.red(`✖ Recover failed${code}: ${err instanceof Error ? err.message : String(err)}`));
+      process.exitCode = 1;
+    }
   });
 
 // Command: handoff

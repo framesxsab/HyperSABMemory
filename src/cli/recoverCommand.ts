@@ -1,0 +1,555 @@
+/**
+ * HyperSABMemory — Unified Cross-Agent Continuity & Recovery Command
+ *
+ * One low-friction command (`hypersabmemory recover`) that works across Codex,
+ * Gemini/Antigravity, Claude Code, and generic terminals:
+ *   - Auto-selects the sole active task without requiring a task ID.
+ *   - Safely lists candidates when multiple active tasks exist (no silent guesswork).
+ *   - Recovers incrementally captured session state even after unexpected termination.
+ *   - Invalidates outdated evidence when workspace files changed between sessions.
+ *   - Outputs concise text, portable human-readable HANDOFF.md, or structured JSON.
+ *   - Enforces strict estimated-token budgets via priority-based compression.
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import {
+  captureSessionRecovery,
+  recordSessionSnapshot,
+  type SessionRecoveryReport
+} from '../harness/sessionRecovery.js';
+import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
+import { TokenCompressor } from '../harness/tokenCompressor.js';
+import { buildContextBlock } from '../memory/contextBlock.js';
+import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { tokenizeSearchQuery } from '../memory/hybridSearch.js';
+import { resumeTask, TaskWorkflowError } from './taskWorkflow.js';
+
+export type RecoverFormat = 'text' | 'handoff' | 'markdown' | 'json';
+
+export interface RecoverOptions {
+  taskId?: string;
+  agent?: string;
+  claim?: boolean;
+  format?: RecoverFormat;
+  budget?: number;
+  writePath?: string;
+  explain?: boolean;
+}
+
+export interface RecoverResult {
+  report: SessionRecoveryReport;
+  output: string;
+  estimatedTokens: number;
+  budget: number;
+  format: RecoverFormat;
+  claimedTask?: {
+    taskId: string;
+    shortId: string;
+    agentId: string;
+    action: 'acquired' | 'renewed';
+    leaseWasExpired: boolean;
+  };
+  writtenFile?: string;
+  ambiguousSelection: boolean;
+}
+
+export interface HostCapability {
+  host: 'codex' | 'claude-code' | 'gemini-antigravity' | 'generic-terminal';
+  label: string;
+  mcpConfig: string;
+  lifecycleHooks: string;
+  fallback: string;
+  limitations: string;
+}
+
+export const HOST_CAPABILITIES: HostCapability[] = [
+  {
+    host: 'codex',
+    label: 'OpenAI Codex',
+    mcpConfig: '.codex / MCP stdio (relay or full profile)',
+    lifecycleHooks: 'Opt-in experimental warm mcp_tool hooks (--native-hooks); requires authenticated channelToken',
+    fallback: 'hypersabmemory recover --format handoff --write HANDOFF.md',
+    limitations: 'No cold CLI hooks emitted by default; advisory-only without private channel secret.'
+  },
+  {
+    host: 'claude-code',
+    label: 'Claude Code',
+    mcpConfig: '.mcp.json (JSON/JSONC, auto-wired by setup/connect)',
+    lifecycleHooks: 'Advisory-only (no native hook write plan emitted)',
+    fallback: 'hypersabmemory recover --format handoff --write HANDOFF.md',
+    limitations: 'Context recovery runs via MCP tools or CLI recover; no automatic mid-turn denial hooks.'
+  },
+  {
+    host: 'gemini-antigravity',
+    label: 'Gemini / Antigravity',
+    mcpConfig: 'MCP stdio + .agents/skills/hypersabmemory/SKILL.md',
+    lifecycleHooks: 'Advisory-only (gemini-cli native hooks not yet wired)',
+    fallback: 'hypersabmemory recover --format handoff --write HANDOFF.md',
+    limitations: 'Antigravity skill provides workflow guidance; Gemini CLI relies on MCP or portable handoff.'
+  },
+  {
+    host: 'generic-terminal',
+    label: 'Any editor / terminal',
+    mcpConfig: 'Optional (works completely offline without MCP)',
+    lifecycleHooks: 'FileWatcherHook incremental snapshots (when watch is running)',
+    fallback: 'hypersabmemory recover --format handoff',
+    limitations: 'Manual invocation of recover/handoff required when no watcher or MCP host is connected.'
+  }
+];
+
+const DEFAULT_RECOVER_BUDGET = 600;
+
+function readRelevantMemories(workspaceDir: string, report: SessionRecoveryReport, maxTokens: number): string[] {
+  if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir) || maxTokens < 40) return [];
+  try {
+    const active = new TemporalMemoryEngine(workspaceDir).getActive();
+    if (active.length === 0) return [];
+    const taskTerms = tokenizeSearchQuery([
+      report.observed.objective ?? '',
+      ...report.observed.nextActions,
+      ...report.observed.blockers
+    ].join(' '));
+    const verifiedPaths = report.observed.relevantFiles.filter((f) => !report.staleSources.includes(f));
+    const block = buildContextBlock(active, undefined, {
+      activePaths: report.observed.relevantFiles,
+      verifiedPaths,
+      taskTerms,
+      maxTokens: Math.min(240, maxTokens),
+      maxFacts: 5
+    });
+    const factLines = block.split('\n').filter((line) => line.startsWith('- '));
+    return factLines.filter((line) => line !== '- (none)');
+  } catch {
+    return [];
+  }
+}
+
+function formatHandoffMarkdown(
+  workspaceDir: string,
+  report: SessionRecoveryReport,
+  budget: number,
+  options: { explain?: boolean; claimedLine?: string }
+): string {
+  const obs = report.observed;
+  const memoryFacts = readRelevantMemories(workspaceDir, report, budget);
+
+  const statusItems = [
+    `Status: ${report.recoveryStatus}${report.uncleanTerminationDetected ? ' (unclean exit detected)' : ''}`,
+    ...(report.activeTaskShortId
+      ? [`Task: ${report.activeTaskShortId} [${obs.taskState ?? 'unknown'} r${obs.revision ?? 0}]${obs.owner ? ` owner:${obs.owner}` : ' unclaimed'}${obs.leaseStatus ? ` lease:${obs.leaseStatus}` : ''}`]
+      : []),
+    ...(options.claimedLine ? [options.claimedLine] : []),
+    ...(obs.git.available
+      ? [`Git: ${obs.git.branch ?? 'detached'}${obs.git.head ? ` @ ${obs.git.head}` : ''}${obs.git.dirtyFiles.length ? ` | ${obs.git.dirtyFiles.length} dirty file(s)` : ' | clean'}`]
+      : ['Git: unavailable'])
+  ];
+
+  const candidateItems = report.candidateTasks.map(
+    (c, idx) =>
+      `${idx + 1}. ${c.shortId} [${c.state}${c.owner ? ` owner:${c.owner}` : ''}] r${c.revision}: ${c.goal}` +
+      (c.staleSources.length ? ` (stale: ${c.staleSources.join(', ')})` : '') +
+      (c.nextAction ? ` — Next: ${c.nextAction}` : '')
+  );
+
+  const sections = [
+    {
+      id: 'title',
+      protect: true,
+      priority: 100,
+      items: ['# HyperSABMemory Session Recovery & Handoff']
+    },
+    {
+      id: 'status',
+      protect: true,
+      priority: 98,
+      heading: '## Recovery status',
+      items: statusItems
+    },
+    ...(obs.objective
+      ? [{
+          id: 'objective',
+          protect: true,
+          priority: 96,
+          heading: '## Objective (observed)',
+          items: [obs.objective]
+        }]
+      : []),
+    ...(report.warnings.length > 0
+      ? [{
+          id: 'warnings',
+          protect: true,
+          priority: 94,
+          heading: '## Warnings & invalidated evidence',
+          items: report.warnings.map((w) => `- ${w}`)
+        }]
+      : []),
+    ...(candidateItems.length > 0
+      ? [{
+          id: 'candidates',
+          protect: true,
+          priority: 93,
+          heading: '## Multiple active tasks — select one',
+          items: [
+            ...candidateItems,
+            'Run: `hypersabmemory recover --task <shortId> [--agent <id> --claim]`'
+          ]
+        }]
+      : []),
+    {
+      id: 'next',
+      protect: true,
+      priority: 92,
+      heading: '## Next action',
+      items: obs.nextActions.length > 0
+        ? obs.nextActions.map((n) => `- ${n}`)
+        : ['- (unknown — inspect git diff / files before editing)']
+    },
+    ...(obs.blockers.length > 0 || obs.openIssues.length > 0
+      ? [{
+          id: 'blockers',
+          protect: true,
+          priority: 88,
+          heading: '## Blockers & open issues',
+          items: [
+            ...obs.blockers.map((b) => `- Blocker: ${b}`),
+            ...obs.openIssues.map((i) => `- Issue: ${i}`)
+          ]
+        }]
+      : []),
+    ...(obs.decisions.length > 0
+      ? [{
+          id: 'decisions',
+          priority: 75,
+          heading: '## Decisions (observed)',
+          items: obs.decisions.map((d) => `- ${d}`)
+        }]
+      : []),
+    ...(obs.attemptedSolutions.length > 0
+      ? [{
+          id: 'attempts',
+          priority: 72,
+          heading: '## Attempted / rejected approaches',
+          items: obs.attemptedSolutions.map((a) => `- ${a}`)
+        }]
+      : []),
+    ...(obs.verificationResults.length > 0
+      ? [{
+          id: 'checks',
+          priority: 70,
+          heading: '## Verification results (reported/observed)',
+          items: obs.verificationResults.map((v) => `- ${v}`)
+        }]
+      : []),
+    ...(obs.relevantFiles.length > 0
+      ? [{
+          id: 'files',
+          priority: 65,
+          heading: '## Relevant files',
+          items: obs.relevantFiles.slice(0, 12).map((f) =>
+            report.staleSources.includes(f) ? `- ${f} [STALE — changed since pin]` : `- ${f}`
+          )
+        }]
+      : []),
+    ...(memoryFacts.length > 0
+      ? [{
+          id: 'memories',
+          priority: 55,
+          heading: '## Relevant active memories',
+          items: memoryFacts
+        }]
+      : []),
+    ...(obs.completedWork.length > 0
+      ? [{
+          id: 'completed',
+          priority: 50,
+          heading: '## Completed work (reported)',
+          items: obs.completedWork.map((w) => `- ${w}`)
+        }]
+      : []),
+    ...(report.inferred.length > 0
+      ? [{
+          id: 'inferred',
+          priority: 40,
+          heading: '## Inferred (unverified leads)',
+          items: report.inferred.map((line) => `- ${line}`)
+        }]
+      : []),
+    ...(report.unknown.length > 0
+      ? [{
+          id: 'unknown',
+          priority: 35,
+          heading: '## Unknown (not recorded)',
+          items: [`- ${report.unknown.join(', ')}`]
+        }]
+      : []),
+    ...(options.explain
+      ? [{
+          id: 'policy',
+          priority: 30,
+          heading: '## Retained vs excluded data',
+          items: [
+            `- Retained locally: ${report.retainedPolicy.retained.join('; ')}`,
+            `- Excluded: ${report.retainedPolicy.excluded.join('; ')}`
+          ]
+        }]
+      : []),
+    {
+      id: 'switch-hint',
+      priority: 20,
+      heading: '## Continue in another agent',
+      items: [
+        '- Codex / Claude Code / Gemini-Antigravity: call `hypersabmemory_task_context({ compact: true })` or run `hypersabmemory recover --agent <id> --claim`',
+        '- Without MCP: paste this brief or run `hypersabmemory recover --format handoff --write HANDOFF.md`'
+      ]
+    }
+  ];
+
+  return TokenCompressor.compressStructuredSections(sections, budget, { separator: '\n\n' });
+}
+
+function formatTextReport(
+  workspaceDir: string,
+  report: SessionRecoveryReport,
+  budget: number,
+  options: { explain?: boolean; claimedLine?: string }
+): string {
+  const obs = report.observed;
+  const sections = [
+    {
+      id: 'head',
+      protect: true,
+      priority: 100,
+      items: [
+        `HyperSABMemory Recovery [${report.recoveryStatus}${report.uncleanTerminationDetected ? ' · UNCLEAN EXIT' : ''}]`,
+        ...(report.activeTaskShortId
+          ? [`Task: ${report.activeTaskShortId} [${obs.taskState ?? 'unknown'} r${obs.revision ?? 0}] owner=${obs.owner ?? 'unclaimed'} lease=${obs.leaseStatus ?? 'unknown'}`]
+          : []),
+        ...(options.claimedLine ? [options.claimedLine] : []),
+        ...(obs.objective ? [`Objective: ${obs.objective}`] : ['Objective: (unknown)'])
+      ]
+    },
+    ...(report.warnings.length > 0
+      ? [{
+          id: 'warn',
+          protect: true,
+          priority: 95,
+          heading: 'Warnings:',
+          items: report.warnings.map((w) => `  ! ${w}`)
+        }]
+      : []),
+    ...(report.candidateTasks.length > 0
+      ? [{
+          id: 'pick',
+          protect: true,
+          priority: 94,
+          heading: 'Active tasks (pass --task <id> to select):',
+          items: report.candidateTasks.map(
+            (c, i) => `  ${i + 1}. ${c.shortId} [${c.state}${c.owner ? ` owner:${c.owner}` : ''}] ${c.goal}${c.staleSources.length ? ` (stale: ${c.staleSources.join(', ')})` : ''}`
+          )
+        }]
+      : []),
+    {
+      id: 'next',
+      protect: true,
+      priority: 90,
+      heading: 'Next action:',
+      items: obs.nextActions.length > 0 ? obs.nextActions.map((n) => `  → ${n}`) : ['  (unknown)']
+    },
+    ...(obs.blockers.length > 0
+      ? [{
+          id: 'blockers',
+          protect: true,
+          priority: 85,
+          heading: 'Blockers:',
+          items: obs.blockers.map((b) => `  - ${b}`)
+        }]
+      : []),
+    ...(obs.relevantFiles.length > 0
+      ? [{
+          id: 'files',
+          priority: 70,
+          heading: 'Relevant files:',
+          items: obs.relevantFiles.slice(0, 10).map((f) =>
+            report.staleSources.includes(f) ? `  - ${f} [STALE]` : `  - ${f}`
+          )
+        }]
+      : []),
+    ...(obs.decisions.length > 0
+      ? [{
+          id: 'decisions',
+          priority: 65,
+          heading: 'Decisions:',
+          items: obs.decisions.map((d) => `  - ${d}`)
+        }]
+      : []),
+    ...(obs.verificationResults.length > 0
+      ? [{
+          id: 'checks',
+          priority: 60,
+          heading: 'Checks (reported):',
+          items: obs.verificationResults.map((c) => `  - ${c}`)
+        }]
+      : []),
+    ...(obs.git.available
+      ? [{
+          id: 'git',
+          priority: 50,
+          items: [`Git: ${obs.git.branch ?? 'detached'}${obs.git.head ? ` @ ${obs.git.head}` : ''} | ${obs.git.dirtyFiles.length} dirty`]
+        }]
+      : []),
+    ...(report.unknown.length > 0
+      ? [{
+          id: 'unknown',
+          priority: 30,
+          items: [`Unknown (not fabricated): ${report.unknown.join(', ')}`]
+        }]
+      : []),
+    ...(options.explain
+      ? [{
+          id: 'privacy',
+          priority: 25,
+          heading: 'Retained policy:',
+          items: [
+            `  Kept: ${report.retainedPolicy.retained.join('; ')}`,
+            `  Excluded: ${report.retainedPolicy.excluded.join('; ')}`
+          ]
+        }]
+      : [])
+  ];
+
+  // Surface relevant memory hits in text view only when space allows.
+  const facts = readRelevantMemories(workspaceDir, report, budget);
+  if (facts.length > 0) {
+    sections.push({
+      id: 'mem',
+      priority: 40,
+      heading: 'Relevant memory:',
+      items: facts.map((f) => `  ${f}`)
+    });
+  }
+
+  return TokenCompressor.compressStructuredSections(sections, budget, { separator: '\n' });
+}
+
+function writeContainedHandoff(workspaceDir: string, writePath: string, content: string): string {
+  const check = checkContainedWorkspacePath(workspaceDir, writePath, 'file');
+  if (!check.ok) {
+    throw new Error(`Refusing to write handoff outside workspace (${writePath}): ${check.reason}`);
+  }
+  if (check.exists) {
+    const stat = fs.lstatSync(check.absPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Refusing to overwrite symlink or non-file handoff target: ${writePath}`);
+    }
+  }
+  fs.mkdirSync(path.dirname(check.absPath), { recursive: true });
+  fs.writeFileSync(check.absPath, content.endsWith('\n') ? content : `${content}\n`, 'utf8');
+  return path.relative(workspaceDir, check.absPath).replace(/\\/g, '/');
+}
+
+/**
+ * Executes the unified cross-agent recovery workflow.
+ * Never mutates tasks unless `--claim` is explicitly requested.
+ */
+export function runRecover(workspaceDir: string, options: RecoverOptions = {}): RecoverResult {
+  const format: RecoverFormat = options.format === 'markdown' ? 'handoff' : (options.format ?? 'text');
+  const rawBudget = options.budget ?? DEFAULT_RECOVER_BUDGET;
+  const budget = Number.isFinite(rawBudget) && rawBudget >= 0 ? Math.floor(rawBudget) : DEFAULT_RECOVER_BUDGET;
+
+  let claimedTask: RecoverResult['claimedTask'];
+  let claimedLine: string | undefined;
+
+  if (options.claim) {
+    const initial = captureSessionRecovery(workspaceDir, { taskId: options.taskId });
+    if (initial.activeTaskSelection === 'ambiguous') {
+      throw new TaskWorkflowError(
+        'AMBIGUOUS_ACTIVE_TASK',
+        `Cannot --claim with ${initial.candidateTasks.length} unfinished tasks. Re-run with --task <shortId>.`,
+        { activeTasks: initial.candidateTasks.map((c) => ({ id: c.id, shortId: c.shortId, state: c.state, owner: c.owner, goal: c.goal })) }
+      );
+    }
+    if (initial.activeTaskSelection !== 'none') {
+      const resumed = resumeTask(workspaceDir, options.taskId ?? initial.activeTaskId, {
+        agent: options.agent
+      });
+      claimedTask = {
+        taskId: resumed.task.id,
+        shortId: resumed.shortId,
+        agentId: resumed.agentId,
+        action: resumed.action,
+        leaseWasExpired: resumed.leaseWasExpired
+      };
+      claimedLine = `Lease ${resumed.action} by ${resumed.agentId}${resumed.leaseWasExpired ? ' (reclaimed expired lease)' : ''} -> r${resumed.task.revision}`;
+      recordSessionSnapshot(workspaceDir, {
+        source: 'cli',
+        cleanExit: false,
+        agentId: resumed.agentId,
+        taskId: resumed.task.id,
+        objective: resumed.task.goal,
+        nextActions: resumed.task.nextAction ? [resumed.task.nextAction] : undefined,
+        lastEvent: { kind: 'recover_claim', actor: resumed.agentId, outcome: resumed.action, at: new Date().toISOString() }
+      });
+    }
+  }
+
+  const report = captureSessionRecovery(workspaceDir, { taskId: options.taskId });
+  const ambiguousSelection = report.activeTaskSelection === 'ambiguous';
+
+  let output: string;
+  if (format === 'json') {
+    const fullPayload = {
+      ok: true,
+      ...(claimedTask ? { claimedTask } : {}),
+      ambiguousSelection,
+      hostCapabilities: HOST_CAPABILITIES,
+      recovery: report
+    };
+    const pretty = JSON.stringify(fullPayload, null, 2);
+    if (options.budget === undefined || TokenCompressor.estimateTokens(pretty) <= budget) {
+      output = pretty;
+    } else {
+      // Shed optional metadata progressively so constrained JSON budgets stay valid JSON.
+      const compactCandidates = [
+        JSON.stringify(fullPayload),
+        JSON.stringify({ ok: true, ...(claimedTask ? { claimedTask } : {}), ambiguousSelection, recovery: report }),
+        JSON.stringify({
+          ok: true,
+          status: report.recoveryStatus,
+          uncleanExit: report.uncleanTerminationDetected,
+          taskId: report.activeTaskShortId ?? null,
+          objective: report.observed.objective ?? null,
+          nextAction: report.observed.nextActions[0] ?? null,
+          warnings: report.warnings,
+          staleSources: report.staleSources
+        }),
+        JSON.stringify({ ok: true, status: report.recoveryStatus, taskId: report.activeTaskShortId ?? null })
+      ];
+      output = compactCandidates.find((c) => TokenCompressor.estimateTokens(c) <= budget)
+        ?? TokenCompressor.compressText(compactCandidates[compactCandidates.length - 1], budget);
+    }
+  } else if (format === 'handoff') {
+    output = formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+  } else {
+    output = formatTextReport(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+  }
+
+  let writtenFile: string | undefined;
+  if (options.writePath) {
+    const handoffText = format === 'handoff'
+      ? output
+      : formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+    writtenFile = writeContainedHandoff(workspaceDir, options.writePath, handoffText);
+  }
+
+  return {
+    report,
+    output,
+    estimatedTokens: TokenCompressor.estimateTokens(output),
+    budget,
+    format,
+    ...(claimedTask ? { claimedTask } : {}),
+    ...(writtenFile ? { writtenFile } : {}),
+    ambiguousSelection
+  };
+}
