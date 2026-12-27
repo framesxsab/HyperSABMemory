@@ -182,12 +182,33 @@ function clampLimit(limit: number): number {
   return Number.isFinite(limit) ? Math.min(Math.max(1, Math.floor(limit)), 100) : 10;
 }
 
+export interface SearchRankingOptions {
+  /** Active task or focused workspace paths to boost via artifact/evidence affinity. */
+  activePaths?: string[];
+  /** Currently source-verified paths (matching SHA-256) to gently prefer over unverified paths. */
+  verifiedPaths?: string[];
+  /** Apply soft 7-day exponential freshness decay as a ranking tie-breaker. */
+  boostFreshness?: boolean;
+}
+
+interface CorpusIndex {
+  token: ActiveMemorySnapshotToken;
+  documents: Array<{ record: MemoryRecord; cached: CachedDocumentEntry }>;
+  postings: Map<string, number[]>;
+  totalLen: number;
+}
+
+const FRESHNESS_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000;
+
 export class HybridSearchEngine {
   private memory: Pick<TemporalMemoryEngine, 'getActive'>;
   private graph: StructuralGraphEngine;
   private cachePrefix: string;
   private lastActiveRecords?: MemoryRecord[];
   private lastSnapshotToken?: ActiveMemorySnapshotToken;
+  private corpusIndex?: CorpusIndex;
+  private cacheHits = 0;
+  private cacheMisses = 0;
 
   constructor(workspaceDir: string = process.cwd(), memory?: Pick<TemporalMemoryEngine, 'getActive'>, graph?: StructuralGraphEngine) {
     this.memory = memory ?? new TemporalMemoryEngine(workspaceDir);
@@ -195,68 +216,57 @@ export class HybridSearchEngine {
     this.cachePrefix = `${path.resolve(workspaceDir)}\0`;
   }
 
-  private getActiveRecords(): MemoryRecord[] {
+  /** Returns cache hit/miss counters for diagnostics and evaluation. */
+  public getCacheStats(): { hits: number; misses: number; cachedRecords: number } {
+    return {
+      hits: this.cacheHits,
+      misses: this.cacheMisses,
+      cachedRecords: this.corpusIndex?.documents.length ?? 0
+    };
+  }
+
+  private getSnapshotIndex(): {
+    documents: Array<{ record: MemoryRecord; cached: CachedDocumentEntry }>;
+    postings: Map<string, number[]>;
+    totalLen: number;
+    n: number;
+    reused: boolean;
+  } {
     const snapshotFn = (this.memory as Partial<TemporalMemoryEngine>).getActiveSnapshot;
-    if (typeof snapshotFn !== 'function') {
-      return this.memory.getActive();
+    let records: MemoryRecord[];
+    let token: ActiveMemorySnapshotToken | undefined;
+    let reused = false;
+
+    if (typeof snapshotFn === 'function') {
+      const snapshot = snapshotFn.call(this.memory, this.corpusIndex ? this.lastSnapshotToken : undefined);
+      if (snapshot.reused && this.corpusIndex && this.lastSnapshotToken) {
+        this.cacheHits += 1;
+        return {
+          documents: this.corpusIndex.documents,
+          postings: this.corpusIndex.postings,
+          totalLen: this.corpusIndex.totalLen,
+          n: this.corpusIndex.documents.length,
+          reused: true
+        };
+      }
+      records = snapshot.records;
+      token = snapshot.token;
+      this.lastActiveRecords = token ? records : undefined;
+      this.lastSnapshotToken = token;
+      reused = snapshot.reused;
+    } else {
+      records = this.memory.getActive();
     }
-    const snapshot = snapshotFn.call(this.memory, this.lastActiveRecords ? this.lastSnapshotToken : undefined);
-    if (snapshot.reused && this.lastActiveRecords !== undefined) {
-      return this.lastActiveRecords;
-    }
-    this.lastActiveRecords = snapshot.token ? snapshot.records : undefined;
-    this.lastSnapshotToken = snapshot.token;
-    return snapshot.records;
-  }
 
-  /**
-   * Executes a hybrid search combining structural AST graph nodes and temporal decision records.
-   */
-  public search(query: string, limit: number = 10): HybridSearchResult[] {
-    const qLower = query.toLowerCase().trim();
-    if (!qLower) return [];
-
-    const memoryLeg = this.scoreMemoryLeg(query.trim());
-    const graphLeg = this.scoreGraphLeg(qLower);
-
-    return this.fuseRRF([memoryLeg, graphLeg], clampLimit(limit));
-  }
-
-  /**
-   * Searches structural AST graph nodes only without acquiring the memory store lock.
-   */
-  public searchGraph(query: string, limit: number = 10): HybridSearchResult[] {
-    const qLower = query.toLowerCase().trim();
-    if (!qLower) return [];
-    return this.fuseRRF([this.scoreGraphLeg(qLower)], clampLimit(limit));
-  }
-
-  /**
-   * Ranked active memory records (BM25 over the full corpus) for MCP query compatibility.
-   */
-  public searchRecords(query: string, limit: number = 10): MemoryRecord[] {
-    return this.searchRecordsWithScores(query, limit).map(result => result.record);
-  }
-
-  /** Per-call score diagnostics for evaluation; this does not alter default result shapes. */
-  public searchRecordsWithScores(query: string, limit: number = 10, timing?: { candidateMs: number; rankingMs: number; indexingMs?: number }): ScoredMemoryRecord[] {
-    const trimmed = query.trim();
-    const qLower = trimmed.toLowerCase();
-    if (!qLower) return [];
-
-    let started = timing ? performance.now() : 0;
-    const records = this.getActiveRecords();
-    const queryTokens = tokenizeSearchQuery(trimmed);
-    const queryTerms = new Set(queryTokens);
-    const identifiers = queryIdentifiers(trimmed);
-    const docFreq = new Map<string, number>();
-    let totalLen = 0;
+    this.cacheMisses += 1;
     const normalizePath = (filename: string) => {
       const normalized = path.posix.normalize(filename.replace(/\\/g, '/'));
       return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
     };
-    const indexStarted = timing ? performance.now() : 0;
-    const documents = records.map(record => {
+
+    const postings = new Map<string, number[]>();
+    let totalLen = 0;
+    const documents = records.map((record, docIdx) => {
       const tagsKey = record.tags?.length ? record.tags.join('\0') : '';
       const artifacts = collectRecordPaths(record);
       const artifactsKey = artifacts.length ? artifacts.join('\0') : '';
@@ -279,8 +289,8 @@ export class HybridSearchEngine {
         const text = recordSearchText(record);
         const tokens = tokenizeSearchText(text);
         const termFrequency = new Map<string, number>();
-        for (const token of tokens) {
-          termFrequency.set(token, (termFrequency.get(token) ?? 0) + 1);
+        for (const t of tokens) {
+          termFrequency.set(t, (termFrequency.get(t) ?? 0) + 1);
         }
         const paths = artifacts.map(artifact => artifact.replace(/\\/g, '/'));
         const lowerPaths = paths.map(artifact => artifact.toLowerCase());
@@ -319,20 +329,115 @@ export class HybridSearchEngine {
         }
       }
       totalLen += cached.tokensLength;
-      let hasTermMatch = false;
+      for (const term of cached.termFrequency.keys()) {
+        let list = postings.get(term);
+        if (!list) {
+          list = [];
+          postings.set(term, list);
+        }
+        list.push(docIdx);
+      }
+      return { record, cached };
+    });
+
+    if (token) {
+      this.corpusIndex = { token, documents, postings, totalLen };
+    } else {
+      this.corpusIndex = undefined;
+    }
+
+    return { documents, postings, totalLen, n: documents.length, reused };
+  }
+
+  /**
+   * Executes a hybrid search combining structural AST graph nodes and temporal decision records.
+   */
+  public search(query: string, limit: number = 10, options?: SearchRankingOptions): HybridSearchResult[] {
+    const qLower = query.toLowerCase().trim();
+    if (!qLower) return [];
+
+    const memoryLeg = this.scoreMemoryLeg(query.trim(), options);
+    const graphLeg = this.scoreGraphLeg(qLower);
+
+    return this.fuseRRF([memoryLeg, graphLeg], clampLimit(limit));
+  }
+
+  /**
+   * Searches structural AST graph nodes only without acquiring the memory store lock.
+   */
+  public searchGraph(query: string, limit: number = 10): HybridSearchResult[] {
+    const qLower = query.toLowerCase().trim();
+    if (!qLower) return [];
+    return this.fuseRRF([this.scoreGraphLeg(qLower)], clampLimit(limit));
+  }
+
+  /**
+   * Ranked active memory records (BM25 over the full corpus) for MCP query compatibility.
+   */
+  public searchRecords(query: string, limit: number = 10, options?: SearchRankingOptions): MemoryRecord[] {
+    return this.searchRecordsWithScores(query, limit, undefined, options).map(result => result.record);
+  }
+
+  /** Per-call score diagnostics for evaluation; this does not alter default result shapes. */
+  public searchRecordsWithScores(
+    query: string,
+    limit: number = 10,
+    timing?: { candidateMs: number; rankingMs: number; indexingMs?: number },
+    options?: SearchRankingOptions
+  ): ScoredMemoryRecord[] {
+    const trimmed = query.trim();
+    const qLower = trimmed.toLowerCase();
+    if (!qLower) return [];
+
+    let started = timing ? performance.now() : 0;
+    const indexStarted = timing ? performance.now() : 0;
+    const snapshot = this.getSnapshotIndex();
+    if (timing && timing.indexingMs !== undefined) timing.indexingMs += performance.now() - indexStarted;
+
+    const queryTokens = tokenizeSearchQuery(trimmed);
+    const queryTerms = new Set(queryTokens);
+    const identifiers = queryIdentifiers(trimmed);
+    const docFreq = new Map<string, number>();
+    const normalizePath = (filename: string) => {
+      const normalized = path.posix.normalize(filename.replace(/\\/g, '/'));
+      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
+
+    const candidateIndices = new Set<number>();
+    if (queryTerms.size > 0) {
       for (const term of queryTerms) {
-        if (cached.termFrequency.has(term)) {
-          hasTermMatch = true;
-          docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
+        const list = snapshot.postings.get(term);
+        if (list && list.length > 0) {
+          docFreq.set(term, list.length);
+          for (const docIdx of list) candidateIndices.add(docIdx);
         }
       }
-      const exactPhraseBoost = cached.lowerContent.includes(qLower) ? SUBSTRING_BOOST : 0;
-      if (!hasTermMatch && !exactPhraseBoost) return null;
-      return { record, cached, exactPhraseBoost };
-    }).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-    if (timing && timing.indexingMs !== undefined) timing.indexingMs += performance.now() - indexStarted;
-    const stats: CorpusStats = { docFreq, avgLen: records.length ? totalLen / records.length : 0, n: records.length };
+    } else {
+      // Stopword / phrase-only queries (e.g. "the") scan cached lowerContent without re-tokenizing.
+      for (let docIdx = 0; docIdx < snapshot.documents.length; docIdx++) {
+        if (snapshot.documents[docIdx].cached.lowerContent.includes(qLower)) {
+          candidateIndices.add(docIdx);
+        }
+      }
+    }
+
+    const documents: Array<{ record: MemoryRecord; cached: CachedDocumentEntry; exactPhraseBoost: number }> = [];
+    for (const docIdx of candidateIndices) {
+      const entry = snapshot.documents[docIdx];
+      const exactPhraseBoost = entry.cached.lowerContent.includes(qLower) ? SUBSTRING_BOOST : 0;
+      documents.push({ record: entry.record, cached: entry.cached, exactPhraseBoost });
+    }
+    const stats: CorpusStats = { docFreq, avgLen: snapshot.n ? snapshot.totalLen / snapshot.n : 0, n: snapshot.n };
     if (timing) { timing.candidateMs += performance.now() - started; started = performance.now(); }
+
+    const activePathSet = options?.activePaths?.length
+      ? new Set(options.activePaths.map(normalizePath).filter(Boolean))
+      : undefined;
+    const verifiedPathSet = options?.verifiedPaths?.length
+      ? new Set(options.verifiedPaths.map(normalizePath).filter(Boolean))
+      : undefined;
+    const boostFreshness = options?.boostFreshness === true;
+    const nowMs = boostFreshness ? Date.now() : 0;
 
     const pathQuery = qLower.replace(/\\/g, '/');
     const scored = documents
@@ -358,12 +463,25 @@ export class HybridSearchEngine {
         const hasRuntimeCode = cached.normalizedPaths.some(artifact => CODE_EXT_RE.test(artifact) && !DECL_EXT_RE.test(artifact) && !TEST_PATH_RE.test(artifact));
         const identifierDefinitions = hasAnyCode ? identifiers.filter(identifier => declaresIdentifier(record.content, identifier)) : [];
         const runtimeIdentifierCount = hasRuntimeCode ? identifierDefinitions.length : 0;
-        return { record, cached, bm25Score, exactPathMatch, identifierDefinitions, runtimeIdentifierCount, exactPhraseBoost, pathCoverage, score: bm25Score + exactPhraseBoost };
+        let contextBoost = 0;
+        if (activePathSet && cached.normalizedPaths.some(artifact => activePathSet.has(artifact))) {
+          contextBoost += 0.35;
+        }
+        if (verifiedPathSet && record.evidence?.some(ref => verifiedPathSet.has(normalizePath(ref.path)))) {
+          contextBoost += 0.15;
+        }
+        if (boostFreshness) {
+          const ts = Date.parse(record.timestamp);
+          if (!Number.isNaN(ts)) {
+            contextBoost += 0.15 * 0.5 ** (Math.max(0, nowMs - ts) / FRESHNESS_HALF_LIFE_MS);
+          }
+        }
+        return { record, cached, bm25Score, exactPathMatch, identifierDefinitions, runtimeIdentifierCount, exactPhraseBoost, pathCoverage, contextBoost, score: bm25Score + exactPhraseBoost };
       })
       .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     const maximumScore = scored.reduce((maximum, entry) => Math.max(maximum, entry.score), 1);
     const ranked = scored
-      .map(entry => ({ ...entry, rankingScore: entry.score / maximumScore + entry.pathCoverage }))
+      .map(entry => ({ ...entry, rankingScore: entry.score / maximumScore + entry.pathCoverage + entry.contextBoost }))
       .sort((a, b) => Number(b.exactPathMatch) - Number(a.exactPathMatch) || b.runtimeIdentifierCount - a.runtimeIdentifierCount || b.identifierDefinitions.length - a.identifierDefinitions.length || b.rankingScore - a.rankingScore);
     const paths = new Set<string>();
     for (const entry of ranked) for (const artifact of entry.cached.normalizedPaths) paths.add(artifact);
@@ -416,7 +534,7 @@ export class HybridSearchEngine {
       .sort((a, b) => Number(b.exactPathMatch) - Number(a.exactPathMatch) || b.runtimeIdentifierCount - a.runtimeIdentifierCount || b.identifierDefinitions.length - a.identifierDefinitions.length || b.rankingScore - a.rankingScore) : ranked;
     const results = reranked
       .slice(0, clampLimit(limit))
-      .map(({ cached, runtimeIdentifierCount: _runtimeIdentifierCount, ...entry }) => {
+      .map(({ cached, runtimeIdentifierCount: _runtimeIdentifierCount, contextBoost: _contextBoost, ...entry }) => {
         const queryTermEvidence = [...queryTerms].map(term => {
           const frequency = stats.docFreq.get(term) ?? 0;
           return { term, idf: Math.log(1 + (stats.n - frequency + 0.5) / (frequency + 0.5)), matched: cached.termFrequency.has(term) };
@@ -427,26 +545,21 @@ export class HybridSearchEngine {
     return results;
   }
 
-  private scoreMemoryLeg(query: string): HybridSearchResult[] {
-    const qLower = query.toLowerCase();
-    const records = this.memory.getActive();
-    const queryTokens = tokenizeSearchQuery(query);
-    const queryTerms = new Set(queryTokens);
-    const stats = this.corpusStats(records, queryTokens);
-
+  private scoreMemoryLeg(query: string, options?: SearchRankingOptions): HybridSearchResult[] {
+    // Reuse the snapshot-cached BM25 + inverted-posting pipeline instead of re-reading and double-tokenizing.
+    const scored = this.searchRecordsWithScores(query, 100, undefined, options);
+    const seen = new Set<string>();
     const results: HybridSearchResult[] = [];
-    for (const record of records) {
-      const docTokens = tokenizeSearchText(recordSearchText(record));
-      let score = this.bm25(queryTokens, docTokens, stats, queryTerms);
-      if (record.content.toLowerCase().includes(qLower)) score += SUBSTRING_BOOST;
-      if (score <= 0) continue;
-
+    for (const item of scored) {
+      const dedupeKey = `${item.record.category}\0${item.record.content.toLowerCase().replace(/\s+/g, ' ').trim()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       results.push({
-        score,
+        score: item.rankingScore ?? item.score,
         source: 'memory',
-        title: `[${record.category.toUpperCase()}] ${record.id}`,
-        snippet: record.content,
-        category: record.category
+        title: `[${item.record.category.toUpperCase()}] ${item.record.id}`,
+        snippet: item.record.content,
+        category: item.record.category
       });
     }
     return results;
@@ -493,52 +606,4 @@ export class HybridSearchEngine {
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
   }
-
-  private corpusStats(records: MemoryRecord[], queryTokens: string[]): CorpusStats {
-    return this.tokenStats(records.map(record => tokenizeSearchText(recordSearchText(record))), queryTokens);
-  }
-
-  private tokenStats(documents: string[][], queryTokens: string[]): CorpusStats {
-    const docFreq = new Map<string, number>();
-    const terms = new Set(queryTokens);
-    let totalLen = 0;
-
-    for (const tokens of documents) {
-      totalLen += tokens.length;
-      const seen = new Set<string>();
-      for (const token of tokens) {
-        if (terms.has(token) && !seen.has(token)) {
-          seen.add(token);
-          docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
-        }
-      }
-    }
-
-    return {
-      docFreq,
-      avgLen: documents.length > 0 ? totalLen / documents.length : 0,
-      n: documents.length
-    };
-  }
-
-  private bm25(queryTokens: string[], docTokens: string[], stats: CorpusStats, queryTerms: Set<string>): number {
-    const dl = docTokens.length;
-    const tf = new Map<string, number>();
-    for (const token of docTokens) {
-      if (queryTerms.has(token)) tf.set(token, (tf.get(token) ?? 0) + 1);
-    }
-
-    let score = 0;
-    for (const token of queryTokens) {
-      const freq = tf.get(token) ?? 0;
-      if (freq === 0) continue;
-
-      const n = stats.docFreq.get(token) ?? 0;
-      const idf = Math.log(1 + (stats.n - n + 0.5) / (n + 0.5));
-      const denominator = freq + BM25_K1 * (1 - BM25_B + BM25_B * (dl / (stats.avgLen || 1)));
-      score += idf * ((freq * (BM25_K1 + 1)) / denominator);
-    }
-    return score;
-  }
-
 }

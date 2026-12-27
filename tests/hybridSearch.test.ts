@@ -401,4 +401,48 @@ describe('HyperSABMemory — Hybrid Search (BM25 + RRF)', () => {
       } finally { fs.rmSync(dir, { recursive: true, force: true }); }
     }
   });
+
+  it('reuses snapshot posting index on fused search() and invalidates cleanly on mutation', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-hybrid-fused-cache-'));
+    try {
+      const memory = new TemporalMemoryEngine(dir);
+      const r1 = memory.remember('decision', 'Cache invalidation uses sha256 token verification', ['cache']);
+      memory.remember('decision', 'Cache invalidation uses sha256 token verification', ['dup']);
+      const r3 = memory.remember('architecture', 'Pricing engine handles discount rounding safely', ['pricing'], {
+        artifacts: ['src/pricing.ts']
+      });
+      const hybrid = new HybridSearchEngine(dir, memory);
+
+      const first = hybrid.search('cache invalidation', 10);
+      expect(first.filter(hit => hit.source === 'memory')).toHaveLength(1); // deduplicated duplicate content
+      const stats1 = hybrid.getCacheStats();
+      expect(stats1.misses).toBe(1);
+
+      const second = hybrid.search('pricing rounding', 10);
+      expect(second.some(hit => hit.snippet.includes('Pricing engine'))).toBe(true);
+      const stats2 = hybrid.getCacheStats();
+      expect(stats2.hits).toBe(1);
+      expect(stats2.misses).toBe(1);
+
+      // Mutate via forget -> cache must invalidate immediately
+      memory.forget(r3.id);
+      const afterForget = hybrid.search('pricing rounding', 10);
+      expect(afterForget).toEqual([]);
+      expect(hybrid.getCacheStats().misses).toBe(2);
+
+      // Boost active path, verified evidence, and freshness without mutating bm25Score
+      const old = memory.remember('architecture', 'Token policy note for auth layer', [], { artifacts: ['src/legacy.ts'] });
+      const active = memory.remember('architecture', 'Token policy note for auth layer', [], { artifacts: ['src/active.ts'] });
+      const boosted = hybrid.searchRecordsWithScores('token policy auth', 5, undefined, {
+        activePaths: ['src/active.ts'],
+        boostFreshness: true
+      });
+      expect(boosted[0].record.id).toBe(active.id);
+      expect(boosted.some(x => x.record.id === old.id)).toBe(true);
+      // Confirm original decision remains reachable
+      expect(hybrid.search('cache invalidation', 5).some(x => x.title.includes(r1.id))).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
