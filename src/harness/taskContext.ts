@@ -286,12 +286,16 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);
   const decisionPins = task.decisions.map(decision => {
     const link = decisionEvidence.find(e => e.decision === decision);
-    const path = historicalLinks.get(decision) ?? link?.sourcePath;
-    const pins = path ? inspections.filter(p => p.path === path) : inspections;
-    const classification = !projection.allowsDecision(decision) ||
-      (pins.length && pins.every(p => p.classification === 'SUPERSEDED')) ? 'SUPERSEDED' as const :
-      pins.length && !pins.some(p => p.classification === 'DRIFTED') ? 'VERIFIED' as const : 'DRIFTED' as const;
-    return { decision, classification, paths: pins.map(p => p.path) };
+    const linkedPath = historicalLinks.get(decision) ?? link?.sourcePath;
+    const pins = linkedPath ? inspections.filter(p => p.path === linkedPath) : inspections;
+    if (!projection.allowsDecision(decision) || (pins.length && pins.every(p => p.classification === 'SUPERSEDED'))) {
+      return { decision, classification: 'SUPERSEDED' as const, paths: pins.map(p => p.path) };
+    }
+    // Contradictory/conflicting decisions MUST NEVER be classified VERIFIED even when source bytes match.
+    if (conflicts.length > 0 || !pins.length || pins.some(p => p.classification === 'DRIFTED')) {
+      return { decision, classification: 'DRIFTED' as const, paths: pins.map(p => p.path) };
+    }
+    return { decision, classification: 'VERIFIED' as const, paths: pins.map(p => p.path) };
   });
   const changed = inspections.filter(pin => pin.classification === 'DRIFTED');
   const warnings = changed.map(({ path, status, detail }) =>

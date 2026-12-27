@@ -22,6 +22,8 @@ export interface StructuralGraphData {
   nodes: GraphNode[];
   reportSummary?: string;
   lastUpdated?: string;
+  corrupt?: boolean;
+  error?: string;
 }
 
 export class StructuralGraphEngine {
@@ -52,16 +54,22 @@ export class StructuralGraphEngine {
       if (fs.existsSync(this.graphJsonPath)) {
         const raw = fs.readFileSync(this.graphJsonPath, 'utf-8');
         const parsed = JSON.parse(raw);
-        data.nodes = parsed.nodes || parsed.elements || [];
-        data.lastUpdated = new Date().toISOString();
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          data.corrupt = true;
+          data.error = 'graph.json root must be an object';
+        } else {
+          data.nodes = Array.isArray(parsed.nodes) ? parsed.nodes : Array.isArray(parsed.elements) ? parsed.elements : [];
+          data.lastUpdated = new Date().toISOString();
+        }
       }
 
       if (fs.existsSync(this.reportPath)) {
         const reportRaw = fs.readFileSync(this.reportPath, 'utf-8');
         data.reportSummary = reportRaw.slice(0, 500); // Truncate for prompt budget
       }
-    } catch {
-      // Fallback cleanly
+    } catch (err) {
+      data.corrupt = true;
+      data.error = err instanceof Error ? err.message : 'unreadable graph.json';
     }
 
     return data;
@@ -76,6 +84,9 @@ export class StructuralGraphEngine {
     }
 
     const data = this.getGraphData();
+    if (data.corrupt) {
+      return `Structural knowledge graph: unreadable/corrupt graph.json (${data.error ?? 'parse error'}) — existing file preserved`;
+    }
     const nodeCount = data.nodes.length;
     return `Structural knowledge graph: ${nodeCount} nodes mapped | ${data.reportSummary ? 'Report indexed' : 'Graph active'}`;
   }

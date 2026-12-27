@@ -18,6 +18,7 @@ import { SwarmMeshEngine } from '../memory/swarmMesh.js';
 import { TaskLedger } from '../memory/taskLedger.js';
 import { readPersistedTaskTraces, type PersistedTaskTraceEvent } from '../harness/relay.js';
 import { restoreTaskContext } from '../harness/taskContext.js';
+import { projectTask } from '../harness/taskProjection.js';
 import { captureSessionRecovery, redactSessionText } from '../harness/sessionRecovery.js';
 import { ContextHarness } from '../harness/contextHarness.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
@@ -135,12 +136,16 @@ export class DashboardServer {
         return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id);
       });
       const tasks: DashboardTaskEntry[] = all.slice(0, MAX_DASHBOARD_TASKS).map((task) => {
+        const projection = projectTask(task);
         const ctx = restoreTaskContext(this.workspaceDir, task, { includeDiff: false });
         const staleSources = [...new Set(
           [...ctx.sources, ...ctx.evidence]
-            .filter((s) => s.status !== 'current' && !path.isAbsolute(s.path))
+            .filter((s) => s.classification !== 'SUPERSEDED' && s.status !== 'current' && !path.isAbsolute(s.path))
             .map((s) => s.path)
         )];
+        const safeNextAction = staleSources.length > 0
+          ? `Re-read changed file(s): ${staleSources.slice(0, 2).join(', ')}`
+          : (projection.allowsStatement(task.nextAction) ? truncateText(redactSessionText(task.nextAction, 240), 140) : '');
         return {
           relay: task.relay ?? [],
           receipt: ctx.receipt,
@@ -154,7 +159,7 @@ export class DashboardServer {
           leaseExpiresAt: ctx.lease.expiresAt ?? null,
           revision: task.revision,
           leaseGeneration: task.leaseGeneration,
-          nextAction: staleSources.length > 0 ? `Re-read changed file(s): ${staleSources.slice(0, 2).join(', ')}` : truncateText(redactSessionText(task.nextAction, 240), 140),
+          nextAction: safeNextAction,
           openIssueCount: task.openIssues.length,
           blockerCount: task.blockers.length,
           staleSourceCount: staleSources.length,
