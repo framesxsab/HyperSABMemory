@@ -605,18 +605,38 @@ export function markSessionCleanExit(
   }
 }
 
-function runGit(workspaceDir: string, args: string[]): string | null {
+function runGit(workspaceDir: string, args: string[], options: { trim?: boolean } = {}): string | null {
   try {
-    return execFileSync('git', ['--no-optional-locks', ...args], {
+    const out = execFileSync('git', ['--no-optional-locks', ...args], {
       cwd: workspaceDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 600,
       windowsHide: true
-    }).trim();
+    });
+    return options.trim === false ? out : out.trim();
   } catch {
     return null;
   }
+}
+
+function parsePorcelainZ(output: string): string[] {
+  const entries = output.split('\0');
+  const files: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry || entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (filePath && !defaultIgnoredPath(filePath)) {
+      files.push(filePath);
+    }
+    // Renames/copies emit an extra NUL-separated source path entry.
+    if (status[0] === 'R' || status[0] === 'C') {
+      i += 1;
+    }
+  }
+  return files;
 }
 
 function readGitState(workspaceDir: string): SessionRecoveryReport['observed']['git'] {
@@ -625,19 +645,11 @@ function readGitState(workspaceDir: string): SessionRecoveryReport['observed']['
     return { available: false, dirtyFiles: [], recentCheckpoints: [] };
   }
   const head = runGit(workspaceDir, ['rev-parse', '--short', 'HEAD']) ?? undefined;
-  const statusOut = runGit(workspaceDir, ['status', '--porcelain', '-uno']) ?? '';
-  const untrackedOut = runGit(workspaceDir, ['ls-files', '--others', '--exclude-standard']) ?? '';
-  const trackedDirty = statusOut
-    ? statusOut
-        .split(/\r?\n/)
-        .map((line) => line.replace(/\r$/, '').slice(3).trim())
-        .filter((f) => Boolean(f) && !defaultIgnoredPath(f))
-    : [];
+  const statusOut = runGit(workspaceDir, ['status', '--porcelain', '-z', '-uno'], { trim: false }) ?? '';
+  const untrackedOut = runGit(workspaceDir, ['ls-files', '--others', '--exclude-standard', '-z'], { trim: false }) ?? '';
+  const trackedDirty = statusOut ? parsePorcelainZ(statusOut) : [];
   const untrackedDirty = untrackedOut
-    ? untrackedOut
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((f) => Boolean(f) && !defaultIgnoredPath(f))
+    ? untrackedOut.split('\0').filter((f) => Boolean(f) && !defaultIgnoredPath(f))
     : [];
   const dirtyFiles = mergeUniquePaths(trackedDirty, untrackedDirty, 25);
   const cpOut = runGit(workspaceDir, ['log', '-n5', '--grep=^checkpoint:', '--pretty=format:%h %s']) ?? '';

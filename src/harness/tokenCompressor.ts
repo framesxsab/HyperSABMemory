@@ -133,6 +133,7 @@ export class TokenCompressor {
       const blocks: string[] = [];
       for (const sec of sections) {
         const items = selected.get(sec.id) ?? [];
+        if (items.length === 0 && !sec.emptyLine && !sec.footer) continue;
         const lines: string[] = [];
         if (sec.heading) lines.push(sec.heading);
         if (items.length > 0) {

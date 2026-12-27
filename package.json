@@ -60,6 +60,7 @@
     "!dist/eval/repositoryTaskEvaluation.*",
     "!dist/eval/repositoryTaskFixture.*",
     "!dist/eval/sprint25DevelopmentFixture.*",
+    "!dist/eval/relayProof.*",
     "README.md",
     "LICENSE",
     "CONTRIBUTING.md",

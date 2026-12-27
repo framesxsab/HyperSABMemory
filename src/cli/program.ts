@@ -141,7 +141,7 @@ program
 program
   .command('watch')
   .alias('start')
-  .description('Start real-time file watcher hook and 3-5 min hyperfrequent auto-commit engine')
+  .description('Start opt-in file watcher hook and periodic auto-commit engine (default: 3m interval; off until started)')
   .option('-i, --interval <minutes>', 'Auto-commit interval in minutes', '3')
   .option('-d, --dashboard', 'Also launch the live web dashboard at http://localhost:4321')
   .option('-p, --port <port>', 'Dashboard port (with --dashboard)', '4321')
@@ -214,6 +214,8 @@ program
   .option('--agent <id>', 'Agent identity when switching/claiming (e.g. codex, claude-code, antigravity, gemini-cli)')
   .option('--claim', 'Acquire or renew the active task lease during recovery (safe conflict check)', false)
   .addOption(new Option('--format <format>', 'Output format').choices(['text', 'handoff', 'markdown', 'json']).default('text'))
+  .option('--json', 'Alias for --format json', false)
+  .option('--cwd <path>', 'Run recovery against a different workspace directory')
   .option('--budget <tokens>', 'Strict estimated-token budget (default: 600 for text/handoff; unbounded valid JSON unless set)')
   .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace (refuses overwrite unless --force)')
   .option('--force', 'Allow overwriting an existing --write target file atomically', false)
@@ -223,17 +225,30 @@ program
     agent?: string;
     claim?: boolean;
     format: RecoverFormat;
+    json?: boolean;
+    cwd?: string;
     budget?: string;
     write?: string;
     force?: boolean;
     explain?: boolean;
   }) => {
+    const effectiveFormat: RecoverFormat = options.json ? 'json' : options.format;
     try {
+      const targetDir = options.cwd ? path.resolve(options.cwd) : process.cwd();
+      if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+        if (effectiveFormat === 'json') {
+          console.error(JSON.stringify({ ok: false, code: 'INVALID_CWD', error: `Invalid --cwd directory: ${options.cwd}` }));
+        } else {
+          console.error(picocolors.red(`✖ Invalid --cwd directory: ${options.cwd}`));
+        }
+        process.exitCode = 1;
+        return;
+      }
       let budget: number | undefined;
       if (options.budget !== undefined) {
         const parsedBudget = Number(options.budget);
         if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
-          if (options.format === 'json') {
+          if (effectiveFormat === 'json') {
             console.error(JSON.stringify({ ok: false, code: 'INVALID_BUDGET', error: 'Invalid --budget: expected a non-negative integer token count.' }));
           } else {
             console.error(picocolors.red('✖ Invalid --budget: expected a non-negative integer token count.'));
@@ -243,11 +258,11 @@ program
         }
         budget = Math.floor(parsedBudget);
       }
-      const result = runRecover(process.cwd(), {
+      const result = runRecover(targetDir, {
         taskId: options.task,
         agent: options.agent,
         claim: options.claim === true,
-        format: options.format,
+        format: effectiveFormat,
         ...(budget !== undefined ? { budget } : {}),
         writePath: options.write,
         force: options.force === true,
@@ -257,13 +272,13 @@ program
       if (result.writtenFile) {
         console.log(picocolors.green(`\n✔ Wrote portable handoff to ${result.writtenFile}`));
       }
-      if (result.ambiguousSelection && options.format !== 'json') {
+      if (result.ambiguousSelection && effectiveFormat !== 'json') {
         process.exitCode = 2;
       }
     } catch (err) {
       const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
       const message = err instanceof Error ? err.message : String(err);
-      if (options.format === 'json') {
+      if (effectiveFormat === 'json') {
         console.error(JSON.stringify({ ok: false, code, error: message }));
       } else {
         console.error(picocolors.red(`✖ Recover failed [${code}]: ${message}`));
@@ -459,14 +474,17 @@ program
     if (recovery.observed.nextActions.length > 0) {
       console.log(picocolors.gray(`  Next action: ${recovery.observed.nextActions[0]}`));
     }
+    if ((recovery.recoveryStatus === 'git_only' || recovery.recoveryStatus === 'empty') && activeTasks === 0) {
+      console.log(picocolors.gray(`  Start tracking: ${formatCliInvocation()} task start "<goal>" --next "<action>"`));
+    }
     console.log(picocolors.gray('  Retained locally: tasks, bounded file paths, SHA-256 pins, redacted status (never secrets or raw transcripts).'));
-    console.log(picocolors.cyan('\nAgent tools:'));
+    console.log(picocolors.cyan('\nAgent tools (17 interactive; full profile also registers opt-in hypersabmemory_lifecycle_event = 18):'));
     for (const tool of MCP_TOOL_FLOW) {
       console.log(picocolors.gray(`  ${tool}`));
     }
     if (anyUnwired) {
       const cli = formatCliInvocation();
-      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --mcp-only\`) then run \`${cli} doctor\` and reload the IDE.\n`));
+      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --all\` / \`setup --targets cursor,vscode,claude\`) then run \`${cli} doctor\` and reload the IDE.\n`));
     } else {
       console.log(picocolors.cyan(`\nRun \`${formatCliInvocation()} doctor\` to test the live MCP handshake.\n`));
     }

@@ -135,5 +135,124 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.recovery.recoveryStatus).toBe('empty');
     expect(parsed.recovery.unknown).toContain('objective');
+
+    // --json alias matches task subcommands
+    const aliasRaw = execFileSync(process.execPath, [cli, 'recover', '--json'], {
+      cwd: dir,
+      encoding: 'utf8'
+    });
+    expect(JSON.parse(aliasRaw).ok).toBe(true);
+
+    // empty/git_only text output guides new users to start tracking
+    const textRaw = execFileSync(process.execPath, [cli, 'recover'], {
+      cwd: dir,
+      encoding: 'utf8'
+    });
+    expect(textRaw).toContain('task start');
+  }, 15_000);
+
+  it('adds an active-lease note when recover inspects an unreleased claimed task', () => {
+    const dir = makeDir();
+    startTask(dir, { goal: 'Active task check', agent: 'antigravity', nextAction: 'Keep editing' });
+    const res = runRecover(dir, { format: 'text' });
+    expect(res.report.uncleanTerminationDetected).toBe(true);
+    expect(res.output).toContain('lease is still active');
   });
+
+  it('preserves full first modified filename from git status --porcelain (Codex bug 1)', () => {
+    const dir = makeDir();
+    initGit(dir);
+    fs.writeFileSync(path.join(dir, 'README.md'), '# hello\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'alpha.ts'), 'export const a = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+    // Unstaged modification produces " M README.md" where .trim() used to corrupt it to "EADME.md"
+    fs.writeFileSync(path.join(dir, 'README.md'), '# updated\n', 'utf8');
+    const res = runRecover(dir, { format: 'json' });
+    const parsed = JSON.parse(res.output);
+    expect(parsed.recovery.observed.git.dirtyFiles).toContain('README.md');
+    expect(parsed.recovery.observed.git.dirtyFiles).not.toContain('EADME.md');
+  });
+
+  it('does NOT report UNCLEAN EXIT when recover --claim acquires a cleanly released task (Codex bug 2)', () => {
+    const dir = makeDir();
+    initGit(dir);
+    fs.writeFileSync(path.join(dir, 'app.ts'), 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+    const t = startTask(dir, { goal: 'Clean release claim check', sourcePaths: ['app.ts'], agent: 'claude-code', nextAction: 'Hand off' });
+    checkpointTask(dir, t.shortId, { agent: 'claude-code', summary: 'Ready', nextAction: 'Codex continue' });
+    releaseTask(dir, t.shortId, { agent: 'claude-code', nextAction: 'Codex continue' });
+
+    const claimed = runRecover(dir, { agent: 'codex', claim: true, format: 'text' });
+    expect(claimed.claimedTask?.action).toBe('acquired');
+    expect(claimed.report.uncleanTerminationDetected).toBe(false);
+    expect(claimed.output).not.toContain('UNCLEAN EXIT');
+    expect(claimed.output).not.toMatch(/without a clean exit/i);
+
+    // Subsequent read without release still detects active/unreleased state on disk.
+    const subsequent = runRecover(dir, { format: 'text' });
+    expect(subsequent.report.uncleanTerminationDetected).toBe(true);
+  }, 15_000);
+
+  it('never emits empty trailing headings under tight budgets, prioritizes non-seeded memories, and supports --cwd + --tags', () => {
+    const dir = makeDir();
+    const memory = new TemporalMemoryEngine(dir);
+    memory.remember('general', 'Top-level tests/ directory present (tests)', ['seeded']);
+    memory.remember('decision', 'Prefer SQLite WAL mode for local coordination', ['db']);
+    startTask(dir, {
+      goal: 'Tight budget handoff check with a sufficiently descriptive goal statement',
+      agent: 'codex',
+      decisions: ['Keep recovery compact and honest', 'Avoid trailing empty headings'],
+      nextAction: 'Verify compressed handoff formatting'
+    });
+
+    // Tight budgets must never emit bare headings with no body items beneath them.
+    for (const budget of [40, 80, 120, 200, 600]) {
+      const res = runRecover(dir, { format: 'handoff', budget });
+      const lines = res.output.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('## ')) {
+          const nextNonEmpty = lines.slice(i + 1).find((l) => l.trim().length > 0);
+          expect(nextNonEmpty).toBeDefined();
+          expect(nextNonEmpty!.startsWith('## ')).toBe(false);
+        }
+      }
+    }
+
+    // Non-seeded decision must outrank seeded layout boilerplate.
+    const normal = runRecover(dir, { format: 'handoff' });
+    expect(normal.output).toContain('Prefer SQLite WAL mode');
+    expect(normal.output).not.toContain('Top-level tests/ directory present');
+
+    // CLI --cwd works from an unrelated directory, and remember --tags accepts CSV.
+    const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+    const otherDir = makeDir();
+    const viaCwd = execFileSync(process.execPath, [cli, 'recover', '--cwd', dir, '--json'], {
+      cwd: otherDir,
+      encoding: 'utf8'
+    });
+    expect(JSON.parse(viaCwd).recovery.observed.objective).toContain('Tight budget handoff');
+
+    const rem = execFileSync(process.execPath, [cli, 'remember', 'CSV tag test note', '--tags', 'alpha,beta'], {
+      cwd: dir,
+      encoding: 'utf8'
+    });
+    expect(rem).toContain('Saved memory');
+    const saved = memory.getActive().find((m) => m.content === 'CSV tag test note');
+    expect(saved?.tags).toEqual(['alpha', 'beta']);
+
+    // CAPSULE_BUDGET_EXCEEDED includes actual token count / limit.
+    const bigTask = startTask(dir, { goal: 'Second task for budget error test', agent: 'codex' });
+    expect(() =>
+      checkpointTask(dir, bigTask.shortId, {
+        agent: 'codex',
+        summary: 'x'.repeat(1800),
+        decisions: ['y'.repeat(500), 'z'.repeat(500)],
+        nextAction: 'Shorten this'
+      })
+    ).toThrow(/\/600/);
+  }, 20_000);
 });

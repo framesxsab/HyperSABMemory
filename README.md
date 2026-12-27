@@ -30,7 +30,7 @@ Focused on **intelligent session continuity** for switching coding agents, recov
 - **Automatic secret-redacted session recovery (`.hypersabmemory/session_recovery.json`)**: Incrementally records bounded relative file paths, redacted task metadata, and lifecycle outcomes from `FileWatcherHook`, authenticated `RelayLifecycleEngine` transitions, and `taskWorkflow`. Distinguishes **observed**, **inferred**, and **unknown** fields honestly — never fabricates missing objectives or stores secrets/transcripts.
 - **Intelligent context compression**: Fixes the reproduced `TokenCompressor.compressText()` token overflow at budgets `0–24`, adds surrogate-pair-safe `sliceUtf16Safe()` and priority-based `compressStructuredSections()`, and protects objectives, blockers, next actions, warnings, and delimiters in `contextBlock`, `contextHarness`, `handoff`, and `recover`.
 - **Faster snapshot-cached hybrid search**: `HybridSearchEngine` caches an inverted posting index keyed by `ActiveMemorySnapshotToken` (invalidated immediately on writes, forgets, supersedes, and external same-size/same-mtime rewrites) and eliminates double tokenization in fused `search()`. On a 500-record corpus: BM25 warm avg `4.69 ms → 2.07 ms` (`2.27×`), fused `search()` warm avg `21.41 ms → 2.26 ms` (`9.47×`).
-- **Dashboard Session Continuity**: Adds read-only loopback-guarded `GET /api/recovery` and an XSS-escaped **Session Continuity** card in `hypersabmemory dashboard`. See [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for host capability limits across Codex, Claude Code, and Gemini/Antigravity.
+- **Dashboard Session Continuity**: Adds read-only loopback-guarded `GET /api/recovery` and an XSS-escaped **Session Continuity** card in `hypersabmemory dashboard`. See [docs/DEMO_V190.md](docs/DEMO_V190.md) for the 90-second walkthrough, [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md) for host capability limits across Codex, Claude Code, and Gemini/Antigravity, and the [v1.9.0 preview feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md) to report dogfooding findings.
 
 ## What's new in 1.8.0
 
@@ -163,9 +163,15 @@ Requires **Node 20+**. **Python 3** is optional (used solely for isolated stdlib
    npx hypersabmemory list -q "advisory locks"
    ```
 
-3. **Create & resume a cross-session task checkpoint (MCP)**:
-   - Agent A calls `hypersabmemory_scope_sources` -> `hypersabmemory_task_create` -> `hypersabmemory_task_claim` -> `hypersabmemory_task_checkpoint`.
-   - Agent B / Session B restores state in one call with `hypersabmemory_task_context({ compact: true })`.
+3. **Start a tracked task & recover cleanly across sessions (CLI or MCP)**:
+   - CLI:
+     ```bash
+     npx hypersabmemory task start "Fix auth timeout" --source src/auth.ts --next "Add retry test" --agent claude-code
+     npx hypersabmemory task release --next "Codex: run auth tests" --agent claude-code
+     npx hypersabmemory recover --agent codex --claim
+     ```
+     Note: `recover` reports `git_only` (or `empty`) until a task is created with `task start` (or MCP `task_create`) or a watcher snapshot exists. Releasing a task records a clean handoff; checking `recover` while a lease is still active shows an active-lease note rather than hiding the unreleased state.
+   - MCP: Agent A calls `hypersabmemory_scope_sources` -> `hypersabmemory_task_create` -> `hypersabmemory_task_checkpoint`; Agent B restores state in one call with `hypersabmemory_task_context({ compact: true })`.
 
 4. **Generate a cross-agent handoff brief (CLI)**:
    ```bash
@@ -180,7 +186,9 @@ Requires **Node 20+**. **Python 3** is optional (used solely for isolated stdlib
    ```
    Strips HyperSABMemory markers (preserving custom user text), removes `hypersabmemory` from JSON/JSONC MCP files (preserving other servers and comments), deletes unmodified empty generated rule files, and **preserves `.hypersabmemory/` task and memory data by default**. Pass `--purge-data` to explicitly delete `.hypersabmemory/`.
 
-## Agent tools (17 MCP tools + 2 MCP resources)
+## Agent tools (18 MCP tools + 3 MCP resources)
+
+The `full` MCP profile exposes **18 tools** (17 interactive tools listed below plus the internal opt-in `hypersabmemory_lifecycle_event` hook receiver used with `--native-hooks`); `--mcp-profile relay` exposes 4 tools.
 
 | Tool | What it does |
 |---|---|

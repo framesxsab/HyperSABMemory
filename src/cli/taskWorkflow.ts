@@ -1005,8 +1005,12 @@ export function formatTaskError(error: unknown, selectorHint?: string): string {
     }
     case 'EVIDENCE_REQUIRED':
       return `${error.message} Pass --evidence <path> and --check "<result>" before using --complete.`;
-    case 'CAPSULE_BUDGET_EXCEEDED':
-      return `${error.message} Shorten strings or use --replace / move detail into referenced files.`;
+    case 'CAPSULE_BUDGET_EXCEEDED': {
+      const est = typeof error.details.estimatedTokens === 'number' ? error.details.estimatedTokens : undefined;
+      const limit = typeof error.details.limit === 'number' ? error.details.limit : 600;
+      const detail = est !== undefined && !error.message.includes(`${est}/${limit}`) ? ` (${est}/${limit})` : '';
+      return `${error.message}${detail} Shorten strings or use --replace / move detail into referenced files. Do not run task release until the failed checkpoint is re-run.`;
+    }
     default:
       return error.message;
   }

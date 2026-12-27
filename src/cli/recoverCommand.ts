@@ -111,13 +111,15 @@ function readRelevantMemories(workspaceDir: string, report: SessionRecoveryRepor
   try {
     const active = new TemporalMemoryEngine(workspaceDir).getActive();
     if (active.length === 0) return [];
+    const nonSeeded = active.filter((r) => r.source !== 'seed' && !(r.tags ?? []).includes('seeded'));
+    const pool = nonSeeded.length > 0 ? nonSeeded : active;
     const taskTerms = tokenizeSearchQuery([
       report.observed.objective ?? '',
       ...report.observed.nextActions,
       ...report.observed.blockers
     ].join(' '));
     const verifiedPaths = report.observed.relevantFiles.filter((f) => !report.staleSources.includes(f));
-    const block = buildContextBlock(active, undefined, {
+    const block = buildContextBlock(pool, undefined, {
       activePaths: report.observed.relevantFiles,
       verifiedPaths,
       taskTerms,
@@ -283,6 +285,13 @@ function formatHandoffMarkdown(
           items: report.inferred.map((line) => `- ${line}`)
         }]
       : []),
+    ...((report.recoveryStatus === 'git_only' || report.recoveryStatus === 'empty') && report.candidateTasks.length === 0
+      ? [{
+          id: 'hint',
+          priority: 35,
+          items: ['Tip: No active task or session snapshot yet. Start one with: hypersabmemory task start "<goal>" --next "<action>"']
+        }]
+      : []),
     ...(report.unknown.length > 0
       ? [{
           id: 'unknown',
@@ -343,7 +352,12 @@ function formatTextReport(
           protect: true,
           priority: 95,
           heading: 'Warnings:',
-          items: report.warnings.map((w) => `  ! ${w}`)
+          items: [
+            ...report.warnings.map((w) => `  ! ${w}`),
+            ...(report.uncleanTerminationDetected && obs.leaseStatus === 'active'
+              ? ['  i Note: lease is still active (not yet released). Run `hypersabmemory task release` for a clean handoff, or review changed files if the prior agent crashed.']
+              : [])
+          ]
         }]
       : []),
     ...(report.candidateTasks.length > 0
@@ -406,6 +420,13 @@ function formatTextReport(
           id: 'git',
           priority: 50,
           items: [`Git: ${obs.git.branch ?? 'detached'}${obs.git.head ? ` @ ${obs.git.head}` : ''} | ${obs.git.dirtyFiles.length} dirty`]
+        }]
+      : []),
+    ...((report.recoveryStatus === 'git_only' || report.recoveryStatus === 'empty') && report.candidateTasks.length === 0
+      ? [{
+          id: 'hint',
+          priority: 35,
+          items: ['Tip: No active task or session snapshot yet. Start one with: hypersabmemory task start "<goal>" --next "<action>"']
         }]
       : []),
     ...(report.unknown.length > 0
@@ -592,7 +613,17 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
     }
   }
 
-  const report = options.claim ? captureSessionRecovery(workspaceDir, { taskId: options.taskId }) : initial;
+  const captured = options.claim ? captureSessionRecovery(workspaceDir, { taskId: options.taskId }) : initial;
+  // Distinguish previous session termination from the brand-new lease just acquired by --claim.
+  const report: SessionRecoveryReport =
+    options.claim && !initial.uncleanTerminationDetected && captured.uncleanTerminationDetected
+      ? {
+          ...captured,
+          uncleanTerminationDetected: false,
+          warnings: captured.warnings.filter((w) => !/clean exit/i.test(w)),
+          inferred: captured.inferred.filter((line) => !/clean exit/i.test(line))
+        }
+      : captured;
   const ambiguousSelection = report.activeTaskSelection === 'ambiguous';
 
   let output: string;

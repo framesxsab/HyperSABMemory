@@ -276,7 +276,7 @@ export class TaskLedger {
     }
     const estimatedTokens = TokenCompressor.estimateTokens(renderTaskCapsule(record as unknown as TaskRecord));
     if (estimatedTokens > MAX_CAPSULE_TOKENS) {
-      throw new TaskError('CAPSULE_BUDGET_EXCEEDED', 'Task capsule exceeds 600 estimated tokens; use concise facts and evidence paths.', { estimatedTokens, limit: MAX_CAPSULE_TOKENS });
+      throw new TaskError('CAPSULE_BUDGET_EXCEEDED', `Task capsule exceeds ${MAX_CAPSULE_TOKENS} estimated tokens (${estimatedTokens}/${MAX_CAPSULE_TOKENS}); use concise facts and evidence paths.`, { estimatedTokens, limit: MAX_CAPSULE_TOKENS });
     }
   }
 
