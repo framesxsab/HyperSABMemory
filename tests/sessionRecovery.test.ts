@@ -136,6 +136,7 @@ describe('Workstream 1 — Automatic Session Recovery', () => {
     });
     checkpointTask(dir, started.shortId, {
       agent: 'claude-code',
+      sessionId: started.sessionId,
       decisions: ['Round to integer cents'],
       checks: ['pricing.test.ts: 1 fail (negative discount)'],
       nextAction: 'Clamp negative discount'

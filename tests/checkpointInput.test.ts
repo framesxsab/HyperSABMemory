@@ -136,7 +136,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     // Stale revision fails closed
     const staleRev = parseCheckpointInput(JSON.stringify({ revision: 99, summary: 'old rev' }));
     expect(() =>
-      applyStructuredCheckpoint(ws, staleRev, { selector: started.shortId, agent: 'codex-1' })
+      applyStructuredCheckpoint(ws, staleRev, { selector: started.shortId, agent: 'codex-1', sessionId: started.sessionId })
     ).toThrowError(/revision changed/i);
 
     // Stale source silent-refresh guard still fires via structured input
@@ -144,7 +144,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     const staleAppend = parseCheckpointInput(JSON.stringify({ sources: ['src/other.ts'] }));
     let staleErr: unknown;
     try {
-      applyStructuredCheckpoint(ws, staleAppend, { selector: started.shortId, agent: 'codex-1' });
+      applyStructuredCheckpoint(ws, staleAppend, { selector: started.shortId, agent: 'codex-1', sessionId: started.sessionId });
     } catch (e) {
       staleErr = e;
     }
@@ -160,7 +160,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
       next: 'Session 2 review and finish',
       release: true
     }));
-    const applied = applyStructuredCheckpoint(ws, handoff, { selector: started.shortId, agent: 'codex-1' });
+    const applied = applyStructuredCheckpoint(ws, handoff, { selector: started.shortId, agent: 'codex-1', sessionId: started.sessionId });
     expect(applied.released).toBe(true);
     expect(applied.task.state).toBe('ready');
     expect(applied.task.owner).toBeUndefined();
@@ -174,7 +174,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     expect(rec?.intent).toContain('reported_unverified');
 
     // Partial decision-promotion failure still reports persisted revision cleanly after atomic release
-    resumeTask(ws, started.shortId, { agent: 'gemini-2' });
+    const resumed = resumeTask(ws, started.shortId, { agent: 'gemini-2' });
     const rememberSpy = vi.spyOn(TemporalMemoryEngine.prototype, 'remember').mockImplementationOnce(() => {
       throw new Error('Simulated memory store disk full');
     });
@@ -189,7 +189,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
             rememberDecisions: true,
             release: true
           })),
-          { selector: started.shortId, agent: 'gemini-2' }
+          { selector: started.shortId, agent: 'gemini-2', sessionId: resumed.sessionId }
         );
       } catch (e) {
         partialErr = e;
@@ -241,7 +241,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
       '--source', 'src/app.ts',
       '--agent', 'codex-cli',
       '--json'
-    ])) as { ok: boolean; shortId: string; task: { acceptanceCriteria: string[]; revision: number } };
+    ])) as { ok: boolean; shortId: string; sessionId: string; task: { acceptanceCriteria: string[]; revision: number } };
     expect(started.ok).toBe(true);
     expect(started.task.acceptanceCriteria).toEqual(['All structured tests pass']);
 
@@ -273,6 +273,7 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
       'task', 'checkpoint', started.shortId,
       '--input', '.hypersabmemory/handoff.json',
       '--agent', 'codex-cli',
+      '--session', started.sessionId,
       '--json'
     ])) as { ok: boolean; released: boolean; task: { state: string } };
     expect(cpFile.ok).toBe(true);
@@ -285,9 +286,9 @@ describe('structured checkpoint input & low-friction lifecycle ergonomics', () =
     ).toThrow();
 
     // Reviewer resumes and completes cleanly via stdin (`--input -`)
-    runCli(['task', 'resume', started.shortId, '--agent', 'gemini-cli', '--json']);
+    const res2 = JSON.parse(runCli(['task', 'resume', started.shortId, '--agent', 'gemini-cli', '--json'])) as { sessionId: string };
     const cpStdin = JSON.parse(runCli(
-      ['task', 'checkpoint', started.shortId, '--input', '-', '--agent', 'gemini-cli', '--json'],
+      ['task', 'checkpoint', started.shortId, '--input', '-', '--agent', 'gemini-cli', '--session', res2.sessionId, '--json'],
       JSON.stringify({
         summary: 'Reviewed and verified',
         evidence: ['src/app.ts'],

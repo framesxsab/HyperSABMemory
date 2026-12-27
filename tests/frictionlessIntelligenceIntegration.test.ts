@@ -136,7 +136,7 @@ describe('frictionless intelligence integration', () => {
       checks: ['PASS entry point check'],
       evidence: ['packages/core/src/index.ts'],
       release: true
-    }, { selector: created.id, agent: 'agent-b', revision: 3 });
+    }, { selector: created.id, agent: 'agent-b', sessionId: resumed.sessionId, revision: 3 });
     expect(structured.task.state).toBe('ready');
     expect(structured.task.owner).toBeUndefined();
     expect(structured.task.revision).toBe(4);

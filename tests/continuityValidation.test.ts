@@ -116,11 +116,12 @@ describe('Workstream 6 — Offline Continuity Validation (9 Scenarios)', () => {
     });
     checkpointTask(dir, t.shortId, {
       agent: 'claude-code',
+      sessionId: t.sessionId,
       decisions: ['Use integer cents and Math.max(0, subtotal - discount)'],
       checks: ['tests/pricing.test.ts: FAIL (expected 0, got -50)'],
       nextAction: 'Clamp discount to subtotal in src/pricing.ts'
     });
-    releaseTask(dir, t.shortId, { agent: 'claude-code' });
+    releaseTask(dir, t.shortId, { agent: 'claude-code', sessionId: t.sessionId });
 
     const codex = runRecover(dir, { agent: 'codex', claim: true, format: 'handoff', writePath: 'HANDOFF.md' });
     expect(codex.claimedTask?.agentId).toBe('codex');
@@ -141,6 +142,7 @@ describe('Workstream 6 — Offline Continuity Validation (9 Scenarios)', () => {
     });
     checkpointTask(dir, t.shortId, {
       agent: 'codex',
+      sessionId: t.sessionId,
       evidencePaths: ['src/tax.ts'],
       checks: ['tax check passed on old code'],
       nextAction: 'Assume 8% flat tax from src/tax.ts'
@@ -222,6 +224,7 @@ describe('Workstream 6 — Offline Continuity Validation (9 Scenarios)', () => {
     });
     checkpointTask(dir, t.shortId, {
       agent: 'codex',
+      sessionId: t.sessionId,
       blockers: ['Need negative coupon test vector'],
       nextAction: 'Clamp discount to subtotal in applyDiscount'
     });

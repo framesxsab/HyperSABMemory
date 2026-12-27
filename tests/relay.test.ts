@@ -70,7 +70,7 @@ it('accepts the documented checkpoint JSON and preserves linked decisions indepe
     { cwd:root, encoding:'utf8' });
   save('handoff.json', JSON.stringify({ agent:'A', decisions:['First','Second'], sources:['a.md','b.md'],
     rejectedApproaches: input.rejectedApproaches, release:true }));
-  expect(run('checkpoint',task.id,'--input','handoff.json')).toContain('Receipt');
+  expect(run('checkpoint',task.id,'--input','handoff.json','--revision',String(input.expectedRevision),'--lease-gen',String(input.leaseGeneration))).toContain('Receipt');
   save('a.md', 'Decision: Third\n');
   const c = JSON.parse(run('show',task.id,'--json')).context;
   expect(c.decisionPins).toEqual(expect.arrayContaining([

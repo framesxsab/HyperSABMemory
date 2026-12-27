@@ -215,6 +215,8 @@ describe('MCP-first atomic lifecycle and CLI --adaptive access', () => {
     ledger.checkpointAndRelease({
       taskId: started.task.id,
       agentId: 'cli-s1',
+      sessionId: started.sessionId,
+      leaseToken: started.leaseToken,
       expectedRevision: 1,
       leaseGeneration: 1,
       evidencePaths: [expPath],

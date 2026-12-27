@@ -57,6 +57,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
     });
     checkpointTask(dir, taskA.shortId, {
       agent: 'claude-code',
+      sessionId: taskA.sessionId,
       decisions: ['TASK_A_DECISION_ONLY'],
       checks: ['TASK_A_CHECK_ONLY'],
       completedWork: ['TASK_A_DONE_ONLY'],
@@ -119,6 +120,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
     });
     checkpointTask(dir, t.shortId, {
       agent: 'codex',
+      sessionId: t.sessionId,
       decisions: ['Use local SQLite cache'],
       supersededDecisions: ['Use Memcached forever'],
       supersededPaths: ['src/Old.ts'],
@@ -311,6 +313,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
     });
     checkpointTask(dir, t.shortId, {
       agent: 'claude-code',
+      sessionId: t.sessionId,
       summary: 'Mid-way checkpoint',
       nextAction: 'Hand off to codex'
     });
@@ -318,7 +321,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
     expect(captureSessionRecovery(dir).uncleanTerminationDetected).toBe(true);
 
     // Explicit release MUST clear unclean termination.
-    releaseTask(dir, t.shortId, { agent: 'claude-code', nextAction: 'Codex takes over cleanly' });
+    releaseTask(dir, t.shortId, { agent: 'claude-code', sessionId: t.sessionId, nextAction: 'Codex takes over cleanly' });
     const afterRelease = runRecover(dir, { format: 'text' });
     expect(afterRelease.report.uncleanTerminationDetected).toBe(false);
     expect(afterRelease.output).not.toContain('UNCLEAN EXIT');
@@ -332,8 +335,8 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
       agent: 'codex',
       nextAction: 'RETIRED_STEP_ONE'
     });
-    checkpointTask(dir, t.shortId, { agent: 'codex', nextAction: 'RETIRED_STEP_TWO' });
-    checkpointTask(dir, t.shortId, { agent: 'codex', nextAction: 'CURRENT_STEP_THREE' });
+    checkpointTask(dir, t.shortId, { agent: 'codex', sessionId: t.sessionId, nextAction: 'RETIRED_STEP_TWO' });
+    checkpointTask(dir, t.shortId, { agent: 'codex', sessionId: t.sessionId, nextAction: 'CURRENT_STEP_THREE' });
 
     const rec = runRecover(dir, { format: 'handoff' });
     expect(rec.report.observed.nextActions).toEqual(['CURRENT_STEP_THREE']);
@@ -380,7 +383,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
 
     // 3. Stale task snapshot revision cannot resurrect cleared blockers/decisions.
     const t = startTask(dir, { goal: 'Clear old blocker', agent: 'codex', nextAction: 'Proceed' });
-    checkpointTask(dir, t.shortId, { agent: 'codex', blockers: ['OLD_CLEARED_BLOCKER'], nextAction: 'Fix blocker' });
+    checkpointTask(dir, t.shortId, { agent: 'codex', sessionId: t.sessionId, blockers: ['OLD_CLEARED_BLOCKER'], nextAction: 'Fix blocker' });
     // Force snapshot to look older (rev 1) with the stale blocker still inside.
     recordSessionSnapshot(dir, {
       source: 'task',
@@ -388,7 +391,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
       taskRevision: 1,
       blockers: ['STALE_REV1_BLOCKER']
     });
-    const cleared = checkpointTask(dir, t.shortId, { agent: 'codex', clearBlockers: true, nextAction: 'Done fixing' });
+    const cleared = checkpointTask(dir, t.shortId, { agent: 'codex', sessionId: t.sessionId, clearBlockers: true, nextAction: 'Done fixing' });
     // Now overwrite snapshot revision to older rev again to simulate stale writer.
     recordSessionSnapshot(dir, {
       source: 'lifecycle',
@@ -406,6 +409,7 @@ describe('v1.9.0 Hardening — Codex-reproduced defects (1-9)', () => {
     fs.writeFileSync(path.join(dir, 'src', 'done.ts'), 'export const ok = true;\n', 'utf8');
     checkpointTask(dir, t.shortId, {
       agent: 'codex',
+      sessionId: t.sessionId,
       evidencePaths: ['src/done.ts'],
       checks: ['all pass'],
       complete: true

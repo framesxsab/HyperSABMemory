@@ -267,7 +267,7 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       });
       // Mutate source after pinning -> /api/tasks should surface staleSources cleanly
       fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const x = 2;\n', 'utf8');
-      checkpointTask(dir, started.shortId, { agent: 'codex-ui', summary: 'Updated handler' });
+      checkpointTask(dir, started.shortId, { agent: 'codex-ui', sessionId: started.sessionId, summary: 'Updated handler' });
 
       const populatedRes = await fetch(`http://127.0.0.1:${port}/api/tasks`);
       expect(populatedRes.status).toBe(200);
@@ -314,6 +314,7 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       if (i > 0 && i <= 3) {
         checkpointTask(dir, t.shortId, {
           agent: `agent-${i}`,
+          sessionId: t.sessionId,
           evidencePaths: ['src/a.ts'],
           checks: ['unit pass'],
           complete: true
@@ -554,6 +555,7 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
     });
     checkpointTask(dir, started.shortId, {
       agent: 'claude-code',
+      sessionId: started.sessionId,
       blockers: ['CI fixture pending'],
       nextAction: 'Verify constant-time compare'
     });

@@ -49,6 +49,7 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
     });
     checkpointTask(ws, taskA.shortId, {
       agent: 'gemini-a',
+      sessionId: taskA.sessionId,
       decisions: ['Enforce TLS 1.3 cipher suites in src/tls.ts and reject TLS 1.1', 'Reject deprecated handshake defaults'],
       evidencePaths: ['src/shared.ts'],
       rememberDecisions: true,
@@ -158,7 +159,7 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
             ]
           })
         ),
-        { selector: s1.shortId, agent: 'agent-cli' }
+        { selector: s1.shortId, agent: 'agent-cli', sessionId: s1.sessionId }
       )
     ).toThrow(/must match a captured current task source/i);
 
@@ -182,7 +183,7 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
           release: true
         })
       ),
-      { selector: s1.shortId, agent: 'agent-cli' }
+      { selector: s1.shortId, agent: 'agent-cli', sessionId: s1.sessionId }
     );
     expect(applied.rememberedItems).toHaveLength(1);
     expect(applied.rememberedItems![0].artifacts).toEqual(['src/cache.ts']);
@@ -287,6 +288,7 @@ describe('Scoped Engineering Experience Reuse (Backlog Item 4)', () => {
     });
     checkpointTask(ws, scanTask.shortId, {
       agent: 'scanner-agent',
+      sessionId: scanTask.sessionId,
       decisions: ['Scanner must preserve trailing markers without mutating token length'],
       rememberDecisions: true,
       release: true

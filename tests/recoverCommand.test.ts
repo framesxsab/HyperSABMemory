@@ -54,12 +54,13 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     });
     checkpointTask(dir, started.shortId, {
       agent: 'claude-code',
+      sessionId: started.sessionId,
       decisions: ['Use integer cents arithmetic'],
       blockers: ['Waiting on edge-case fixture'],
       checks: ['tax.test.ts: 2 pass, 1 fail'],
       nextAction: 'Add half-up helper and rerun tax tests'
     });
-    releaseTask(dir, started.shortId, { agent: 'claude-code' });
+    releaseTask(dir, started.shortId, { agent: 'claude-code', sessionId: started.sessionId });
 
     // Switch to codex with --claim without knowing the task ID!
     const codexRes = runRecover(dir, { agent: 'codex', claim: true, format: 'handoff', explain: true });
@@ -183,8 +184,8 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
 
     const t = startTask(dir, { goal: 'Clean release claim check', sourcePaths: ['app.ts'], agent: 'claude-code', nextAction: 'Hand off' });
-    checkpointTask(dir, t.shortId, { agent: 'claude-code', summary: 'Ready', nextAction: 'Codex continue' });
-    releaseTask(dir, t.shortId, { agent: 'claude-code', nextAction: 'Codex continue' });
+    checkpointTask(dir, t.shortId, { agent: 'claude-code', sessionId: t.sessionId, summary: 'Ready', nextAction: 'Codex continue' });
+    releaseTask(dir, t.shortId, { agent: 'claude-code', sessionId: t.sessionId, nextAction: 'Codex continue' });
 
     const claimed = runRecover(dir, { agent: 'codex', claim: true, format: 'text' });
     expect(claimed.claimedTask?.action).toBe('acquired');
@@ -207,8 +208,8 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     // Genuine interruption detection: if a second task was NOT cleanly released before --claim,
     // subsequent recover --format handoff MUST still report the prior unclean termination.
     const t2 = startTask(dir, { goal: 'Interrupted task check', sourcePaths: ['app.ts'], agent: 'claude-code', nextAction: 'Finish fix' });
-    checkpointTask(dir, t2.shortId, { agent: 'claude-code', summary: 'Crashed mid-edit', nextAction: 'Inspect diff' });
-    const claimAfterCrash = runRecover(dir, { taskId: t2.shortId, agent: 'claude-code', claim: true, format: 'handoff' });
+    checkpointTask(dir, t2.shortId, { agent: 'claude-code', sessionId: t2.sessionId, summary: 'Crashed mid-edit', nextAction: 'Inspect diff' });
+    const claimAfterCrash = runRecover(dir, { taskId: t2.shortId, agent: 'claude-code', sessionId: t2.sessionId, claim: true, format: 'handoff' });
     expect(claimAfterCrash.report.uncleanTerminationDetected).toBe(true);
     expect(claimAfterCrash.output).toContain('unclean exit detected');
 
@@ -269,6 +270,7 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     expect(() =>
       checkpointTask(dir, bigTask.shortId, {
         agent: 'codex',
+        sessionId: bigTask.sessionId,
         summary: 'x'.repeat(1800),
         decisions: ['y'.repeat(500), 'z'.repeat(500)],
         nextAction: 'Shorten this'
