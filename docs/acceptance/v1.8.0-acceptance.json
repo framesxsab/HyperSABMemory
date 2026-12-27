@@ -3,15 +3,18 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.8.0",
-  "evaluatedAt": "2026-12-27T04:13:43.000Z",
-  "candidateCommit": "a72fb908442442321b550bb9db2939d5b3f67ad4",
-  "artifactId": "sha256:41e36e57ad6ad04f1947246cd4cc94b0fd2d9a7429628fde4dacc4e6a2d6a577",
-  "tarballSha256": "41e36e57ad6ad04f1947246cd4cc94b0fd2d9a7429628fde4dacc4e6a2d6a577",
-  "tarballIntegrity": "sha512-F7THL1z0zaS9Zw6t/HRbwmFyCLuRr/BZ6VGyX0GRumUFOQ1BuOWKvRBL/Ex6511AXZpGaX15fry5YczY90PYiQ==",
-  "contentManifestSha256": "2d704ca0eb290ffec96b6fac2013330dd59be0c0e682f1f4e8eddc6934998135",
+  "evaluatedAt": "2026-12-27T04:20:08.000Z",
+  "qualifiedArtifactRunId": "52055376378",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52055376378",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52055370317",
+  "candidateCommit": "3ba36b2bcb8aac353b6396948ff820173f32654b",
+  "artifactId": "sha256:50bf4f71b77e7355827cff2433becfa56e9ad25cb897a3210d457fa88ad3f910",
+  "tarballSha256": "50bf4f71b77e7355827cff2433becfa56e9ad25cb897a3210d457fa88ad3f910",
+  "tarballIntegrity": "sha512-TZ2pOeeBGemDgCgqgGjuWmYl4aN2qLA2hhJ+FUovsE1QCcvQHq5gIsLbWfkCAyejGQqE+o6kzpQiCKDit2SrQw==",
+  "contentManifestSha256": "04d79e73bd7ec8d38e0a33c027e98c31886baa7d4a5e9f24a6fb91b3e5481f58",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 69,
   "srcTreeSha256": "a67605b9516728bcb0bcc61024410047207465e8bded9fe0973ba693437a78be",
   "previewBaseline": {
@@ -29,7 +32,8 @@
       "testsPassed": 695,
       "testsTotal": 695,
       "skipped": 1,
-      "sourceRun": "v1.8.0-preview.1 run 51994377275 (pending v1.8.0 Linux node-24 run)"
+      "skippedReason": "win32-only test in tests/adaptiveTaskContext.test.ts:139 (Windows Node 24 ran 696/696 passed)",
+      "sourceRun": "52055376378 (ubuntu-latest, node 24)"
     },
     "memoryBench": {
       "passed": true,
@@ -40,8 +44,8 @@
     },
     "retrievalBaseline": {
       "passed": true,
-      "latencyP50Ms": 1.27,
-      "latencyP95Ms": 2.8,
+      "latencyP50Ms": 0.44,
+      "latencyP95Ms": 0.89,
       "estimatedTokens": 276,
       "staleLeaks": 0
     },
@@ -52,11 +56,11 @@
     "upgradeSafety": {
       "passed": true,
       "fromVersion": "1.5.0-preview.1,1.7.0",
-      "candidateIntegrity": "sha512-F7THL1z0zaS9Zw6t/HRbwmFyCLuRr/BZ6VGyX0GRumUFOQ1BuOWKvRBL/Ex6511AXZpGaX15fry5YczY90PYiQ=="
+      "candidateIntegrity": "sha512-TZ2pOeeBGemDgCgqgGjuWmYl4aN2qLA2hhJ+FUovsE1QCcvQHq5gIsLbWfkCAyejGQqE+o6kzpQiCKDit2SrQw=="
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance."
+      "evidence": "Published v1.8.0-preview.1 (run 51994377275, byte-identical 602,838 B tarball) verified with clean npm install, CLI --version 1.8.0-preview.1, and MCP stdio handshake (18 tools, protocol 2024-11-05). Reused v1.7.0 evidence: fastStdio.ts & --mcp-profile relay (4 tools, 678 est. tokens) verified via @modelcontextprotocol/sdk Client+StdioClientTransport, Mission Control /api/tasks/traces UI, Research Radar 45s replay (4a0b642), ParcelDesk Wave 1 Part A (16/16), and Wave 1 Part B v2 (6/6, oracleModified: false). Phase 1H.4 synthetic Python AST pilot passed 18/18 strict acceptance. 3/3 OS lanes (ubuntu-latest, macos-latest, windows-latest, node 24) passed in run 52055376378 and 9/9 CI matrix lanes passed in run 52055370317."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
