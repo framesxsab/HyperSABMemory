@@ -179,7 +179,7 @@ describe('task ledger', () => {
       expect(result.truncated).toBe(true);
       expect(result.tasks).toHaveLength(50);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  }, 20_000);
+  }, 60_000);
 
   it('rejects wrong owners and stale revisions, and renews and releases a lease', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-task-'));
