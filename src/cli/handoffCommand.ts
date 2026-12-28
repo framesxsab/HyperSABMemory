@@ -8,6 +8,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
+import { projectTask } from '../harness/taskProjection.js';
 import { buildSurgicalEditSlice, resolveTaskReference, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
@@ -152,9 +153,10 @@ function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFresh
   const steps = new Set<string>();
   for (const { task, freshness } of taskEntries) {
     const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+    const projectedNext = projectTask(task).active.nextAction.trim();
     const step = freshness.staleSources.length > 0
       ? `Re-verify stale sources for task ${shortId} (${freshness.staleSources.slice(0, 2).join(', ')})`
-      : task.nextAction?.trim();
+      : projectedNext;
     if (step) steps.add(step);
     if (steps.size >= NEXT_STEP_LIMIT) return Array.from(steps);
   }

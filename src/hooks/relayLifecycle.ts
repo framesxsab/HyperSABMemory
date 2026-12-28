@@ -22,6 +22,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { TaskError, type TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
+import { projectTask } from '../harness/taskProjection.js';
 import { canonicalPath, checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import {
   enrollVerifiedMission,
@@ -2162,7 +2163,7 @@ export class RelayLifecycleEngine {
         activeRejectionIds,
         ...(task?.openIssues?.[0] ? { unresolvedIssue: task.openIssues[0] } : {}),
         checkReceiptIds: scopedRejections.map((r) => r.receiptId).sort(),
-        ...(task?.nextAction ? { nextValidAction: task.nextAction } : {}),
+        ...(task && projectTask(task).active.nextAction ? { nextValidAction: projectTask(task).active.nextAction } : {}),
         recoveryMode
       };
       const stateDigest = computeSnapshotDigest(canonical);
@@ -2193,7 +2194,7 @@ export class RelayLifecycleEngine {
           taskRevision: revision,
           modifiedFiles: sourcePins.map((p) => p.path),
           ...(task?.goal ? { objective: task.goal } : {}),
-          ...(task?.nextAction !== undefined ? { nextAction: task.nextAction } : {}),
+          ...(task ? { nextAction: projectTask(task).active.nextAction } : {}),
           lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'observed', at: new Date(nowMs).toISOString() }
         });
       }
@@ -2229,7 +2230,7 @@ export class RelayLifecycleEngine {
           const freshTask = this.ledgerProvider(binding.workspaceDir).get(binding.taskId);
           liveRevision = freshTask.revision;
           liveGeneration = freshTask.leaseGeneration;
-          liveNextAction = freshTask.nextAction;
+          liveNextAction = projectTask(freshTask).active.nextAction;
           liveUnresolvedIssue = freshTask.openIssues?.[0];
           liveOwner = freshTask.owner;
           livePins = freshTask.sourceRefs.map((s) => ({ path: s.path, sha256: s.sha256 }));

@@ -41,7 +41,103 @@ const POST_QUALIFIER_RE =
 const POST_PAREN_QUALIFIER_RE =
   /^\s*\([^)]*(?:only|except|unless|fixture|fixtures|test|tests|testing|dev|local|temp|temporary|fallback|legacy|deprecated|historical|debug)[^)]*\)/iu;
 const DIRECT_NEGATION_PREFIX_RE =
-  /(?:^|[\s([—–\-:;,.])(?:do\s+not|don['’]t|never|avoid|cannot|can['’]t|must\s+not|should\s+not|stop)\s+$/iu;
+  /(?:^|[\s([—–\-:;,.])(?:do\s+not|don['’]t|never|avoid|cannot|can['’]t|must\s+not|should\s+not|won['’]t|no\s+longer|stop)\s+$/iu;
+
+const LEADING_PREFIX_RE = /^((?:\s*\d+\|\s*|\s*L\d+:\s*|\s*[-*+•]\s+|\s*(?:Decision|Rationale|Summary|Next action|Prior plan(?:\s*\([^)]*\))?):\s*)+)/iu;
+const ABBREVIATION_END_RE = /(?:^|[\s([—–\-:;,.])(?:e\.g|i\.e|vs|etc|cf|approx|fig|no|mr|ms|mrs|dr|prof|st|inc|ltd|jr|sr)\.$/iu;
+const PIPE_BOUNDARY_RE = /\s+\|\s+/gu;
+
+interface StatementSegment {
+  text: string;
+  trailing: string;
+}
+
+function splitLineStatements(line: string): { prefix: string; segments: StatementSegment[] } {
+  const prefixMatch = line.match(LEADING_PREFIX_RE);
+  const prefix = prefixMatch ? prefixMatch[1] : '';
+  const body = line.slice(prefix.length);
+  if (!body) return { prefix, segments: [] };
+
+  const segments: StatementSegment[] = [];
+  let start = 0;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+
+    // Pipe-delimited snippet separator (` | `), distinct from line-prefix `1| `.
+    if (ch === '|' && i > start && /\s/u.test(body[i - 1])) {
+      PIPE_BOUNDARY_RE.lastIndex = i - 1;
+      let back = i - 1;
+      while (back > start && /\s/u.test(body[back - 1])) back -= 1;
+      let fwd = i + 1;
+      while (fwd < body.length && /\s/u.test(body[fwd])) fwd += 1;
+      if (fwd > i + 1 && fwd < body.length) {
+        const text = body.slice(start, back);
+        if (text.trim()) {
+          segments.push({ text, trailing: body.slice(back, fwd) });
+        }
+        start = fwd;
+        i = fwd - 1;
+        continue;
+      }
+    }
+
+    // Full-width CJK sentence terminators split even without following ASCII space.
+    if (ch === '。' || ch === '！' || ch === '？' || ch === '；') {
+      let fwd = i + 1;
+      while (fwd < body.length && /\s/u.test(body[fwd])) fwd += 1;
+      if (fwd < body.length) {
+        segments.push({ text: body.slice(start, i + 1), trailing: body.slice(i + 1, fwd) });
+        start = fwd;
+        i = fwd - 1;
+      }
+      continue;
+    }
+
+    // Standard sentence/clause terminators followed by whitespace.
+    if (ch === '.' || ch === '!' || ch === '?') {
+      const next = body[i + 1];
+      if (!next || !/\s/u.test(next)) continue;
+
+      if (ch === '.') {
+        // Do not split after known abbreviations (`e.g. `, `i.e. `, `vs. `, `etc. `).
+        // Note: an ellipsis followed by whitespace (`... Next`) IS a valid statement boundary.
+        const upToDot = body.slice(start, i + 1);
+        if (ABBREVIATION_END_RE.test(upToDot)) continue;
+      }
+
+      let fwd = i + 1;
+      while (fwd < body.length && /\s/u.test(body[fwd])) fwd += 1;
+      if (fwd < body.length) {
+        // Do not split mid-sentence when a period is followed by a lowercase continuation
+        // (e.g. "Replaced Use SQLite for task coordination. because locks differed.").
+        if (ch === '.' && /\p{Ll}/u.test(body[fwd])) continue;
+        segments.push({ text: body.slice(start, i + 1), trailing: body.slice(i + 1, fwd) });
+        start = fwd;
+        i = fwd - 1;
+      }
+      continue;
+    }
+
+    if (ch === ';') {
+      const next = body[i + 1];
+      if (!next || !/\s/u.test(next)) continue;
+      let fwd = i + 1;
+      while (fwd < body.length && /\s/u.test(body[fwd])) fwd += 1;
+      if (fwd < body.length) {
+        segments.push({ text: body.slice(start, i + 1), trailing: body.slice(i + 1, fwd) });
+        start = fwd;
+        i = fwd - 1;
+      }
+    }
+  }
+
+  const tail = body.slice(start);
+  if (tail.trim()) {
+    segments.push({ text: tail, trailing: '' });
+  }
+  return { prefix, segments };
+}
 
 function normalizeWhitespace(input: string): string {
   return input.normalize('NFC').replace(/\s+/gu, ' ').trim();
@@ -122,13 +218,75 @@ export function projectTask(task: Readonly<TaskRecord>) {
   // guidance, and verbatim references) while preserving qualified rules, negations, and Unicode/identifier distinctions.
   const allowsStatement = (value: string) =>
     !retiredList.length || retiredList.every((statement) => !hasRetiredStatement(value, statement));
-  const filterStatementLines = (value: string) =>
-    !retiredList.length ? value : value.split(/\r?\n/).filter(allowsStatement).join('\n');
+
+  const filterSingleSegment = (line: string): string | null => {
+    if (!retiredList.length) return line;
+    if (allowsStatement(line)) return line;
+    const { prefix, segments } = splitLineStatements(line);
+    if (segments.length <= 1) return null;
+    const kept = segments.filter((seg) => allowsStatement(seg.text));
+    if (kept.length === 0) return null;
+    const rebuilt = kept
+      .map((seg, idx) => (idx < kept.length - 1 ? seg.text + (seg.trailing || ' ') : seg.text))
+      .join('')
+      .trimEnd();
+    return rebuilt ? `${prefix}${rebuilt}` : null;
+  };
+
+  const filterLine = (line: string): string | null => {
+    if (!retiredList.length) return line;
+    // Fast path: untouched lines keep original bytes, whitespace, and punctuation verbatim.
+    if (allowsStatement(line)) return line;
+    // Split pipe-delimited multi-excerpt lines (`L1: ... | L2: ...`) BEFORE stripping per-item prefixes.
+    const pipeParts = line.split(/(\s+\|\s+)/u);
+    if (pipeParts.length > 1) {
+      const kept: Array<{ text: string; sep: string }> = [];
+      for (let i = 0; i < pipeParts.length; i += 2) {
+        const filtered = filterSingleSegment(pipeParts[i]);
+        if (filtered !== null) {
+          kept.push({ text: filtered, sep: i + 1 < pipeParts.length ? pipeParts[i + 1] : '' });
+        }
+      }
+      if (kept.length === 0) return null;
+      return kept
+        .map((item, idx) => (idx < kept.length - 1 ? item.text + (item.sep || ' | ') : item.text))
+        .join('')
+        .trimEnd();
+    }
+    return filterSingleSegment(line);
+  };
+
+  const filterStatementLines = (value: string): string => {
+    if (!retiredList.length || !value) return value;
+    if (allowsStatement(value)) return value;
+    const lineBreak = value.includes('\r\n') ? '\r\n' : '\n';
+    const rawLines = value.split(/\r?\n/);
+    const out: string[] = [];
+    for (const rawLine of rawLines) {
+      if (!rawLine.trim()) {
+        if (out.length > 0 && out[out.length - 1].trim()) out.push(rawLine);
+        continue;
+      }
+      const filtered = filterLine(rawLine);
+      if (filtered !== null) out.push(filtered);
+    }
+    while (out.length > 0 && !out[out.length - 1].trim()) out.pop();
+    return out.join(lineBreak);
+  };
+
+  const projectNextAction = (value: string | undefined | null): string => {
+    if (!value) return '';
+    if (!retiredList.length) return value;
+    if (retired.has(value)) return '';
+    return filterStatementLines(value);
+  };
+
   const classify = (pin: TaskSourceInspection) => !eligible(pin.path) ? 'SUPERSEDED' as const
     : pin.status === 'current' ? 'VERIFIED' as const : 'DRIFTED' as const;
   const active = {
     ...task,
     decisions: task.decisions.filter(allowsDecision),
+    nextAction: projectNextAction(task.nextAction),
     sourceRefs: task.sourceRefs.filter((ref) => eligible(ref.path)),
     evidenceRefs: task.evidenceRefs.filter((ref) => eligible(ref.path))
   };
@@ -139,6 +297,7 @@ export function projectTask(task: Readonly<TaskRecord>) {
     allowsDecision,
     allowsStatement,
     filterStatementLines,
+    projectNextAction,
     classify
   };
 }

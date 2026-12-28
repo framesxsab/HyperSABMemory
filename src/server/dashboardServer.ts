@@ -145,7 +145,7 @@ export class DashboardServer {
         )];
         const safeNextAction = staleSources.length > 0
           ? `Re-read changed file(s): ${staleSources.slice(0, 2).join(', ')}`
-          : (projection.allowsStatement(task.nextAction) ? truncateText(redactSessionText(task.nextAction, 240), 140) : '');
+          : (projection.active.nextAction ? truncateText(redactSessionText(projection.active.nextAction, 240), 140) : '');
         return {
           relay: task.relay ?? [],
           receipt: ctx.receipt,

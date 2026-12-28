@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { readSessionCredential } from '../src/memory/sessionCredentials.js';
@@ -13,6 +13,8 @@ import {
   startTask
 } from '../src/cli/taskWorkflow.js';
 import { runRecover } from '../src/cli/recoverCommand.js';
+import { buildHandoffBrief } from '../src/cli/handoffCommand.js';
+import Database from 'better-sqlite3';
 import { executeTaskTool } from '../src/mcp/taskTools.js';
 import { RelayLifecycleEngine } from '../src/hooks/relayLifecycle.js';
 import { projectTask } from '../src/harness/taskProjection.js';
@@ -26,6 +28,8 @@ import { captureSessionRecovery } from '../src/harness/sessionRecovery.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cliEntry = path.join(repoRoot, 'dist', 'cli', 'index.js');
+const ledgerDistEntry = path.join(repoRoot, 'dist', 'memory', 'taskLedger.js');
+const crashChildScript = path.join(repoRoot, 'tests', 'helpers', 'taskLedgerCrashChild.mjs');
 
 const tempDirs: string[] = [];
 
@@ -343,6 +347,489 @@ describe('v1.9.0-preview.2 — P1 Supersession Precision', () => {
 
     // Source bytes and historical store records remain completely untouched.
     expect(fs.readFileSync(path.join(ws, 'Architecture.md'), 'utf8')).toBe(`Decision: ${retired}\nDecision: ${qualified}\n`);
+  });
+
+  it('suppresses retired nextAction across all 5 MCP modes, CLI, handoff, recover, and dashboard while preserving surviving qualified decision', async () => {
+    const ws = makeWorkspace();
+    const retired = 'Use old cache';
+    const qualified = 'Use old cache only in fixtures';
+    const sourceContent = `Decision: ${retired}\nDecision: ${qualified}\n`;
+    fs.writeFileSync(path.join(ws, 'Architecture.md'), sourceContent, 'utf8');
+
+    const s = startTask(ws, {
+      goal: 'Cache retirement',
+      sourcePaths: ['Architecture.md'],
+      decisions: [retired, qualified],
+      nextAction: retired,
+      agent: 'codex'
+    });
+    checkpointTask(ws, s.shortId, {
+      agent: 'codex',
+      sessionId: s.sessionId,
+      supersededDecisions: [retired]
+    });
+
+    const forbiddenRe = /Use old cache(?!\s+only in fixtures)/i;
+    const ledger = new TaskLedger(ws);
+    const task = ledger.get(s.task.id);
+
+    // Raw authoritative ledger keeps historical records untouched.
+    expect(task.nextAction).toBe(retired);
+    expect(task.decisions).toContain(retired);
+    expect(task.supersededDecisions).toContain(retired);
+
+    // All 5 MCP context modes must suppress retired nextAction and retain qualified decision.
+    for (const [label, opts] of [
+      ['standard', {}],
+      ['brief', { brief: true }],
+      ['compact', { compact: true }],
+      ['adaptive', { adaptive: true }],
+      ['surgical', { surgical: true }]
+    ] as const) {
+      const view = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: task.id, ...opts })!;
+      expect(view.isError, `MCP ${label} error`).not.toBe(true);
+      const renderedText = view.content.map((c) => c.text).join('\n');
+      expect(renderedText, `MCP ${label} leaked retired nextAction/decision`).not.toMatch(forbiddenRe);
+      expect(renderedText, `MCP ${label} dropped qualified decision`).toContain(qualified);
+      const structured = view.structuredContent as Record<string, unknown>;
+      expect(String(structured.nextAction ?? ''), `MCP ${label} structured.nextAction`).not.toMatch(forbiddenRe);
+      if (label === 'standard') {
+        const bundle = structured.answerBundle as { recordedTask: { nextAction: string | null } };
+        expect(bundle.recordedTask.nextAction, 'standard answerBundle.recordedTask.nextAction').toBeNull();
+        expect(String(structured.capsule ?? ''), 'standard capsule').not.toMatch(forbiddenRe);
+      }
+      // Historical provenance stays intact in _meta.decisionPins.
+      if (view._meta && 'decisionPins' in view._meta) {
+        const pins = view._meta.decisionPins as Array<{ decision: string; classification: string }>;
+        expect(pins.some((pin) => pin.decision === retired && pin.classification === 'SUPERSEDED')).toBe(true);
+      }
+    }
+
+    // CLI show, show --json, and list outputs.
+    const cliShow = execFileSync(process.execPath, [cliEntry, 'task', 'show', s.shortId], { cwd: ws, encoding: 'utf8' });
+    expect(cliShow).toContain('Next action: (not recorded)');
+    const cliShowActive = cliShow.split(/\r?\n/).filter((line) => !line.startsWith('SUPERSEDED · decision pins for ')).join('\n');
+    expect(cliShowActive).not.toMatch(forbiddenRe);
+    expect(cliShow).toContain(qualified);
+
+    const cliShowJson = execFileSync(process.execPath, [cliEntry, 'task', 'show', s.shortId, '--json'], { cwd: ws, encoding: 'utf8' });
+    const parsedShow = JSON.parse(cliShowJson) as { task: { nextAction: string }; context: { capsule: string } };
+    expect(parsedShow.task.nextAction).toBe('');
+    expect(parsedShow.context.capsule).not.toMatch(forbiddenRe);
+    expect(cliShowJson).toContain(qualified);
+
+    const cliList = execFileSync(process.execPath, [cliEntry, 'task', 'list'], { cwd: ws, encoding: 'utf8' });
+    expect(cliList).not.toMatch(forbiddenRe);
+
+    // Recovery outputs (text, handoff, json).
+    for (const format of ['text', 'handoff', 'json'] as const) {
+      const rec = runRecover(ws, { taskId: task.id, format });
+      expect(rec.output, `recover ${format} leaked retired`).not.toMatch(forbiddenRe);
+      expect(rec.output, `recover ${format} dropped qualified`).toContain(qualified);
+    }
+
+    // Handoff brief output.
+    const handoffOut = await buildHandoffBrief(ws);
+    const handoffActive = handoffOut.split(/\r?\n/).filter((line) => !line.startsWith('SUPERSEDED · decision pins for ')).join('\n');
+    expect(handoffActive).not.toMatch(forbiddenRe);
+
+    // Dashboard /api/tasks and /api/recovery.
+    const server = new DashboardServer(0, ws);
+    const port = await server.start();
+    try {
+      const tasksText = await (await fetch(`http://127.0.0.1:${port}/api/tasks`)).text();
+      expect(tasksText).not.toMatch(forbiddenRe);
+      const recText = await (await fetch(`http://127.0.0.1:${port}/api/recovery`)).text();
+      expect(recText).not.toMatch(forbiddenRe);
+      expect(recText).toContain(qualified);
+    } finally {
+      server.stop();
+    }
+
+    // Original source bytes untouched.
+    expect(fs.readFileSync(path.join(ws, 'Architecture.md'), 'utf8')).toBe(sourceContent);
+  }, 20_000);
+
+  it('preserves independently meaningful neighboring statements in mixed intra-line and multi-line evidence', () => {
+    const ws = makeWorkspace();
+    const ledger = new TaskLedger(ws);
+    const created = ledger.createAndClaim({
+      goal: 'Mixed-statement evidence matrix',
+      acceptanceCriteria: ['keep neighbors'],
+      agentId: 'codex',
+      decisions: ['Use old cache', 'Use café cache']
+    });
+    const task = ledger.checkpoint({
+      taskId: created.id,
+      agentId: 'codex',
+      expectedRevision: created.revision,
+      leaseGeneration: created.leaseGeneration,
+      supersededDecisions: ['Use old cache', 'Use café cache']
+    });
+    const p = projectTask(task);
+
+    // Exact Codex repro: same-line mixed statements.
+    expect(p.filterStatementLines('Use old cache. Keep timeout at 5s.')).toBe('Keep timeout at 5s.');
+    expect(p.filterStatementLines('Keep timeout at 5s. Use old cache.')).toBe('Keep timeout at 5s.');
+    expect(p.filterStatementLines('Use old cache! Keep timeout at 5s?')).toBe('Keep timeout at 5s?');
+    expect(p.filterStatementLines('Use old cache; Keep timeout at 5s.')).toBe('Keep timeout at 5s.');
+    expect(p.filterStatementLines('Use old cache. Use old cache only in fixtures. Keep timeout at 5s.')).toBe(
+      'Use old cache only in fixtures. Keep timeout at 5s.'
+    );
+
+    // Exceptions and negations preserved; verbatim revert reference dropped.
+    expect(p.filterStatementLines('Use old cache except when offline. Use old cache. Keep timeout at 5s.')).toBe(
+      'Use old cache except when offline. Keep timeout at 5s.'
+    );
+    expect(p.filterStatementLines('Do not use old cache. Use old cache. Keep timeout at 5s.')).toBe(
+      'Do not use old cache. Keep timeout at 5s.'
+    );
+    expect(p.filterStatementLines('Do not revert to Use old cache. Keep timeout at 5s.')).toBe(
+      'Keep timeout at 5s.'
+    );
+
+    // Abbreviations, versions, ellipses, and prefixes.
+    expect(p.filterStatementLines('Keep timeout at 5s, e.g. 5000ms (v1.8.0)... Use old cache.')).toBe(
+      'Keep timeout at 5s, e.g. 5000ms (v1.8.0)...'
+    );
+    expect(p.filterStatementLines('1| Decision: Use old cache.')).toBe('');
+    expect(p.filterStatementLines('1| Use old cache. Keep timeout at 5s.')).toBe('1| Keep timeout at 5s.');
+    expect(p.filterStatementLines('Rationale: Use old cache. Keep timeout at 5s.')).toBe('Rationale: Keep timeout at 5s.');
+    expect(p.filterStatementLines('L1: Use old cache | L2: Keep timeout at 5s')).toBe('L2: Keep timeout at 5s');
+
+    // Unicode: NFD/NFC equivalence, CJK punctuation, and Unicode boundary protection.
+    expect(p.filterStatementLines('Use cafe\u0301 cache. Keep timeout at 5s.')).toBe('Keep timeout at 5s.');
+    expect(p.filterStatementLines('Use café cache。タイムアウトは5秒に維持。')).toBe('タイムアウトは5秒に維持。');
+    expect(p.filterStatementLines('Use caféキャッシュ. Keep timeout at 5s.')).toBe('Use caféキャッシュ. Keep timeout at 5s.');
+
+    // Multi-line mixed evidence.
+    expect(
+      p.filterStatementLines([
+        'Use old cache. Keep timeout at 5s.',
+        'Use old cache only in fixtures',
+        'Use old cache',
+        'Keep Redis TTL at 60s.'
+      ].join('\n'))
+    ).toBe([
+      'Keep timeout at 5s.',
+      'Use old cache only in fixtures',
+      'Keep Redis TTL at 60s.'
+    ].join('\n'));
+
+    // End-to-end rendered output preserves neighboring statements in linked memory and nextAction.
+    const docPath = path.join(ws, 'notes.md');
+    const docContent = 'Decision: Keep Redis\nRationale: Use old cache. Keep timeout at 5s.\n';
+    fs.writeFileSync(docPath, docContent, 'utf8');
+    const mem = new TemporalMemoryEngine(ws);
+    const savedMem = mem.remember('decision', 'Use old cache. Keep timeout at 5s.', [], {
+      artifacts: ['notes.md'],
+      errorsAndFixes: 'Use old cache. Keep retry limit at 3.'
+    });
+    const rawStoreBefore = fs.readFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), 'utf8');
+
+    const mixedTask = ledger.checkpoint({
+      taskId: task.id,
+      agentId: 'codex',
+      expectedRevision: task.revision,
+      leaseGeneration: task.leaseGeneration,
+      decisions: ['Use old cache', 'Keep Redis'],
+      supersededDecisions: ['Use old cache'],
+      sourcePaths: ['notes.md'],
+      nextAction: 'Use old cache. Keep timeout at 5s.'
+    });
+
+    const briefView = executeTaskTool(ws, ledger, 'hypersabmemory_task_context', { taskId: mixedTask.id, brief: true })!;
+    const briefText = briefView.content[0].text;
+    expect(briefText).not.toMatch(/Use old cache(?!\s+only in fixtures)/i);
+    expect(briefText).toContain('Keep timeout at 5s.');
+    expect(briefText).toContain('Keep retry limit at 3.');
+
+    // Original source file bytes and memory_store.json remain untouched.
+    expect(fs.readFileSync(docPath, 'utf8')).toBe(docContent);
+    expect(fs.readFileSync(path.join(ws, '.hypersabmemory', 'memory_store.json'), 'utf8')).toBe(rawStoreBefore);
+    expect(savedMem.content).toBe('Use old cache. Keep timeout at 5s.');
+  });
+});
+
+describe('v1.9.0-preview.2 — P0 Crash Consistency Across JSON Ledger & SQLite Coordinator', () => {
+  const BOUNDARIES = [
+    'after_prepare_before_tmp',
+    'after_tmp_before_rename',
+    'after_save_before_commit',
+    'after_commit_before_journal_clear'
+  ] as const;
+
+  function runCrashChild(args: {
+    ws: string;
+    op: 'acquire' | 'checkpoint' | 'release';
+    boundary: typeof BOUNDARIES[number];
+    taskId: string;
+    agentId: string;
+    sessionId: string;
+    leaseToken: string;
+    expectedRevision: number;
+    leaseGeneration: number;
+    summary?: string;
+  }) {
+    const res = spawnSync(
+      process.execPath,
+      [
+        crashChildScript,
+        ledgerDistEntry,
+        args.ws,
+        args.op,
+        args.boundary,
+        args.taskId,
+        args.agentId,
+        args.sessionId,
+        args.leaseToken,
+        String(args.expectedRevision),
+        String(args.leaseGeneration),
+        args.summary ?? ''
+      ],
+      { cwd: args.ws, encoding: 'utf8', stdio: 'pipe' }
+    );
+    expect(res.stderr, `expected boundary marker for ${args.op}:${args.boundary}`).toContain(`CRASH_BOUNDARY:${args.op}:${args.boundary}`);
+    expect(res.stdout).not.toContain('COMPLETED_NORMALLY');
+    expect(res.status === null || res.signal === 'SIGKILL' || res.status !== 0).toBe(true);
+    return res;
+  }
+
+  for (const boundary of BOUNDARIES) {
+    it(`recovers acquisition cleanly after real child SIGKILL at ${boundary} with zero ownership downgrade`, () => {
+      const ws = makeWorkspace('hm-crash-acq-');
+      const ledger = new TaskLedger(ws);
+      const task = ledger.create({ goal: 'Crash-safe acquire', acceptanceCriteria: ['atomic'] });
+      const sess = 'crash-sess-1';
+      const token = 'lt_crash_token_000000000000000000000001';
+
+      runCrashChild({
+        ws,
+        op: 'acquire',
+        boundary,
+        taskId: task.id,
+        agentId: 'codex',
+        sessionId: sess,
+        leaseToken: token,
+        expectedRevision: 1,
+        leaseGeneration: 0
+      });
+
+      const reopened = new TaskLedger(ws);
+      const binding = reopened.inspectLeaseBinding(task.id);
+      const after = reopened.get(task.id);
+
+      if (boundary === 'after_prepare_before_tmp' || boundary === 'after_tmp_before_rename') {
+        // Rolled back cleanly: prior ready state preserved, zero phantom claim, zero downgrade.
+        expect(after.state).toBe('ready');
+        expect(after.revision).toBe(1);
+        expect(after.leaseGeneration).toBe(0);
+        expect(after.owner).toBeUndefined();
+        expect(binding).toMatchObject({ bindingMode: 'none', mismatchesLedger: false });
+      } else {
+        // Rolled forward deterministically (including Codex's exact after_save_before_commit!).
+        expect(after.state).toBe('claimed');
+        expect(after.revision).toBe(2);
+        expect(after.leaseGeneration).toBe(1);
+        expect(after.owner).toBe('codex');
+        expect(binding).toMatchObject({
+          bindingMode: 'session',
+          ownerAgentId: 'codex',
+          leaseGeneration: 1,
+          hasSessionId: true,
+          hasTokenHash: true,
+          mismatchesLedger: false
+        });
+
+        // Must NEVER be treated as a legacy lease: missing or wrong session fails closed.
+        expect(() =>
+          reopened.checkpoint({
+            taskId: task.id,
+            agentId: 'codex',
+            expectedRevision: 2,
+            leaseGeneration: 1,
+            summary: 'hijack'
+          })
+        ).toThrow(/session|credential/i);
+        expect(() =>
+          reopened.checkpoint({
+            taskId: task.id,
+            agentId: 'codex',
+            sessionId: 'wrong-session',
+            leaseToken: token,
+            expectedRevision: 2,
+            leaseGeneration: 1,
+            summary: 'hijack'
+          })
+        ).toThrow(/Session identity|credential/i);
+
+        // Owning session continues cleanly with zero lost write.
+        const cp = reopened.checkpoint({
+          taskId: task.id,
+          agentId: 'codex',
+          sessionId: sess,
+          leaseToken: token,
+          expectedRevision: 2,
+          leaseGeneration: 1,
+          summary: 'RECOVERED-OWNER-OK'
+        });
+        expect(cp.summary).toBe('RECOVERED-OWNER-OK');
+      }
+    });
+
+    it(`recovers checkpoint cleanly after real child SIGKILL at ${boundary} with consistent session binding`, () => {
+      const ws = makeWorkspace('hm-crash-cp-');
+      const ledger = new TaskLedger(ws);
+      const sess = 'crash-sess-2';
+      const token = 'lt_crash_token_000000000000000000000002';
+      const started = ledger.createAndClaimWithSession({
+        goal: 'Crash-safe checkpoint',
+        acceptanceCriteria: ['consistent'],
+        agentId: 'codex',
+        sessionId: sess,
+        leaseToken: token,
+        summary: 'INITIAL'
+      });
+
+      runCrashChild({
+        ws,
+        op: 'checkpoint',
+        boundary,
+        taskId: started.task.id,
+        agentId: 'codex',
+        sessionId: sess,
+        leaseToken: token,
+        expectedRevision: started.task.revision,
+        leaseGeneration: started.task.leaseGeneration,
+        summary: 'AFTER-CRASH-CP'
+      });
+
+      const reopened = new TaskLedger(ws);
+      const binding = reopened.inspectLeaseBinding(started.task.id);
+      const after = reopened.get(started.task.id);
+      expect(binding).toMatchObject({
+        bindingMode: 'session',
+        ownerAgentId: 'codex',
+        leaseGeneration: 1,
+        hasSessionId: true,
+        hasTokenHash: true,
+        mismatchesLedger: false
+      });
+
+      if (boundary === 'after_prepare_before_tmp' || boundary === 'after_tmp_before_rename') {
+        expect(after.revision).toBe(1);
+        expect(after.summary).toBe('INITIAL');
+      } else {
+        expect(after.revision).toBe(2);
+        expect(after.summary).toBe('AFTER-CRASH-CP');
+      }
+    });
+
+    it(`recovers release cleanly after real child SIGKILL at ${boundary} with no orphaned lease row`, () => {
+      const ws = makeWorkspace('hm-crash-rel-');
+      const ledger = new TaskLedger(ws);
+      const sess = 'crash-sess-3';
+      const token = 'lt_crash_token_000000000000000000000003';
+      const started = ledger.createAndClaimWithSession({
+        goal: 'Crash-safe release',
+        acceptanceCriteria: ['clean handoff'],
+        agentId: 'codex',
+        sessionId: sess,
+        leaseToken: token,
+        summary: 'BEFORE-REL'
+      });
+
+      runCrashChild({
+        ws,
+        op: 'release',
+        boundary,
+        taskId: started.task.id,
+        agentId: 'codex',
+        sessionId: sess,
+        leaseToken: token,
+        expectedRevision: started.task.revision,
+        leaseGeneration: started.task.leaseGeneration,
+        summary: 'RELEASED-SUMMARY'
+      });
+
+      const reopened = new TaskLedger(ws);
+      const binding = reopened.inspectLeaseBinding(started.task.id);
+      const after = reopened.get(started.task.id);
+
+      if (boundary === 'after_prepare_before_tmp' || boundary === 'after_tmp_before_rename') {
+        expect(after.state).toBe('claimed');
+        expect(after.revision).toBe(1);
+        expect(after.summary).toBe('BEFORE-REL');
+        expect(binding).toMatchObject({ bindingMode: 'session', mismatchesLedger: false });
+      } else {
+        expect(after.state).toBe('ready');
+        expect(after.revision).toBe(2);
+        expect(after.owner).toBeUndefined();
+        expect(after.summary).toBe('RELEASED-SUMMARY');
+        expect(binding).toMatchObject({ bindingMode: 'none', mismatchesLedger: false });
+        // Next session can cleanly acquire without any orphaned lock conflict.
+        const next = reopened.claimWithSession({ taskId: started.task.id, agentId: 'gemini', sessionId: 'sess-next' });
+        expect(next.task.leaseGeneration).toBe(2);
+      }
+    });
+  }
+
+  it('fails closed as uncertain when a claimed task loses its coordinator lease row or tasks.json diverges from prepared journal', () => {
+    const ws = makeWorkspace('hm-crash-uncertain-');
+    const ledger = new TaskLedger(ws);
+    const created = ledger.createAndClaimWithSession({
+      goal: 'Never downgrade missing lease row',
+      acceptanceCriteria: ['fail closed'],
+      agentId: 'codex',
+      sessionId: 'sess-orig'
+    });
+
+    // Simulate missing task_leases row on a claimed task (no legacy baseline, no journal).
+    const coordDb = new Database(path.join(ws, '.hypersabmemory', 'tasks-coordinator.sqlite'));
+    coordDb.prepare('DELETE FROM task_leases WHERE task_id = ?').run(created.task.id);
+    coordDb.close();
+
+    const reopened = new TaskLedger(ws);
+    const missingBinding = reopened.inspectLeaseBinding(created.task.id);
+    expect(missingBinding.bindingMode).toBe('uncertain');
+    expect(missingBinding.mismatchesLedger).toBe(true);
+    expect(() =>
+      reopened.checkpoint({
+        taskId: created.task.id,
+        agentId: 'codex',
+        expectedRevision: created.task.revision,
+        leaseGeneration: created.task.leaseGeneration,
+        summary: 'must-not-downgrade'
+      })
+    ).toThrow(/missing its coordinator lease binding|OWNERSHIP_CONFLICT/i);
+
+    // Simulate tampered tasks.json diverging from a prepared journal entry.
+    const jdb = new Database(path.join(ws, '.hypersabmemory', 'tasks-journal.sqlite'));
+    jdb.exec(
+      'CREATE TABLE IF NOT EXISTS task_journal (' +
+      '  tx_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, op_type TEXT NOT NULL,' +
+      "  status TEXT NOT NULL CHECK (status IN ('prepared'))," +
+      '  prev_ledger_sha256 TEXT, next_ledger_sha256 TEXT NOT NULL,' +
+      '  expected_revision INTEGER NOT NULL, expected_lease_generation INTEGER NOT NULL,' +
+      "  lease_op TEXT NOT NULL CHECK (lease_op IN ('none', 'upsert', 'delete'))," +
+      '  lease_row_json TEXT, created_at TEXT NOT NULL' +
+      ');'
+    );
+    jdb.prepare(
+      'INSERT INTO task_journal (tx_id, task_id, op_type, status, prev_ledger_sha256, next_ledger_sha256, expected_revision, expected_lease_generation, lease_op, lease_row_json, created_at) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run('tx_diverged', created.task.id, 'acquire', 'prepared', '0'.repeat(64), '1'.repeat(64), 2, 1, 'none', null, new Date().toISOString());
+    jdb.close();
+
+    const rawBefore = fs.readFileSync(path.join(ws, '.hypersabmemory', 'tasks.json'), 'utf8');
+    const divergedBinding = reopened.inspectLeaseBinding(created.task.id);
+    expect(divergedBinding).toMatchObject({
+      bindingMode: 'uncertain',
+      mismatchesLedger: true,
+      pendingRecovery: true
+    });
+    expect(() => reopened.get(created.task.id)).toThrow(/TASK_COMMIT_UNCERTAIN|does not match/i);
+    expect(fs.readFileSync(path.join(ws, '.hypersabmemory', 'tasks.json'), 'utf8')).toBe(rawBefore);
   });
 });
 

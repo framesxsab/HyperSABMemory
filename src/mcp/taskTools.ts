@@ -542,7 +542,9 @@ function taskAnswerBundle(
     );
     const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
-      .filter(item => item.relevant && projection.allowsStatement(item.statement))
+      .filter(item => item.relevant)
+      .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
+      .filter(item => Boolean(item.statement))
       .sort((a, b) => b.relevanceScore - a.relevanceScore);
     const toBudgetShape = (item: BriefCollectedMemory) => ({
       id: item.id,
@@ -734,8 +736,10 @@ function taskAnswerBundle(
       }
     }
     const briefMemories = selectedCandidateMeta.map(item => {
-      const safeGuidance = item.guidance && projection.allowsStatement(item.guidance) ? item.guidance : undefined;
-      const safeRationale = item.rationale && projection.allowsStatement(item.rationale) ? item.rationale : undefined;
+      const safeGuidanceRaw = item.guidance ? projection.filterStatementLines(item.guidance) : '';
+      const safeGuidance = safeGuidanceRaw || undefined;
+      const safeRationaleRaw = item.rationale ? projection.filterStatementLines(item.rationale) : '';
+      const safeRationale = safeRationaleRaw || undefined;
       const unnamedRefs = item.matchedSources.filter(
         ref =>
           !item.statement.includes(ref) &&
@@ -821,7 +825,9 @@ function taskAnswerBundle(
   }
 
   // Exact Development R10 compact and full path.
-  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources).filter(item => projection.allowsStatement(item.statement));
+  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources)
+    .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
+    .filter(item => Boolean(item.statement));
   const selectedMemories: typeof validMemories = [];
   for (const item of validMemories) {
     if (
@@ -1127,11 +1133,14 @@ export function listActiveTasks(ledger: TaskLedger): Record<string, unknown> {
     total: tasks.length,
     limit: 50,
     truncated: tasks.length > 50,
-    tasks: tasks.slice(0, 50).map((task) => ({
-      ...taskMetadata(task),
-      goal: task.goal,
-      nextAction: task.nextAction
-    }))
+    tasks: tasks.slice(0, 50).map((task) => {
+      const projected = projectTask(task).active;
+      return {
+        ...taskMetadata(task),
+        goal: task.goal,
+        nextAction: projected.nextAction
+      };
+    })
   };
 }
 
@@ -1345,13 +1354,22 @@ export function executeTaskTool(
       const projection = projectTask(ledger.get(taskId));
       const task = projection.active;
       const sanitizeMemoryRecord = (record: MemoryRecord): MemoryRecord | null => {
-        if (!projection.allowsStatement(record.content)) return null;
-        const dropIntent = record.intent !== undefined && !projection.allowsStatement(record.intent);
-        const dropGuidance = record.errorsAndFixes !== undefined && !projection.allowsStatement(record.errorsAndFixes);
-        if (!dropIntent && !dropGuidance) return record;
-        const cleaned = { ...record };
-        if (dropIntent) delete cleaned.intent;
-        if (dropGuidance) delete cleaned.errorsAndFixes;
+        const filteredContent = projection.filterStatementLines(record.content);
+        if (!filteredContent) return null;
+        const filteredIntent = record.intent !== undefined ? projection.filterStatementLines(record.intent) : undefined;
+        const filteredGuidance = record.errorsAndFixes !== undefined ? projection.filterStatementLines(record.errorsAndFixes) : undefined;
+        if (filteredContent === record.content && filteredIntent === record.intent && filteredGuidance === record.errorsAndFixes) {
+          return record;
+        }
+        const cleaned: MemoryRecord = { ...record, content: filteredContent };
+        if (record.intent !== undefined) {
+          if (filteredIntent) cleaned.intent = filteredIntent;
+          else delete cleaned.intent;
+        }
+        if (record.errorsAndFixes !== undefined) {
+          if (filteredGuidance) cleaned.errorsAndFixes = filteredGuidance;
+          else delete cleaned.errorsAndFixes;
+        }
         return cleaned;
       };
       const filterMemoryRecords = (items: MemoryRecord[]) =>
@@ -1562,6 +1580,7 @@ export function executeTaskTool(
       const postContext = restoreTaskContext(workspaceDir, updated);
       const memory = new TemporalMemoryEngine(workspaceDir);
       const shortId = updated.id.replace(/^task_/, '').slice(0, 8);
+      const projectedUpdated = projectTask(updated).active;
       const capturedAt = new Date().toISOString();
       try {
         if (rememberDecisions === true && decisions?.length) {
@@ -1576,7 +1595,7 @@ export function executeTaskTool(
                 intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
                 ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
                 ...(evidence.length > 0 ? { evidence } : {}),
-                ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+                ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
               }
             );
             rememberedDecisions.push(cleaned);
@@ -1618,7 +1637,7 @@ export function executeTaskTool(
             ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
             ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
             ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
-            ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+            ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
           });
           rememberedItems.push({
             id: saved.id,

@@ -273,7 +273,10 @@ export function adaptiveTaskContext(
   }
   const terms = new Set(tokenizeSearchQuery([task.goal, task.nextAction, focus].join(' ')));
   const overlap = (value: string) => new Set(tokenizeSearchText(value).filter(term => terms.has(term))).size;
-  const lesson = memories(current).filter(item => projection.allowsStatement(item.statement)).filter(item => item.category === 'decision' || item.category === 'bug')
+  const lesson = memories(current)
+    .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
+    .filter(item => Boolean(item.statement))
+    .filter(item => item.category === 'decision' || item.category === 'bug')
     .sort((a, b) => overlap(b.statement) - overlap(a.statement))[0];
   if (lesson) {
     const relatedMemory = { ...lesson, reason: 'active_memory_linked_to_current_task_source', freshness: 'statement_unverified' };

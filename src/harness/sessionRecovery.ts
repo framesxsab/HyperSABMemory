@@ -686,7 +686,7 @@ function summarizeCandidate(workspaceDir: string, task: TaskRecord): CandidateTa
   }
   const safeNext = staleSources.length > 0
     ? `Re-read changed file(s): ${staleSources.slice(0, 3).join(', ')}`
-    : (projection.allowsStatement(task.nextAction) ? redactSessionText(task.nextAction) : '');
+    : redactSessionText(projection.active.nextAction);
   return {
     id: task.id,
     shortId: shortIdOf(task.id),
@@ -879,26 +879,31 @@ export function captureSessionRecovery(
         .map((e) => e.path)
     )];
 
-    const allowText = (val: string): boolean => projection.allowsDecision(val) && projection.allowsStatement(val);
+    const filterTextList = (values: string[]): string[] =>
+      values
+        .filter((val) => projection.allowsDecision(val))
+        .map((val) => projection.filterStatementLines(val))
+        .filter((val) => Boolean(val.trim()));
 
     // Authoritative projected task fields ALWAYS win; snapshot only supplements when revision matches/exceeds.
-    const snapDecisions = snapMatchesRevision ? (taskSnap?.decisions ?? []).filter(allowText) : [];
-    const snapCompleted = snapMatchesRevision ? (taskSnap?.completedWork ?? []).filter(allowText) : [];
-    const snapBlockers = snapMatchesRevision ? (taskSnap?.blockers ?? []).filter(allowText) : [];
-    const snapChecks = snapMatchesRevision ? (taskSnap?.verificationResults ?? []).filter(allowText) : [];
-    const snapAttempts = snapMatchesRevision ? (taskSnap?.attemptedSolutions ?? []).filter(allowText) : [];
+    const snapDecisions = snapMatchesRevision ? filterTextList(taskSnap?.decisions ?? []) : [];
+    const snapCompleted = snapMatchesRevision ? filterTextList(taskSnap?.completedWork ?? []) : [];
+    const snapBlockers = snapMatchesRevision ? filterTextList(taskSnap?.blockers ?? []) : [];
+    const snapChecks = snapMatchesRevision ? filterTextList(taskSnap?.verificationResults ?? []) : [];
+    const snapAttempts = snapMatchesRevision ? filterTextList(taskSnap?.attemptedSolutions ?? []) : [];
 
-    const decisions = mergeUniqueBounded(view.decisions.filter(allowText), snapDecisions, MAX_LIST_ITEMS);
-    const completedWork = mergeUniqueBounded(selectedTask.completedWork.filter(allowText), snapCompleted, MAX_LIST_ITEMS);
-    const blockers = mergeUniqueBounded(selectedTask.blockers.filter(allowText), snapBlockers, MAX_LIST_ITEMS);
-    const openIssues = selectedTask.openIssues.filter(allowText).map((v) => redactSessionText(v)).filter(Boolean);
-    const verificationResults = mergeUniqueBounded(selectedTask.checks.filter(allowText), snapChecks, MAX_LIST_ITEMS);
+    const decisions = mergeUniqueBounded(filterTextList(view.decisions), snapDecisions, MAX_LIST_ITEMS);
+    const completedWork = mergeUniqueBounded(filterTextList(selectedTask.completedWork), snapCompleted, MAX_LIST_ITEMS);
+    const blockers = mergeUniqueBounded(filterTextList(selectedTask.blockers), snapBlockers, MAX_LIST_ITEMS);
+    const openIssues = filterTextList(selectedTask.openIssues).map((v) => redactSessionText(v)).filter(Boolean);
+    const verificationResults = mergeUniqueBounded(filterTextList(selectedTask.checks), snapChecks, MAX_LIST_ITEMS);
     const attemptedSolutions = mergeUniqueBounded(
       taskCtx
-        ? taskCtx.quarantines
-            .filter((q) => !q.targetFiles || q.targetFiles.every((f) => projection.eligible(f)))
-            .map((q) => `[${q.status}] ${q.hypothesis} — ${q.reason}`)
-            .filter(allowText)
+        ? filterTextList(
+            taskCtx.quarantines
+              .filter((q) => !q.targetFiles || q.targetFiles.every((f) => projection.eligible(f)))
+              .map((q) => `[${q.status}] ${q.hypothesis} — ${q.reason}`)
+          )
         : [],
       snapAttempts,
       MAX_LIST_ITEMS
@@ -915,12 +920,11 @@ export function captureSessionRecovery(
     // Single next-action slot + strict drift suppression (NEVER leak obsolete snapshot instructions!).
     let staleNextActionSuppressed = false;
     const nextActions: string[] = [];
-    const rawAuthoritativeNext = selectedTask.nextAction?.trim() && allowText(selectedTask.nextAction)
-      ? redactSessionText(selectedTask.nextAction)
+    const rawAuthoritativeNext = projection.active.nextAction.trim()
+      ? redactSessionText(projection.active.nextAction)
       : undefined;
-    const rawSnapNext = snapMatchesRevision && taskSnap?.nextAction && allowText(taskSnap.nextAction)
-      ? redactSessionText(taskSnap.nextAction)
-      : undefined;
+    const projectedSnapNext = snapMatchesRevision ? projection.projectNextAction(taskSnap?.nextAction) : '';
+    const rawSnapNext = projectedSnapNext.trim() ? redactSessionText(projectedSnapNext) : undefined;
 
     if (staleSources.length > 0) {
       if (rawAuthoritativeNext || rawSnapNext) staleNextActionSuppressed = true;

@@ -439,7 +439,7 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
     decisions: projectedStart.decisions,
     blockers: task.blockers,
     replaceLists: true,
-    nextAction: task.nextAction,
+    nextAction: projectedStart.nextAction,
     lastEvent: { kind: 'task_start', actor: agentId, outcome: task.state, at: task.updatedAt }
   });
 
@@ -634,10 +634,10 @@ export function checkpointTask(
     : null;
   const binding = ledger.inspectLeaseBinding(current.id);
 
-  if (binding.bindingMode === 'session' && binding.mismatchesLedger) {
+  if (binding.bindingMode === 'uncertain' || (binding.bindingMode === 'session' && binding.mismatchesLedger) || binding.mismatchesLedger) {
     throw new TaskWorkflowError(
       'OWNERSHIP_CONFLICT',
-      'Task lease coordinator state does not match tasks.json; inspect the task and reacquire after expiry or clean release.',
+      binding.reason ?? 'Task lease coordinator state does not match tasks.json; inspect the task and reacquire after expiry or clean release.',
       { taskId: current.id, shortId, currentRevision: current.revision }
     );
   }
@@ -881,7 +881,7 @@ export function checkpointTask(
     verificationResults: updated.checks,
     // Quarantines are authoritatively read from taskCtx.quarantines (avoid duplicating or hiding older ones).
     replaceLists: true,
-    nextAction: updated.nextAction,
+    nextAction: projectedUpdated.nextAction,
     lastEvent: { kind: 'task_checkpoint', actor: agentId, outcome: updated.state, at: updated.updatedAt }
   });
 
@@ -906,7 +906,7 @@ export function checkpointTask(
               intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
               ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
               ...(evidence.length > 0 ? { evidence } : {}),
-              ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+              ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
             }
           );
           rememberedDecisions.push(cleaned);
@@ -948,7 +948,7 @@ export function checkpointTask(
           ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
           ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
           ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
-          ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+          ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
         });
         rememberedItems.push({
           id: saved.id,
@@ -1005,6 +1005,14 @@ export function resumeTask(workspaceDir: string, selector?: string, input: Resum
   const binding = ledger.inspectLeaseBinding(current.id);
   const preContext = restoreTaskContext(workspaceDir, current);
   const sameOwnerActive = current.owner === agentId && preContext.lease.status === 'active';
+
+  if (binding.bindingMode === 'uncertain' || binding.mismatchesLedger) {
+    throw new TaskWorkflowError(
+      'OWNERSHIP_CONFLICT',
+      binding.reason ?? 'Task lease coordinator state does not match tasks.json; inspect the task before resuming.',
+      { taskId: current.id, shortId: shortTaskId(current.id), currentRevision: current.revision }
+    );
+  }
 
   // Renew ONLY when the caller actually holds the active session credential (never adopt by agentId alone).
   let shouldRenew = false;
@@ -1143,6 +1151,14 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
   let effectiveSessionId: string | undefined;
   let effectiveLeaseToken: string | undefined;
 
+  if (binding.bindingMode === 'uncertain' || binding.mismatchesLedger) {
+    throw new TaskWorkflowError(
+      'OWNERSHIP_CONFLICT',
+      binding.reason ?? 'Task lease coordinator state does not match tasks.json; inspect the task before releasing.',
+      { taskId: current.id, shortId, currentRevision: current.revision }
+    );
+  }
+
   if (binding.bindingMode === 'session') {
     if (binding.mismatchesLedger) {
       throw new TaskWorkflowError(
@@ -1229,7 +1245,7 @@ export function releaseTask(workspaceDir: string, selector?: string, input: Rele
     blockers: released.blockers,
     verificationResults: released.checks,
     replaceLists: true,
-    nextAction: released.nextAction,
+    nextAction: projectedReleased.nextAction,
     lastEvent: { kind: 'task_release', actor: agentId, outcome: released.state, at: released.updatedAt }
   });
 

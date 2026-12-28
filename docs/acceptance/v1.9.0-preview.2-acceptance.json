@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.9.0-preview.2",
+  "evaluatedAt": "2026-12-28T05:43:00.000Z",
+  "status": "bootstrap_local_only",
+  "hostedCiStatus": "pending_push",
+  "qualifiedArtifactRunId": null,
+  "ciRunUrl": null,
+  "candidateCommit": null,
+  "tarballFilename": "hypersabmemory-1.9.0-preview.2.tgz",
+  "tarballSizeKb": 637.3,
+  "tarballUnpackedMb": 3.0,
+  "tarballFileCount": 274,
+  "tarballShasumSha1": "1b08188c2cf407864f37ce1b0711145dc516c836",
+  "tarballIntegrity": "sha512-44P5v83Ua3Tv7ryTH+njbywhkBIH/dA9eIYO9s+spFRtffMXYjtYr+MBJKfHtJS+gbn0x/xwcx0xE3Basy62pw==",
+  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "srcFileCount": 73,
+  "srcTreeSha256": "598a5191a869e123551e16461a07ea29661070d8751c70c8c9e699a8fa7f3985",
+  "previewVerification": {
+    "localPreQualification": {
+      "passed": true,
+      "fullSuiteSinglePass": "85/86 files, 773/774 tests passed (1 continuation-fragment failure in tests/relay.test.ts:459 fixed in taskProjection.ts; targeted re-run passed 43/43 across tests/relay.test.ts and tests/coordinationIntegrity.test.ts)",
+      "crashConsistency": "13/13 real child-process SIGKILL & divergence tests passed across acquire/checkpoint/release × 4 persistence boundaries (after_prepare_before_tmp, after_tmp_before_rename, after_save_before_commit, after_commit_before_journal_clear) plus missing lease row and tampered journal fail-closed checks",
+      "memoryBench": "8/8 passed (0 stale/forgotten leaks)",
+      "retrievalBaseline": "passed: true (recallAt5: 1, MRR: 1, staleLeaks: 0, p50: 0.63 ms, p95: 1.22 ms, estimatedTokens: 276/1500)",
+      "packageSmoke": "passed: hypersabmemory@1.9.0-preview.2 (637.3 kB packed, 3.0 MB unpacked, 274 files, 0 relayProof entries, clean install + MCP handoff passed)",
+      "upgradeRegression": {
+        "passed": true,
+        "versions": [
+          "1.4.0",
+          "1.4.1",
+          "1.5.0-preview.1",
+          "1.8.0",
+          "1.9.0-preview.1"
+        ]
+      },
+      "reliabilityStress": "passed: true (2/2 iterations, 81/81 tests per iteration, 0 failures)",
+      "freshTerminalDemoVerification": "passed: true (setup --mcp-only, doctor 18 tools, recover git_only, Session 1 start/remember/checkpoint/release, negative hostile same-agent takeover rejected exit 1, Session 2 recover --claim + handoff + release, remove; zero plaintext lt_ tokens exposed)"
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0
+    },
+    "note": "Local bootstrap acceptance ledger prepared before any remote push, tag, or npm publication. Bind hosted CI workflow run ID, 40-char commit SHA, tarballSha256, and contentManifestSha256 from the authorized release workflow run prior to OIDC preview publication."
+  }
+}

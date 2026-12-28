@@ -104,7 +104,7 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
   const drifted = pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED');
-  lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(task.nextAction) || '(not recorded)'));
+  lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(view.nextAction) || '(not recorded)'));
   const base = lines.join('\n');
   if (!pins) return base;
   // Never evict required facts to make room for derived status or a partial hunk.
@@ -198,13 +198,20 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   const showDetails = typeof options !== 'object' || options.includeDiff !== false;
   const projection = projectTask(task);
   const view = projection.active;
-  const notes = [task.nextAction, task.summary, ...view.decisions, ...task.checks].join('\n');
+  const notes = [view.nextAction, task.summary, ...view.decisions, ...task.checks].join('\n');
   const cold = new Map<string, number>();
   const current = (s: TaskSourceContentInspection) => {
     if (!projection.eligible(s.path)) return;
     if (!s.isProtectedMemoryFile) cold.set(s.path, TokenCompressor.estimateTokens(s.safeText ?? ''));
     const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2);
-    if (anchor) anchors.set(s.path, anchor.excerpt && !projection.allowsStatement(anchor.excerpt) ? { line: anchor.line } : anchor);
+    if (anchor) {
+      if (anchor.excerpt) {
+        const filteredExcerpt = projection.filterStatementLines(anchor.excerpt);
+        anchors.set(s.path, filteredExcerpt ? { line: anchor.line, excerpt: filteredExcerpt } : { line: anchor.line });
+      } else {
+        anchors.set(s.path, anchor);
+      }
+    }
     onContent?.(s);
   };
   const historicalLinks = new Map<string, string>();
@@ -259,8 +266,9 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
         if (verifyQuotedTextClaim({ ...ref, status: 'current', content: lines.join('\n') }, excerpt).status !== 'supported') continue;
         const rationaleLine = lines[index + 1];
         const rationaleMatch = rationaleLine?.length <= 320 && !rationaleLine.includes('<!--') && !rationaleLine.includes('-->') ? rationaleLine.match(/^Rationale: (\S(?:.*\S)?)$/) : null;
-        const rationale = rationaleMatch && projection.allowsStatement(rationaleMatch[1]) ? rationaleMatch : null;
-        decisionEvidence.push({ decision, sourcePath: ref.path, sha256: ref.sha256, line: index + 1, excerpt, ...(rationale ? { rationale: { text: rationale[1], line: index + 2, excerpt: rationaleLine } } : {}) });
+        const filteredRationale = rationaleMatch ? projection.filterStatementLines(rationaleMatch[1]) : '';
+        const rationale = rationaleMatch && filteredRationale ? filteredRationale : null;
+        decisionEvidence.push({ decision, sourcePath: ref.path, sha256: ref.sha256, line: index + 1, excerpt, ...(rationale ? { rationale: { text: rationale, line: index + 2, excerpt: `Rationale: ${rationale}` } } : {}) });
       }
     }
     const checked = new Map<string, TaskSourceInspection>();

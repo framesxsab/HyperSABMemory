@@ -16,17 +16,26 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
-## What's new in 1.9.0-preview.1 (local preview candidate)
+## What's new in 1.9.0-preview.2 (local preview candidate)
 
-Focused on **intelligent session continuity** for switching coding agents, recovering interrupted sessions, and keeping context compact and relevant — fully local-first and offline-capable (no mandatory cloud/paid APIs).
+Hardens **session-bound lease ownership**, **supersession precision & mixed-statement preservation**, and **crash-consistent recoverable persistence** on top of `v1.9.0-preview.1` — fully local-first and offline-capable (no mandatory cloud/paid APIs).
 
-- **Start here**: [90-second demo](docs/DEMO_V190.md) | [5-minute external tester guide](docs/PREVIEW_TESTER_GUIDE.md) | [Release notes](docs/RELEASE_NOTES_v1.9.0-preview.1.md) | [Feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md)
+- **Start here**: [90-second demo](docs/DEMO_V190.md) | [5-minute external tester guide](docs/PREVIEW_TESTER_GUIDE.md) | [Release notes](docs/RELEASE_NOTES_v1.9.0-preview.2.md) | [Feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md)
 
+- **Session-bound lease ownership (zero plaintext tokens in repos)**:
+  - Set `HYPERSABMEMORY_SESSION_ID` once per terminal/session (or pass `--session <id>`). Each lease binds `agentId` + `sessionId` + a private 256-bit `leaseToken` stored under your OS user-private state root (`0o700`/`0o600`). Only its SHA-256 hash lives in `tasks-coordinator.sqlite`.
+  - Blocks same-`agentId` active takeovers (`CLAIM_CONFLICT`) and prevents silent adoption of newer `revision` / `leaseGeneration` across CLI, `recover --claim`, MCP, and `RelayLifecycleEngine`.
+- **Crash-consistent recoverable persistence (`tasks-journal.sqlite` + `tasks-coordinator.sqlite` + `tasks.json`)**:
+  - Writes a durable `synchronous = FULL` prepared journal intent before replacing `tasks.json`, holding the OS-kernel-enforced SQLite `BEGIN IMMEDIATE` writer lock across the entire mutation. Reopening after interruption deterministically rolls forward or rolls back, surfaces explicit `TASK_COMMIT_UNCERTAIN` / `bindingMode: "uncertain"` outcomes on divergence, and never silently downgrades interrupted session-bound claims to legacy leases.
+- **Retired next-action & mixed-statement supersession precision**:
+  - Centralizes projected `nextAction` handling inside `projectTask()` across all 5 MCP context modes (`standard`, `brief`, `compact`, `adaptive`, `surgical`), CLI, `recover`, `handoff`, hooks, and dashboard.
+  - Preserves independently meaningful neighboring statements within the same line (`Use old cache. Keep timeout at 5s.` → `Keep timeout at 5s.`) and across multiple lines, covering punctuation, exceptions, negations, and Unicode while keeping raw stores and source bytes untouched.
 - **One-command cross-agent recovery (`hypersabmemory recover`)**:
   ```bash
+  export HYPERSABMEMORY_SESSION_ID="codex-s2"                 # Or PowerShell: $env:HYPERSABMEMORY_SESSION_ID='codex-s2'
   hypersabmemory recover                                      # Concise status, warnings & next action
   hypersabmemory recover --format handoff --write HANDOFF.md  # Portable Markdown for non-MCP hosts
-  hypersabmemory recover --agent codex --claim                # Safe lease switch without remembering task ID
+  hypersabmemory recover --agent codex --claim                # Safe session-bound lease switch
   hypersabmemory recover --format json --explain              # Observed/inferred/unknown + retention policy
   ```
 - **Automatic secret-redacted session recovery (`.hypersabmemory/session_recovery.json`)**: Incrementally records bounded relative file paths, redacted task metadata, and lifecycle outcomes from `FileWatcherHook`, authenticated `RelayLifecycleEngine` transitions, and `taskWorkflow`. Distinguishes **observed**, **inferred**, and **unknown** fields honestly — never fabricates missing objectives or stores secrets/transcripts.
