@@ -3,10 +3,10 @@
   "profile": "HyperSABMemory Developer Preview",
   "releaseChannel": "preview",
   "targetVersion": "1.9.0-preview.2",
-  "evaluatedAt": "2026-12-28T07:40:35.000Z",
-  "qualifiedArtifactRunId": "52247169167",
-  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52247169167",
-  "candidateCommit": "a2e60dfc7dbb95c23c675af41b43300d6921fa6b",
+  "evaluatedAt": "2026-12-28T08:35:15.000Z",
+  "qualifiedArtifactRunId": "52255770859",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52255770859",
+  "candidateCommit": "1dfa903ad9d2a43e2f29035116cf367cdfebc966",
   "artifactId": "sha256:64b293e828fa2d8a5798fb0f915c16a46dd5a126801c3249a09284d4c7c9417c",
   "tarballSha256": "64b293e828fa2d8a5798fb0f915c16a46dd5a126801c3249a09284d4c7c9417c",
   "tarballIntegrity": "sha512-B7oHopAMGLJTrHQ1XXqemtUFSppNc4ca09uBW23+9/oJ/N5/PSzPe/8aWYI4XLXM1fQNaKdw/XpeStLOiDESFw==",
@@ -19,8 +19,8 @@
   "previewVerification": {
     "ciMatrix": {
       "passed": true,
-      "ciWorkflowRunId": "52247159833",
-      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52247159833",
+      "ciWorkflowRunId": "52254601703",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52254601703",
       "ciLanesPassed": 9,
       "ciLanesTotal": 9,
       "lanesPassed": 3,
@@ -30,7 +30,7 @@
         "macos-latest (node 24)",
         "windows-latest (node 24)"
       ],
-      "note": "Initial windows-latest node 22/24 lanes timed out at default 5s Vitest testTimeout on durable NTFS fsync tests; gh run rerun --failed passed 9/9 on commit a2e60dfc7dbb95c23c675af41b43300d6921fa6b."
+      "note": "Raised default Vitest testTimeout to 20s (e64a090) and bounds-and-orders timeout to 60s (1dfa903) for NTFS durable-fsync contention without changing src/ or weakening assertions/persistence; clean first-try 9/9 CI pass (52254601703) and 3/3 Release qualification (52255770859) on 1dfa903ad9d2a43e2f29035116cf367cdfebc966."
     },
     "qualifiedUbuntuGates": {
       "passed": true,
@@ -38,7 +38,7 @@
       "gatesTotal": 5,
       "fullSuite": "86/86 files, 773 passed | 1 skipped (774) on ubuntu-latest (node 24); 86/86 files, 774/774 passed locally on Windows (619f2c8)",
       "memoryBench": "8/8 tests (1/1 file passed)",
-      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.16 ms, p95 0.28 ms, estimatedTokens 276/1500",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.12 ms, p95 0.20 ms, estimatedTokens 276/1500",
       "packageSmoke": "hypersabmemory@1.9.0-preview.2 (636,936 bytes, 274 files, 0 relayProof entries)"
     },
     "upgradeRegression": {
