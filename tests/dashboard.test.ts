@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
@@ -6,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vm from 'vm';
 import { DashboardServer } from '../src/server/dashboardServer.js';
+import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { appendPersistedTaskTrace, buildProofReceipt } from '../src/harness/relay.js';
@@ -634,4 +636,88 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('supports bounded /api/memories pagination, filtering, superseded state, forgotten exclusion, and /api/diff guards', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-memories-diff-'));
+    try {
+      const mem = new TemporalMemoryEngine(dir);
+      for (let i = 0; i < 26; i += 1) {
+        mem.remember('general', `Fact number ${i}`, [], { artifacts: [`src/file-${i}.ts`] });
+      }
+      const oldDecision = mem.remember('decision', 'Legacy cache strategy token=secret_value_should_redact', [], { artifacts: ['src/cache.ts'] });
+      mem.remember('decision', 'Use validated cache receipts', [], { supersedesIds: [oldDecision.id] });
+      const forgotten = mem.remember('bug', 'Forgotten sensitive record', []);
+      mem.forget(forgotten.id);
+
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const v = 1;\n', 'utf8');
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+      execFileSync('git', ['add', 'src/app.ts'], { cwd: dir });
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Initial'], { cwd: dir });
+      const firstHash = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const v = 2;\n', 'utf8');
+      execFileSync('git', ['add', 'src/app.ts'], { cwd: dir });
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Second'], { cwd: dir });
+
+      const server = new DashboardServer(0, dir);
+      const port = await server.start();
+      try {
+        // Host and method guards on /api/memories and /api/diff
+        for (const reqPath of ['/api/memories', `/api/diff?hash=${firstHash}`]) {
+          const badHost = await new Promise<number>((resolve, reject) => {
+            const req = http.request(
+              { hostname: '127.0.0.1', port, path: reqPath, method: 'GET', headers: { host: 'evil.example' } },
+              (res) => { res.resume(); resolve(res.statusCode ?? 0); }
+            );
+            req.on('error', reject);
+            req.end();
+          });
+          expect(badHost).toBe(403);
+          const badMethod = await fetch(`http://127.0.0.1:${port}${reqPath}`, { method: 'DELETE' });
+          expect(badMethod.status).toBe(405);
+        }
+
+        // Pagination (24 per page) and forgotten exclusion
+        const page1 = await (await fetch(`http://127.0.0.1:${port}/api/memories?offset=0`)).json() as { total: number; records: Array<{ text: string; state: string }> };
+        const page2 = await (await fetch(`http://127.0.0.1:${port}/api/memories?offset=24`)).json() as { total: number; records: Array<{ text: string; state: string }> };
+        expect(page1.total).toBe(28);
+        expect(page1.records).toHaveLength(24);
+        expect(page2.records).toHaveLength(4);
+        expect([...page1.records, ...page2.records].some((r) => r.text.includes('Forgotten sensitive record'))).toBe(false);
+
+        // Superseded filtering + secret redaction
+        const superseded = await (await fetch(`http://127.0.0.1:${port}/api/memories?state=superseded`)).json() as { total: number; records: Array<{ text: string; state: string }> };
+        expect(superseded.total).toBe(1);
+        expect(superseded.records[0].state).toBe('superseded');
+        expect(superseded.records[0].text).not.toContain('secret_value_should_redact');
+
+        // Search + category filter
+        const filtered = await (await fetch(`http://127.0.0.1:${port}/api/memories?category=decision&q=receipts`)).json() as { total: number; records: Array<{ text: string }> };
+        expect(filtered.total).toBe(1);
+        expect(filtered.records[0].text).toContain('Use validated cache receipts');
+
+        // /api/diff valid vs invalid hash
+        const badDiff = await fetch(`http://127.0.0.1:${port}/api/diff?hash=not-a-hash`);
+        expect(badDiff.status).toBe(400);
+        const goodDiffRes = await fetch(`http://127.0.0.1:${port}/api/diff?hash=${encodeURIComponent(firstHash)}`);
+        expect(goodDiffRes.status).toBe(200);
+        const goodDiff = await goodDiffRes.json() as { stat?: string };
+        expect(goodDiff.stat ?? '').toContain('src/app.ts');
+
+        // /api/tasks pagination
+        for (let i = 0; i < 9; i += 1) {
+          startTask(dir, { goal: `Paginated task ${i}`, agent: 'tester', nextAction: `Step ${i}` });
+        }
+        const taskPage1 = await (await fetch(`http://127.0.0.1:${port}/api/tasks?offset=0`)).json() as { totalCount: number; tasks: unknown[] };
+        const taskPage2 = await (await fetch(`http://127.0.0.1:${port}/api/tasks?offset=8`)).json() as { totalCount: number; tasks: unknown[] };
+        expect(taskPage1.totalCount).toBe(9);
+        expect(taskPage1.tasks).toHaveLength(8);
+        expect(taskPage2.tasks).toHaveLength(1);
+      } finally {
+        server.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
