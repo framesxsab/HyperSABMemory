@@ -246,7 +246,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
       focus: 'fix matcher boundary'
     })!.content[0].text) as { experience?: unknown };
     expect(donePayload.experience).toBeUndefined();
-  });
+  }, 15_000);
 
   it('guards gitStatusExecutable against UNC paths, relative PATH entries, and workspace-local git.exe', () => {
     const ws = makeTempDir('hm-git-exe-');

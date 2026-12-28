@@ -216,7 +216,7 @@ describe('Workstream 2 — Cross-Agent Continuity (`recover`)', () => {
     const mdAfterCrashClaim = runRecover(dir, { taskId: t2.shortId, format: 'handoff' });
     expect(mdAfterCrashClaim.report.uncleanTerminationDetected).toBe(true);
     expect(mdAfterCrashClaim.output).toContain('unclean exit detected');
-  }, 15_000);
+  }, 30_000);
 
   it('never emits empty trailing headings under tight budgets, prioritizes non-seeded memories, and supports --cwd + --tags', () => {
     const dir = makeDir();

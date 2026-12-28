@@ -25,12 +25,26 @@ const [
 
 const expectedRevision = Number(expectedRevisionStr);
 const leaseGeneration = Number(leaseGenerationStr);
-const tasksTmp = path.join(workspaceDir, '.hypersabmemory', 'tasks.json.tmp');
-const tasksFile = path.join(workspaceDir, '.hypersabmemory', 'tasks.json');
+
+function canonical(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    try {
+      return path.join(fs.realpathSync.native(path.dirname(p)), path.basename(p));
+    } catch {
+      return path.resolve(p);
+    }
+  }
+}
+
+const realWorkspaceDir = canonical(workspaceDir);
+const tasksTmp = path.join(realWorkspaceDir, '.hypersabmemory', 'tasks.json.tmp');
+const tasksFile = path.join(realWorkspaceDir, '.hypersabmemory', 'tasks.json');
 
 function samePath(a, b) {
   if (typeof a !== 'string') return false;
-  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+  return canonical(a).toLowerCase() === canonical(b).toLowerCase();
 }
 
 function hardCrash() {
