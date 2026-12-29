@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-29
+
+### Documentation and release checks
+
+- Put dashboard screenshots, rollback safety, setup and task handoff examples in the package README.
+- Require a recorded README review and test the stable series, documentation links and dashboard image paths during releases.
+- No runtime changes since 1.9.0.
+
 ## [1.9.0] - 2026-12-29
 
 Promotes HyperSABMemory `1.9.0` to stable release (`latest` candidate) from the published `v1.9.0-preview.3` baseline (`fd8bc241f54a9457acc807f0cc98145f498ed525`) with post-preview.3 **recovery consistency and handoff attribution hardening** (`7bb9233`, `1f0ff0c`; `srcChangedFromPreview: true`). Combines every improvement delivered across `preview.1`, `preview.2`, and `preview.3` — fully local-first and offline-capable with zero telemetry, no mandatory watchers, and no paid APIs.
