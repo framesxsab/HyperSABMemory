@@ -10,9 +10,19 @@
   - Publish to `latest` only after passing Profile 2 Stable acceptance criteria and explicit owner sign-off.
 - **Pre-Release Verification Rule**: Before assigning any new target version, run `npm view hypersabmemory versions --json` and `git tag -l` to confirm availability.
 
+### Required README review before qualification
+
+For every preview and stable release, record the reviewer, candidate commit and outcome in the release PR or qualification record. Resolve discrepancies before packing. A recorded review with no README changes is valid.
+
+- [ ] Check the stable series, npm dist-tags, Node requirement and release links. Keep previews clearly separate. Put version history in the changelog and release notes.
+- [ ] In a disposable Git repository, try the documented commands with the candidate package. Verify setup side effects, supported clients, recovery, uninstall and the dashboard rollback warning.
+- [ ] Compare Overview, Tasks and Continuity with the running dashboard. Inspect GitHub and npm rendering, including public image URLs, alt text and sample data privacy. Check external links and anchors manually.
+- [ ] Match capability, privacy, benchmark and limitation claims to source and evidence. Distinguish fixture measurements from live agent results.
+- [ ] Run `npx vitest run tests/releasePreflight.test.ts -t "release README"`. This also runs through `npm test` in CI, release gates and prepublishOnly. It checks the stable series against the package (latest stable changelog entry during previews), inline local files, GitHub main blob links and the three dashboard image paths. It does not fetch URLs, parse arbitrary Markdown or judge visual or factual accuracy.
+
 ## 2. Fail-Closed Governance Contract
 
-1. **Profile-Scoped Release Gate**: `scripts/release-preflight.mjs` validates Option B Profile 1 acceptance ledgers (`docs/acceptance/v<version>-acceptance.json`) strictly for `-preview.N` versions bound by live `src/` tree SHA-256 checksums (supporting fail-closed `scoped_delta` verification where protected runtime subtrees match the evaluated baseline byte-for-byte and only approved CLI/setup paths differ), while keeping stable `X.Y.Z` versions fail-closed (`NO-GO`) under frozen `FROZEN_GATE_SPEC` until Profile 2 acceptance is approved and passed.
+1. **Profile-Scoped Release Gate**: `scripts/release-preflight.mjs` routes previews and stable releases to their respective acceptance checks using `docs/acceptance/v<version>-acceptance.json`. Stable releases require their own evidence and source verification.
 2. **Threshold Anti-Relaxation Rule**: Safety gates (`0` unsupported assertions, `0` forgotten/stale leaks, `0` workspace escapes, `0` false test links, atomic rename integrity) are permanent and immutable. Acceptance thresholds cannot be lowered after observing evaluation scores.
 3. **Permanent Corpus Separation**: Any repository cohort used during acceptance evaluation (`ni`, `commander`, `p-queue`, `ufo`, `nanostores`, `neverthrow`, `picomatch`, `marked`, `headers-polyfill`, `js-yaml`, `fast-json-stringify`, `rou3`, `tinybench`, `path-to-regexp`, `uuid`) cannot be tuned against and re-submitted as "unseen"; future acceptance cycles require freshly pinned unseen cohorts.
 
@@ -20,11 +30,11 @@
 
 | Stage | Mechanism / Owner | Checks Executed | Fail-Closed Guard |
 |---|---|---|---|
-| **1. Preflight & Parity** | `.github/workflows/release.yml` (`gates` job) | `npm ci`, pristine checkout, tag == `package.json` version, `package-lock.json` parity, `CHANGELOG.md` top heading | Fails before build/test on mismatch |
-| **2. Cross-Platform Build & Regression** | Shared 3x1 matrix (`ubuntu`, `windows`, `macos` × Node `24`) | `npx tsc --noEmit`, `npm test`, `npm run eval`, `npm run eval:baseline` | `fail-fast: false`; any lane failure blocks release |
-| **3. Package Content & Candidate Bind** | `npm run package:smoke` + `npm run release:candidate -- prepare` | `npm pack --ignore-scripts`, SHA-256/SHA-512 tarball binding, `package:smoke` on candidate tarball | Fails if offline install, CLI entry check, or stdio MCP fails |
-| **4. Profile-Scoped Release Gate** | `npm run release:preflight` + `release:candidate` | Preview (`-preview.N`) validates Profile 1 ledger + `src/` tree (or fail-closed `scoped_delta`); Stable validates frozen Profile 0 gates | Fails closed if ledger missing, malformed, tampered, or threshold unmet |
-| **5. Authorized OIDC Publication** | `.github/workflows/release.yml` (`publish` job, `environment: npm-preview`) | `id-token: write`, Node `>= 22.14`, npm `>= 11.5.1`, zero `NODE_AUTH_TOKEN`/`NPM_TOKEN`, `npm publish --tag preview` | Runs ONLY on authorized tag push + owner approval |
+| **1. Checkout and tag** | `gates` job | Pristine checkout, `npm ci`, tag matches package version on tag runs | Mismatches block the build |
+| **2. Cross-Platform Build & Regression** | Shared 3x1 matrix (`ubuntu`, `windows`, `macos` × Node `24`) | `npx tsc --noEmit`, `npm test` (includes README checks), `npm run eval`, `npm run eval:baseline` | `fail-fast: false`; any lane failure blocks release |
+| **3. Package smoke and acceptance** | All three runners | `npm run package:smoke`, `npm run release:preflight` | Installation, MCP or acceptance failures block qualification |
+| **4. Canonical artifact** | Linux | Prepare the qualification tarball or verify the prebuilt candidate, smoke test and dry-run publication | Tag runs require the qualified artifact and cannot repack it |
+| **5. Authorized OIDC publication** | `publish-preview` / `npm-preview` or `publish-stable` / `npm-stable` | Verify toolchain, registry and candidate, then publish to `preview` or `latest` respectively | Requires the matching tag and protected environment approval |
 | **6. Post-Publish Integrity Verify** | `.github/workflows/release.yml` (`smoke-published` job) | Polls registry propagation, `release:candidate -- published`, byte `cmp` against candidate `.tgz`, `package:smoke` | Fails release workflow if registry bytes or `latest` diverge |
 
 ## 4. Product-Owner Authorization Boundaries

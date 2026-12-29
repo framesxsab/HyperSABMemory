@@ -26,6 +26,36 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+describe('release README', () => {
+  const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+
+  it('advertises the stable series even during preview development', () => {
+    const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const stable = version.includes('-')
+      ? fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8').match(/^## \[(\d+\.\d+\.\d+)\]/m)?.[1]
+      : version;
+    expect(stable).toBeDefined();
+    expect(readme.match(/\[Stable series ([^\]]+)\]/)?.[1]).toBe(stable.replace(/\.\d+$/, '.x'));
+  });
+
+  it('resolves inline repository links and embeds all three dashboard screenshots', () => {
+    const images = new Set<string>();
+    for (const [link, url] of readme.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)) {
+      const file = url.split(/[?#]/)[0]
+        .replace(/^https:\/\/github\.com\/framesxsab\/HyperSABMemory\/blob\/main\//, '')
+        .replace(/^https:\/\/raw\.githubusercontent\.com\/framesxsab\/HyperSABMemory\/[^/]+\//, '');
+      if (!file || /^[a-z]+:/i.test(file)) continue;
+      const target = path.resolve(repoRoot, decodeURIComponent(file));
+      expect(target.startsWith(repoRoot + path.sep), link).toBe(true);
+      expect(fs.statSync(target, { throwIfNoEntry: false })?.isFile(), link).toBe(true);
+      if (link.startsWith('![')) images.add(file);
+    }
+    for (const suffix of ['', '-tasks', '-continuity']) {
+      expect(images.has(`docs/dashboard${suffix}.png`), suffix || 'overview').toBe(true);
+    }
+  });
+});
+
 function makeReport(overrides: Record<string, unknown> = {}) {
   return {
     methodology: { staleSourceTested: true },
