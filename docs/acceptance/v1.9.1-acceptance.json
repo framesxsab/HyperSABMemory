@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.9.1",
+  "evaluatedAt": "2026-12-29T15:11:21.462Z",
+  "candidateCommit": "a56c86c1ab850872d5c6c52329f09916e0cdde85",
+  "artifactId": "sha256:6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86",
+  "tarballSha256": "6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86",
+  "tarballIntegrity": "sha512-89R6XsVWXJ8twLptJYNNntNWM5bcfPX5w1NH/YTpCUD+RG9TJdeblnsC7hyVYvLccVfKpwg9BAnx6t/WTiU3zg==",
+  "contentManifestSha256": "8897857faba6ed27e213746ed619c3bfe4ec11b74a555a52220ad108a93f8853",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "Local Windows x64, Node 22.14.0",
+  "srcFileCount": 77,
+  "srcTreeSha256": "fe81e6e1b8670e80b8f59a960174d0744c6e84e8fc7ff96dfe7df8520245795e",
+  "previewBaseline": {
+    "version": "1.9.0-preview.3",
+    "commit": "fd8bc241f54a9457acc807f0cc98145f498ed525",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true,
+    "changedSrcPathsFromPreview": [
+      "src/cli/handoffCommand.ts",
+      "src/cli/program.ts",
+      "src/cli/recoverCommand.ts",
+      "src/harness/sessionRecovery.ts",
+      "src/harness/taskContext.ts",
+      "src/harness/taskProjection.ts",
+      "src/mcp/taskTools.ts"
+    ]
+  },
+  "readmeReview": {
+    "reviewer": "Codex",
+    "commit": "a56c86c1ab850872d5c6c52329f09916e0cdde85",
+    "outcome": "README identical to reviewed PR #9. Setup, doctor, recovery and dashboard verified on installed 1.9.1. Pinned screenshots match local files, GitHub links resolved. npm webpage returned HTTP 403, rendered npm layout unverified."
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 87,
+      "filesTotal": 87,
+      "testsPassed": 787,
+      "testsTotal": 787,
+      "skipped": 0,
+      "sourceRun": "Local Windows x64, Node 22.14.0"
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 0.7324,
+      "latencyP95Ms": 1.3074,
+      "estimatedTokens": 276,
+      "staleLeaks": 0,
+      "recallAt5": 1,
+      "falsePositiveQueries": 1,
+      "precisionGateValid": false
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.4.0,1.4.1,1.5.0-preview.1,1.8.0,1.9.0-preview.1,1.9.0-preview.2,1.9.0-preview.3,1.9.0",
+      "candidateIntegrity": "sha512-89R6XsVWXJ8twLptJYNNntNWM5bcfPX5w1NH/YTpCUD+RG9TJdeblnsC7hyVYvLccVfKpwg9BAnx6t/WTiU3zg==",
+      "note": "Eight published versions tested against this Windows tarball."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "files": 64,
+      "source": "Local Windows x64, Node 22.14.0"
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Local Windows x64, Node 22.14.0 installed tarball 6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86 passed CLI version, setup, doctor, session fencing, cross-agent claim and JSON export, supersession, source drift, separate-process MCP (18 tools), seven dashboard endpoints HTTP 200, unchanged HEAD and clean exit."
+    },
+    "matchedBenchmark": {
+      "commit": "01d177d",
+      "pairs": 6,
+      "armsPassed": 18,
+      "armsTotal": 18,
+      "allPassed": true,
+      "note": "Historical evidence retained for unchanged runtime. No new live benchmarks for 1.9.1. Reused v1.8.0 Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). Zero new live AI or paid-API benchmarks were run for v1.9.0."
+    }
+  }
+}
