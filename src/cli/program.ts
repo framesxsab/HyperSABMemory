@@ -751,6 +751,24 @@ program
   });
 
 registerMemoryCommands(program);
+
+program.command('explain <route> [query]')
+  .description('Inspect a current query, memory, graph, idle, full, query_evidence, task_grounded_query, list, dashboard or handoff read')
+  .option('--expected <id>', 'Check an active memory ID')
+  .option('--task-id <id>', 'Task for task_grounded_query')
+  .option('--json', 'Print only diagnostic JSON')
+  .action(async (route, query, { json, ...options }) => {
+    const { inspectRequest } = await import('../harness/inspectRequest.js');
+    const report = await inspectRequest(process.cwd(), { route, query: query ?? '', ...options });
+    if (json) console.log(JSON.stringify(report));
+    else {
+      console.log(report.route, report.outcome, report.durationMs.toFixed(2) + ' ms');
+      for (const step of report.stages) console.log(step.stage, JSON.stringify(step, null, 2));
+      console.log('Result', JSON.stringify(report.delivered, null, 2));
+      if (report.truncated) console.log('Details truncated');
+    }
+    if (['INVALID_REQUEST','READ_FAILED'].includes(report.outcome)) process.exitCode = 1;
+  });
 registerTaskCommands(program);
 
 program.command('bench')

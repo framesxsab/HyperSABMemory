@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Temporal Persistent Memory Layer
  * Serves as the persistent reference memory engine, maintaining cross-session state,
@@ -505,9 +506,9 @@ export class TemporalMemoryEngine {
    * Searches persistent memory records by query (active facts only).
    */
   public query(searchTerm: string, limit: number = 25): MemoryRecord[] {
-    return this.store.search(searchTerm)
-      .filter((record) => (record.status ?? 'active') === 'active')
-      .slice(0, limit);
+    const matches = this.store.search(searchTerm).filter(record => (record.status ?? 'active') === 'active');
+    observe('substring', () => ({ candidates: matches.length, limit, excluded: Math.max(0, matches.length - limit) }));
+    return matches.slice(0, limit);
   }
 
   /**

@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Token Compressor Utility
  * Ensures context harness headers never exceed specified token ceilings.
@@ -172,6 +173,24 @@ export class TokenCompressor {
 
     const finalText = render();
     if (this.estimateTokens(finalText) <= budget) {
+      observe('sections', () => ({
+        original: this.estimateTokens(sections.map(s => [s.heading, ...(s.items.length ? s.items : [s.emptyLine]), s.footer]
+          .filter(Boolean).join('\n')).filter(Boolean).join(sep)),
+        budget, used: this.estimateTokens(finalText),
+        sections: sections.slice(0, 12).map((s, index) => {
+          const kept = selected.get(s.id)!;
+          const excluded = s.items.filter(Boolean).length - kept.length;
+          let next = 0;
+          return { index, role: ['title','focus','tasks','next','facts','checkpoints','identity','memory'].includes(s.id) ? s.id : 'other',
+            omitted: !kept.length && !!excluded, considered: s.items.length, kept: kept.length, excluded, clipped: 0, protected: !!s.protect,
+            warning: excluded && s.protect ? 'TOKEN_BUDGET: review full task before continuing' : undefined,
+            ordinals: s.items.flatMap((item, i) => {
+              if (item !== kept[next]) return [];
+              next++;
+              return [i];
+            }).slice(0, 24) };
+        })
+      }));
       return finalText;
     }
 
@@ -180,7 +199,10 @@ export class TokenCompressor {
       .filter((sec) => sec.protect)
       .flatMap((sec) => [sec.heading, ...sec.items, sec.footer].filter((v): v is string => Boolean(v)))
       .join('\n');
-    return this.compressText(fallbackText || finalText, budget);
+    const fallback = this.compressText(fallbackText || finalText, budget);
+    observe('structural overflow', () => ({ budget, used: this.estimateTokens(fallback), reason: 'TOKEN_BUDGET',
+      warning: 'Protected content may be incomplete. Read the full task.' }));
+    return fallback;
   }
 
   /**

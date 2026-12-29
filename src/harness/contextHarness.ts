@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Context State Harness Engine
  * Formats terminal/IDE context state headers into rich, compressed prompts for AI agents.
@@ -100,19 +101,25 @@ export class ContextHarness {
     // Priority-based assembly: shed optional read excerpt and diff detail before touching
     // protected objective, constraints, ghost paths, or state delimiters.
     const full = buildRaw(compactDiff, summarizedFocus, true, memorySection);
+    const finish = (text: string, mode: string) => {
+      observe('header', t => ({ mode, members: t.facts?.filter(f => text.includes(memorySection.slice(f.start, f.end))).map(f => f.member), budget: this.tokenCeiling, original: TokenCompressor.estimateTokens(full),
+        used: TokenCompressor.estimateTokens(text), droppedRead: !!summarizedFocus && mode !== 'full',
+        clippedMemory: !text.includes(memorySection), shortenedDiff: !text.includes(compactDiff), omittedStructure: mode === 'slimmed' || mode === 'minimal' }));
+      return text;
+    };
     if (TokenCompressor.estimateTokens(full) <= this.tokenCeiling) {
-      return full;
+      return finish(full, 'full');
     }
 
     const noRead = buildRaw(compactDiff, '', true, memorySection);
     if (TokenCompressor.estimateTokens(noRead) <= this.tokenCeiling) {
-      return noRead;
+      return finish(noRead, 'noRead');
     }
 
     const shortDiff = TokenCompressor.formatCompactDiff(state.recentDiff || '', 4);
     const trimmedDiff = buildRaw(shortDiff, '', true, memorySection);
     if (TokenCompressor.estimateTokens(trimmedDiff) <= this.tokenCeiling) {
-      return trimmedDiff;
+      return finish(trimmedDiff, 'trimmedDiff');
     }
 
     const compressedMemory = TokenCompressor.compressText(
@@ -126,11 +133,11 @@ export class ContextHarness {
       compressedMemory
     );
     if (TokenCompressor.estimateTokens(slimmed) <= this.tokenCeiling) {
-      return slimmed;
+      return finish(slimmed, 'slimmed');
     }
 
     // Ultra-tiny ceiling fallback: keep structural identity + ghost warning + hard ceiling.
-    return TokenCompressor.compressStructuredSections([
+    return finish(TokenCompressor.compressStructuredSections([
       {
         id: 'identity',
         protect: true,
@@ -153,6 +160,6 @@ export class ContextHarness {
         footer: '</STATE_FOCUS>',
         items: ['Rely on live Context Block; Memory.md is historical.']
       }
-    ], this.tokenCeiling);
+    ], this.tokenCeiling), 'minimal');
   }
 }

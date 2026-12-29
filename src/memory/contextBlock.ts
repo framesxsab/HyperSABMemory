@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Zep-style Context Block
  * Packs dated active facts into one string for the context harness token budget.
@@ -174,6 +175,17 @@ export function buildContextBlock(
       return true;
     });
 
+  const report = (prefix: string) => observe('facts', t => {
+    let offset = prefix.length + 1;
+    t.facts = [...selected].sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(0, 8).map(record => {
+      const start = offset;
+      offset += formatFactLine(record).length + 1;
+      return { member: t.member(record.id), start, end: offset - 1 };
+    });
+    return { budget, considered: records.length, unique: ranked.length,
+      deduplicated: records.filter(r => (r.status ?? 'active') === 'active').length - ranked.length,
+      excluded: ranked.length - selected.length, retained: t.facts.map(r => r.member) };
+  });
   const summary = projectSummary?.trim() || 'HyperSABMemory local-first harness';
   const header = `[CONTEXT BLOCK]\nSummary: ${summary}\nFacts:`;
 
@@ -204,6 +216,7 @@ export function buildContextBlock(
     }
     if (selected.length > 0) {
       selected.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      report(compactHeader);
       return `${compactHeader}\n${selected.map(formatFactLine).join('\n')}`;
     }
   }
@@ -215,6 +228,7 @@ export function buildContextBlock(
         .map(formatFactLine)
         .join('\n');
 
+  report(header);
   const raw = `${header}\n${facts}`;
   if (TokenCompressor.estimateTokens(raw) <= budget) {
     return raw;

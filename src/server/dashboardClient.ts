@@ -173,11 +173,37 @@ function continuity(){
 function historyView(){
  return panel('Recent Git checkpoints',(data.history||[]).map((h,i)=>'<details data-key="'+esc(h.hash)+'"><summary>'+icon('branch')+'<div><h3>'+esc(h.message)+'</h3><small>'+esc(h.date)+' · '+code(h.hash)+'</small></div></summary><div class="details"><div class="actions"><button data-diff="'+esc(h.hash)+'">Compare with HEAD</button><button class="danger" data-reset="'+esc(h.hash)+'">Roll back…</button></div><pre hidden></pre></div></details>').join('')||empty('No Git checkpoints available. Open a repository with commits to inspect its history.'));
 }
+function inspector(){
+ return '<section class="panel pad" id="inspector"><h2>Context inspector</h2><p>Run a current read. Only counts and local result numbers appear here.</p>'+
+ '<form id="inspect"><label>Read<select name="route">'+['dashboard','query','memory','graph','query_evidence','task_grounded_query','idle','full','list','handoff'].map(r=>'<option>'+r+'</option>').join('')+'</select></label>'+
+ '<label>Query<input name="query" maxlength="512" autocomplete="off"></label><label>Task ID<input name="taskId" maxlength="512" autocomplete="off"></label><label>Expected ID<input name="expected" maxlength="512" autocomplete="off"></label><button type="submit">Inspect</button></form>'+
+ '<div id="inspection" role="status">Choose a read and enter a query. Full and handoff need no query.</div></section>';
+}
+$('body').addEventListener('submit',async e=>{
+ if(e.target.id!=='inspect')return;
+ e.preventDefault();
+ const out=$('inspection'),btn=e.target.querySelector('button');
+ btn.disabled=true;out.textContent='Inspecting current workspace...';
+ try{
+  const body=Object.fromEntries(Array.from(new FormData(e.target)).filter(pair=>pair[1]));
+  const response=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json','x-hypersabmemory':'dashboard'},body:JSON.stringify(body)});
+  const r=await response.json();
+  if(!response.ok){out.textContent='Check the query and task ID for this read.';return}
+  if(r.outcome==='READ_FAILED'){out.textContent='Read unavailable. Check workspace health and task ID.';return}
+  const d=r.delivered;
+  out.innerHTML='<div class="between"><strong>'+esc(r.outcome)+'</strong><small>'+r.durationMs.toFixed(2)+' ms &middot; '+d.estimatedTokens+' estimated tokens</small></div><p>'+esc(d.next)+'</p>'+
+   r.stages.map(s=>'<details><summary>'+esc(s.stage)+' &middot; '+s.atMs.toFixed(2)+' ms'+(s.candidates!=null?' &middot; '+s.candidates+' candidates':'')+(s.reason?' &middot; '+esc(s.reason):'')+'</summary>'+
+   (s.rows?'<p>'+esc(s.precedence)+'</p><table><thead><tr><th>Rank</th><th>Member</th><th>Path hit</th><th>Raw</th><th>Adjusted</th></tr></thead><tbody>'+s.rows.map(row=>'<tr><td>'+row.rank+'</td><td>'+row.member+'</td><td>'+(row.exactPath?'Yes':'No')+'</td><td>'+row.raw.toFixed(3)+'</td><td>'+row.adjusted.toFixed(3)+'</td></tr>').join('')+'</tbody></table>':'')+
+   '<pre>'+esc(JSON.stringify(s,null,2))+'</pre></details>').join('')+
+   '<details><summary>Output membership</summary><pre>'+esc(JSON.stringify(d,null,2))+'</pre></details>'+(r.truncated?'<small>Details truncated</small>':'');
+ }catch{out.textContent='Inspector unavailable. Retry after checking the dashboard connection.'}
+ finally{btn.disabled=false}
+});
 function diagnostics(){
  const g=data.graph,s=data.swarm;
  const traces=data.traces?.traces||[];
  const picker=select('trace','Filter traces',[['','All recent tasks'],...traces.map(t=>[t.shortId,t.shortId])],traceId);
- return '<div class="stack">'+budget()+'<details class="panel" data-key="context"><summary>Context header</summary><div class="details"><pre>'+esc(data.context?.header||'Unavailable')+'</pre></div></details>'+
+ return '<div class="stack">'+inspector()+budget()+'<details class="panel" data-key="context"><summary>Context header</summary><div class="details"><pre>'+esc(data.context?.header||'Unavailable')+'</pre></div></details>'+
  panel('Task measurements',(data.tasks?.tasks||[]).map(t=>entry('Tasks',code(t.shortId)+'<p>'+t.estimatedTokens+' capsule tokens · '+plural(t.receipt.verifiedPins,'verified pin')+' · '+t.staleSourceCount+' changed</p><small>'+t.receipt.estimatedColdReadTokensAvoided+' estimated tokens avoided · '+t.receipt.recoveryMs+' ms recovery</small>')).join('')||empty('No task measurements.'))+
  '<section class="panel pad" id="relay-trace-timeline"><div class="between"><h2>Execution traces</h2>'+picker+'</div>'+renderTraceTimeline(data.traces,traceId)+'</section>'+
  panel('Structural graph',g?.nodes.length?'<div class="details">'+g.nodes.map(n=>'<p>'+code(n.name)+' · '+esc(n.type)+' '+esc((n.dependencies||[]).join(', '))+'</p>').join('')+'</div>':empty('No indexed graph available.'),g?'<small>'+g.nodes.length+' nodes · '+g.edges.length+' edges</small>':'')+
@@ -197,8 +223,10 @@ function render(){
  $('error').hidden=!errors.length;
  $('error').textContent=errors.length?'Unable to update '+errors.join(', ')+'. Use Refresh to retry.':'';
  $('branch').textContent=r?.observed?.git?.branch||'';
+ const existing=tab==='Diagnostics'&&$('inspector');
  area.innerHTML=({Overview:overview,Memories:memories,Tasks:tasks,Continuity:continuity,History:historyView,Diagnostics:diagnostics,Settings:settings})[tab]();
- for(const el of area.querySelectorAll('details')){
+ if(existing){$('inspector').replaceWith(existing);if(existing.contains(active))active.focus({preventScroll:true})}
+ for(const el of area.querySelectorAll('details[data-key]')){
   el.open=opened.has(el.dataset.key);
   if(focused===el.dataset.key)el.querySelector('summary').focus({preventScroll:true});
  }

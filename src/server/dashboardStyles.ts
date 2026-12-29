@@ -125,4 +125,10 @@ dialog p{margin:14px 0 22px}
 #error{padding:12px;border:1px solid currentColor;margin-bottom:14px}
 @media(max-width:600px){header .actions{flex-wrap:nowrap}#toggle{margin:0}#toggle:after{display:none}label.row{gap:3px}}
 
+#inspect{display:grid;grid-template-columns:1fr 1.4fr 1fr 1fr auto;align-items:end;gap:12px;margin:18px 0}
+#inspect label{min-width:0;font-size:13px;font-weight:550}
+#inspect input,#inspect select{display:block;width:100%;min-width:0;margin-top:6px;padding:8px;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:6px;height:38px}
+#inspect button{background:var(--accent);color:var(--paper);height:38px;padding:0 18px}
+#inspection{font-size:13px;color:var(--muted);overflow:auto}#inspection details{border-top:1px solid var(--line)}#inspection summary{padding:10px 0;cursor:pointer;color:var(--ink)}#inspection pre{max-height:220px;overflow:auto}#inspection table{width:100%;text-align:left;font-variant-numeric:tabular-nums}
+@media(max-width:900px){#inspect{grid-template-columns:1fr 1fr}#inspect button{grid-column:1/-1}}
 `;

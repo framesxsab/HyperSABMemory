@@ -488,7 +488,14 @@ export function parseMcpProfile(value: unknown, fallback: McpProfile = 'full'): 
 }
 
 export function getToolsForProfile(profile: McpProfile): McpToolSchema[] {
-  return profile === 'relay' ? RELAY_TOOL_SCHEMAS : ALL_MCP_TOOLS;
+  if (profile === 'relay') return RELAY_TOOL_SCHEMAS;
+  if (process.env.HYPERSABMEMORY_INSPECT !== '1') return ALL_MCP_TOOLS;
+  return [...ALL_MCP_TOOLS, {
+    name: 'hypersabmemory_inspect',
+    description: 'Inspect a current read. Routes: query, memory, graph, idle, full, query_evidence, task_grounded_query, list, dashboard, handoff.',
+    inputSchema: { type: 'object', properties: Object.fromEntries(['route','query','expected','taskId'].map(k => [k, { type: 'string', maxLength: 512 }])),
+      required: ['route'], additionalProperties: false }
+  }];
 }
 
 export function getProfileSchemaStats(profile: McpProfile): ProfileSchemaStats {

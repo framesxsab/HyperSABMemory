@@ -257,6 +257,25 @@ export class DashboardServer {
         }
 
         try {
+          if (url.pathname === '/api/inspect' && req.method === 'POST') {
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Content-Type', 'application/json');
+            try {
+              if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) throw new Error();
+              const chunks: Buffer[] = [];
+              let size = 0;
+              for await (const chunk of req) {
+                size += chunk.length;
+                if (size > 4096) throw new Error();
+                chunks.push(chunk);
+              }
+              const { inspectRequest } = await import('../harness/inspectRequest.js');
+              const report = await inspectRequest(this.workspaceDir, JSON.parse(Buffer.concat(chunks).toString()));
+              if (report.outcome === 'INVALID_REQUEST') res.statusCode = 400;
+              res.end(JSON.stringify(report));
+            } catch { res.statusCode = 400; res.end('{"outcome":"INVALID_REQUEST"}'); }
+            return;
+          }
           if (url.pathname === '/api/memories' || url.pathname === '/api/diff') {
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('Cache-Control', 'no-store');

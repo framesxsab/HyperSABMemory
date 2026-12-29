@@ -1,3 +1,4 @@
+import { requests } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Local Memory Store (Temporal Memory Base)
  * Fast, lightweight key-value & document memory storage for AI agent state persistence.
@@ -881,7 +882,7 @@ export class SqliteStore {
         parsed = JSON.parse(trimmed);
       } catch (err) {
         if (isFinalUnterminatedLine) {
-          console.warn(
+          if (!requests.getStore()) console.warn(
             `[HyperSABMemory :: SqliteStore] Ignoring incomplete trailing tombstone line in ${this.tombstonePath}.`
           );
           continue;
@@ -902,7 +903,7 @@ export class SqliteStore {
       }
       if (!isValidDurableTombstone(parsed)) {
         if (isFinalUnterminatedLine) {
-          console.warn(
+          if (!requests.getStore()) console.warn(
             `[HyperSABMemory :: SqliteStore] Ignoring invalid trailing tombstone entry in ${this.tombstonePath}.`
           );
           continue;
@@ -1323,7 +1324,7 @@ export class SqliteStore {
         tombstoneBuf,
         'recoverable_fallback'
       );
-      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
+      if (!requests.getStore()) console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
       return;
     }
 
@@ -1338,7 +1339,7 @@ export class SqliteStore {
         tombstoneBuf,
         'recoverable_fallback'
       );
-      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
+      if (!requests.getStore()) console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
       return;
     }
 
@@ -1378,7 +1379,7 @@ export class SqliteStore {
     this.lastStateClassification = 'uninitialized';
     this.cacheEpoch += 1;
     if (warnWhenMissing) {
-      console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
+      if (!requests.getStore()) console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
     }
   }
 
@@ -1439,7 +1440,7 @@ export class SqliteStore {
       this.invalidateCache();
     } catch (err) {
       this.failedTemporaryContents = payload;
-      console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
+      if (!requests.getStore()) console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
       throw err;
     }
   }
@@ -1465,7 +1466,7 @@ export class SqliteStore {
     try {
       fs.rmSync(`${this.storagePath}.bak`, { force: true });
     } catch (err) {
-      console.warn(
+      if (!requests.getStore()) console.warn(
         `[HyperSABMemory :: SqliteStore] Unable to remove stale backup "${this.storagePath}.bak": ${err instanceof Error ? err.message : String(err)}`
       );
     }
@@ -1475,7 +1476,7 @@ export class SqliteStore {
     try {
       fs.copyFileSync(this.storagePath, `${this.storagePath}.bak`);
     } catch (err) {
-      console.warn(
+      if (!requests.getStore()) console.warn(
         `[HyperSABMemory :: SqliteStore] Unable to refresh backup "${this.storagePath}.bak" (${err instanceof Error ? err.message : String(err)}); removing stale backup.`
       );
       this.removeStaleBackup();

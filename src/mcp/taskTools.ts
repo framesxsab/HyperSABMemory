@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 import { projectTask } from '../harness/taskProjection.js';
 import * as fs from 'node:fs';
 import { adaptiveTaskContext } from '../harness/adaptiveTaskContext.js';
@@ -1361,14 +1362,22 @@ export function executeTaskTool(
     }
     const taskId = stringArg(args, 'taskId', true)!;
     if (name === 'hypersabmemory_task_grounded_query') {
-      const projection = projectTask(ledger.get(taskId));
+      const original = ledger.get(taskId);
+      const projection = projectTask(original);
       const task = projection.active;
-      const filterMemoryRecords = (items: MemoryRecord[]) =>
-        items.map(projection.projectMemoryRecord).filter((item): item is MemoryRecord => item !== null);
+      const filterMemoryRecords = (items: MemoryRecord[]) => {
+        const kept = items.map(projection.projectMemoryRecord).filter((item): item is MemoryRecord => item !== null);
+        observe('active task records', () => ({ retained: kept.length, excluded: items.length - kept.length }));
+        return kept;
+      };
       const sources = [...task.sourceRefs, ...task.evidenceRefs];
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];
+      observe('task projection', () => ({ revision: task.revision, references: sources.length,
+        retiredStatements: original.supersededDecisions?.length ?? 0, conflicts: conflicts.length }));
       const crossFile = crossFileAnswer(workspaceDir, task, sources, query, conflicts);
+      observe('task strategy', () => ({ strategy: crossFile ? 'cross-file' : isExplicitGroundedQuery(query) ? 'explicit' : 'excerpts',
+        retiredPaths: original.supersededPaths?.length ?? 0, activeDecisions: task.decisions.length }));
       if (crossFile) return result(crossFile);
       if (isExplicitGroundedQuery(query)) {
         const snapshot = new TemporalMemoryEngine(workspaceDir).getActiveSnapshot();

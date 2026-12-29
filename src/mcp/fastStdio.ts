@@ -220,6 +220,12 @@ export async function startFastMcpStdio(
           return;
         }
 
+        if (name === 'hypersabmemory_inspect' && profile === 'full' && process.env.HYPERSABMEMORY_INSPECT === '1'
+          && args?.route === 'idle' && !fs.existsSync(path.join(workspaceDir, '.hypersabmemory'))) {
+          const { inspectRequest } = await import('../harness/inspectRequest.js');
+          writeResult(safeId, { content: [{ type: 'text', text: JSON.stringify(await inspectRequest(workspaceDir, args)) }] });
+          return;
+        }
         const backend = await getBackend();
         const res = await backend.dispatchToolCall(name, args);
         writeResult(safeId, res);

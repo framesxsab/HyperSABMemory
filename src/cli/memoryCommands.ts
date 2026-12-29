@@ -163,8 +163,8 @@ export function registerMemoryCommands(program: Command): void {
   program
     .command('list')
     .alias('recall')
-    .description('List active memories (ranked by hybrid BM25 search when --query is given)')
-    .option('-q, --query <query>', 'Rank by this search term instead of listing all')
+    .description('List active memories (literal substring with --query)')
+    .option('-q, --query <query>', 'Match content, category or tags')
     .option('-l, --limit <count>', 'Max results', '10')
     .action((options: { query?: string; limit: string }) => {
       try {

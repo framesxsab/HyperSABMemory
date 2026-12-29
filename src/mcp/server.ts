@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Model Context Protocol (MCP) Server
  * Exposes the HyperSABMemory context harness and temporal memory tools to AI coding agents via MCP standard.
@@ -129,6 +130,7 @@ export function selectQueryRecords(
   limit: number,
   source: QuerySource
 ): MemoryRecord[] {
+  observe('route', () => ({ strategy: source, limit }));
   if (source === 'graph') {
     return mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   }
@@ -137,6 +139,7 @@ export function selectQueryRecords(
   if (source === 'memory') return memoryLeg;
 
   const remaining = Math.max(0, limit - memoryLeg.length);
+  observe('memory first', () => ({ remaining, graphSkipped: remaining === 0 }));
   if (remaining === 0) return memoryLeg;
   const graphLeg = mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   return [...memoryLeg, ...graphLeg.slice(0, remaining)];
@@ -312,6 +315,11 @@ export class HyperSABMemoryMcpServer {
         };
       }
       try {
+        if (name === 'hypersabmemory_inspect' && process.env.HYPERSABMEMORY_INSPECT === '1') {
+          const { inspectRequest } = await import('../harness/inspectRequest.js');
+          const report = await inspectRequest(this.workspaceDir, args, this);
+          return { content: [{ type: 'text', text: JSON.stringify(report) }] };
+        }
         const taskResult = executeTaskTool(this.workspaceDir, this.tasks, name, args);
         if (taskResult) {
           if (
@@ -426,6 +434,9 @@ export class HyperSABMemoryMcpServer {
             const phrase = query.toLowerCase();
             const matches = specific ? records.filter(record => record.content.toLowerCase().includes(phrase)) : [];
             const text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            observe('idle', t => ({ matches: matches.length, reason: !specific ? 'QUERY_TOO_BROAD' :
+              matches.length > 1 ? 'AMBIGUOUS_IDLE_MATCH' : !matches.length ? 'NO_LEXICAL_MATCH' : !text ? 'CONTENT_LIMIT' : 'SELECTED',
+              member: text ? t.member(matches[0].id) : undefined }));
             return { content: [{ type: 'text', text }] };
           }
 
@@ -441,6 +452,7 @@ export class HyperSABMemoryMcpServer {
 
           const snapshot = await this.autoCommit.getSnapshot();
           const memSnapshot = this.memory.getContextSnapshot();
+          observe('full', () => ({ strategy: 'workspace header' }));
           const header = this.harness.generateHeader({
             workspaceName: path.basename(this.workspaceDir),
             activeFile: activeFile || undefined,
@@ -496,6 +508,9 @@ export class HyperSABMemoryMcpServer {
           const inspectEvidence = createTaskSourceContentInspector(this.workspaceDir, undefined, sharedParentRealCache);
           const records = ranked.slice(0, limit).map(({ record, score }) => {
             const assessment = evaluateMemoryEvidence(this.workspaceDir, record, inspectEvidence);
+            observe('saved reference', t => ({ member: t.member(record.id), state: assessment.evidenceState,
+              references: assessment.evidenceSources?.slice(0, 8).map(s => s.status),
+              replacements: record.supersedesIds?.length ?? (record.supersedes ? 1 : 0) }));
             const recordArtifacts = [
               ...new Set([
                 ...(record.artifacts ?? []),
