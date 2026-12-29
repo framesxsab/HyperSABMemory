@@ -4,10 +4,18 @@ Thanks for testing **HyperSABMemory v1.9.0-preview.3**! This **5-minute walkthro
 
 > Use the exact preview spec `hypersabmemory@1.9.0-preview.3`. Periodic auto-checkpoints remain **off by default**.
 
-## Minute 1 — Setup, Health Check & Memory
+## Minute 1 — Setup, Sample File, Health Check & Memory
 
 ```bash
-cd path/to/your-repo
+# Optional: create a fresh disposable repository
+mkdir hypersabmemory-test && cd hypersabmemory-test
+git init -b main
+
+# Create a minimal sample source file only if it does not already exist (never overwrites)
+node -e "const fs=require('node:fs'); fs.mkdirSync('src',{recursive:true}); try{fs.writeFileSync('src/client.ts','export async function requestWithRetry(url) { return fetch(url); }\n',{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}"
+git add src/client.ts
+git -c user.name="Tester" -c user.email="tester@example.invalid" commit -m "chore: initial sample"
+
 npx -y hypersabmemory@1.9.0-preview.3 setup --mcp-only
 npx -y hypersabmemory@1.9.0-preview.3 doctor
 

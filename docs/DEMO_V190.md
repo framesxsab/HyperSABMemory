@@ -12,6 +12,13 @@ Demonstrates local-first memory, session-bound task tracking, drift detection, c
 All commands below use the preview package version `hypersabmemory@1.9.0-preview.3`:
 
 ```bash
+# 0. Optional: start in a fresh disposable repository (creates src/auth.ts only if missing)
+mkdir hypersabmemory-demo && cd hypersabmemory-demo
+git init -b main
+node -e "const fs=require('node:fs'); fs.mkdirSync('src',{recursive:true}); try{fs.writeFileSync('src/auth.ts','export async function fetchWithRetry(url) { return fetch(url); }\n',{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}"
+git add src/auth.ts
+git -c user.name="Demo" -c user.email="demo@example.invalid" commit -m "chore: initial sample"
+
 # 1. Configure MCP + local store (no commits created, auto-checkpoints stay off)
 npx -y hypersabmemory@1.9.0-preview.3 setup --mcp-only
 npx -y hypersabmemory@1.9.0-preview.3 doctor
@@ -22,6 +29,9 @@ npx -y hypersabmemory@1.9.0-preview.3 recover
 # 3. Set a session identity once for Session 1 (private lease token stays outside the repo)
 export HYPERSABMEMORY_SESSION_ID="demo-claude-s1"        # bash/zsh
 # PowerShell: $env:HYPERSABMEMORY_SESSION_ID='demo-claude-s1'
+
+# Ensure src/auth.ts exists if running inside an existing repo (never overwrites existing files)
+node -e "const fs=require('node:fs'); fs.mkdirSync('src',{recursive:true}); try{fs.writeFileSync('src/auth.ts','export async function fetchWithRetry(url) { return fetch(url); }\n',{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}"
 
 npx -y hypersabmemory@1.9.0-preview.3 task start "Fix auth timeout" \
   --source src/auth.ts \

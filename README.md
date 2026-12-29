@@ -22,7 +22,7 @@ Brings a redesigned **modular 7-view local dashboard** (`Overview`, `Memories`, 
 
 - **Start here**: [5-minute testing workflow](docs/PREVIEW_TESTER_GUIDE.md) | [90-second demo](docs/DEMO_V190.md) | [Release notes](docs/RELEASE_NOTES_v1.9.0-preview.3.md) | [Feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md)
 
-![HyperSABMemory Overview Dashboard](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard.png)
+![HyperSABMemory Overview Dashboard](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/8b4e1aa3e760966758145b99b686fe41530f694c/docs/dashboard.png)
 
 Launch the standalone dashboard at any time (no watcher activated, strictly bound to `127.0.0.1`):
 
@@ -43,7 +43,7 @@ npx -y hypersabmemory@1.9.0-preview.3 dashboard
 
 | Tasks view (multi-task selection & drift) | Continuity view (task-scoped handoff & recovery) |
 | --- | --- |
-| ![Tasks view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard-tasks.png) | ![Continuity view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard-continuity.png) |
+| ![Tasks view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/8b4e1aa3e760966758145b99b686fe41530f694c/docs/dashboard-tasks.png) | ![Continuity view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/8b4e1aa3e760966758145b99b686fe41530f694c/docs/dashboard-continuity.png) |
 
 > **Safety notice (not strictly read-only):** Dashboard inspection endpoints (`/api/status`, `/api/memories`, `/api/tasks`, `/api/tasks/traces`, `/api/recovery`, `/api/context`, `/api/graph`, `/api/swarm`, `/api/history`, `/api/diff`) are read-only. However, the **History** view exposes a **destructive `Roll back…` action** (`POST /api/rollback`, guarded by loopback `Host`, `application/json`, `x-hypersabmemory`, and a confirmation dialog) that resets Git to the selected commit, discards uncommitted tracked changes, and removes later commits from the current branch.
 
