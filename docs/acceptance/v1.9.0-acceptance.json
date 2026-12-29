@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.9.0",
+  "evaluatedAt": "2026-12-29T13:06:05.000Z",
+  "candidateCommit": "a6e1eebfccb7043367a52461c382763ccd087f75",
+  "artifactId": "sha256:54563453723ad7b91b4140267064b483d433482ab353b79c7e3d4eae2155c369",
+  "tarballSha256": "54563453723ad7b91b4140267064b483d433482ab353b79c7e3d4eae2155c369",
+  "tarballIntegrity": "sha512-aP5rKsCCKAIntoUga8NrtfVjvs0p/C6gUyGXqbwWGDiurop8wnQw/48T+GM6EcR9HWaPkD16PsQ3zAMd3Lut8Q==",
+  "contentManifestSha256": "442603068ad18eefbc03b11239abd50ee0b789bff23162b51120bcd8d2ca8d4e",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "srcFileCount": 77,
+  "srcTreeSha256": "fe81e6e1b8670e80b8f59a960174d0744c6e84e8fc7ff96dfe7df8520245795e",
+  "previewBaseline": {
+    "version": "1.9.0-preview.3",
+    "commit": "fd8bc241f54a9457acc807f0cc98145f498ed525",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true,
+    "changedSrcPathsFromPreview": [
+      "src/cli/handoffCommand.ts",
+      "src/cli/program.ts",
+      "src/cli/recoverCommand.ts",
+      "src/harness/sessionRecovery.ts",
+      "src/harness/taskContext.ts",
+      "src/harness/taskProjection.ts",
+      "src/mcp/taskTools.ts"
+    ]
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 87,
+      "filesTotal": 87,
+      "testsPassed": 785,
+      "testsTotal": 785,
+      "skipped": 0,
+      "sourceRun": "local win32-x64 node 22.14.0 (bootstrap pending Linux node-24 CI/release runs)"
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 0.9968,
+      "latencyP95Ms": 1.7038,
+      "estimatedTokens": 276,
+      "staleLeaks": 0
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.4.0,1.4.1,1.5.0-preview.1,1.8.0,1.9.0-preview.1,1.9.0-preview.2,1.9.0-preview.3",
+      "candidateIntegrity": "sha512-aP5rKsCCKAIntoUga8NrtfVjvs0p/C6gUyGXqbwWGDiurop8wnQw/48T+GM6EcR9HWaPkD16PsQ3zAMd3Lut8Q=="
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "files": 64
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Bootstrap local win32-x64/node-22.14.0 verification of hypersabmemory-1.9.0.tgz (657,868 B, 290 entries, 0 forbidden dev/research entries): package:smoke passed including Sprint 3.1 installed MCP handoff; separate-child-process tarball verification passed CLI 1.9.0, setup --mcp-only, doctor, session-bound fencing, recover --claim (no false UNCLEAN EXIT, lease=active), recover --format json --write HANDOFF.md (valid stdout JSON, stderr confirmation, overwrite guard), mixed-statement supersession filtering in recover & handoff (Top active facts kept only 'Keep cookies HttpOnly.', retired pin labelled SUPERSEDED), source drift suppressing obsolete nextAction, 18-tool separate-process MCP handoff, and standalone dashboard (7 endpoints HTTP 200, HEAD unchanged) with zero Windows cleanup locking (exit 0). Builds on published v1.9.0-preview.3 (run 52462785127, 9/9 CI run 52462765572) and reused v1.8.0/v1.7.0 evidence. All 3 README dashboard screenshot URLs pinned to 8b4e1aa3e760966758145b99b686fe41530f694c verified HTTP 200 image/png."
+    },
+    "matchedBenchmark": {
+      "commit": "01d177d",
+      "pairs": 6,
+      "armsPassed": 18,
+      "armsTotal": 18,
+      "allPassed": true,
+      "note": "Reused v1.8.0 Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). Zero new live AI or paid-API benchmarks were run for v1.9.0."
+    }
+  }
+}
