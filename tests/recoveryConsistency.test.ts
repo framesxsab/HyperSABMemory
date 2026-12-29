@@ -289,14 +289,16 @@ describe('v1.9.0 Recovery Consistency & Task-Scoped Memory Hardening', () => {
     expect(recB.output).not.toContain('Check polling interval');
     expect(recB.output).not.toContain(retiredBoth);
 
-    // Workspace-wide handoff attributes conflicting decisions clearly and omits universally retired ones.
+    // Workspace-wide handoff attributes conflicting decisions clearly, distinguishes explicit acceptance
+    // from absence of retirement, and omits universally retired ones.
     const brief = await buildHandoffBrief(dir);
     expect(brief).toContain(`[${shortA}] Verify WAL tests for Task A`);
     expect(brief).toContain(`[${shortB}] Verify legacy compat for Task B`);
     expect(brief).toContain(`retired by ${shortA}; active in ${shortB}] ${retiredA}`);
     expect(brief).toContain(`retired by ${shortA}; active in ${shortB}] Run legacy cache benchmark`);
-    expect(brief).toContain(`retired by ${shortB}; active in ${shortA}] ${retiredB}`);
-    expect(brief).toContain(`retired by ${shortB}; active in ${shortA}] Check polling interval`);
+    expect(brief).toContain(`retired by ${shortB}; not explicitly accepted] ${retiredB}`);
+    expect(brief).toContain(`retired by ${shortB}; not explicitly accepted] Check polling interval`);
+    expect(brief).not.toContain(`active in ${shortA}`);
     expect(stripAllowedMentions(brief)).not.toContain(retiredBoth);
     expect(brief).not.toContain('Remove singleton later');
     expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
@@ -487,5 +489,358 @@ describe('v1.9.0 Recovery Consistency & Task-Scoped Memory Hardening', () => {
     const briefB = executeTaskTool(dir, ledger, 'hypersabmemory_task_context', { taskId: taskB.id, brief: true })!.structuredContent as Record<string, any>;
     expect(briefB.sources).toContain('src/legacy.ts');
     expect(briefB.memories.some((m: any) => m.statement === 'Legacy timeout constant stays 5s')).toBe(true);
+  }, 30_000);
+
+  it('projects multiline and partially retired memory statements and nextSteps without resurrecting shared retirements', async () => {
+    const dir = makeDir();
+    initRepo(dir);
+    const memory = new TemporalMemoryEngine(dir);
+    memory.remember(
+      'decision',
+      'Use shared retired cache\nUse alpha parser\nUse beta parser\nUse stable logger',
+      ['parser'],
+      {
+        nextSteps: 'Drop shared retired cache\nBenchmark alpha parser\nBenchmark beta parser\nCheck stable logger'
+      }
+    );
+    const storePath = path.join(dir, '.hypersabmemory', 'memory_store.json');
+    const storeBytesBefore = fs.readFileSync(storePath, 'utf8');
+
+    const ledger = new TaskLedger(dir);
+    const tA0 = ledger.createAndClaim({
+      goal: 'Task A parser migration',
+      acceptanceCriteria: ['alpha retired'],
+      agentId: 'agent-a'
+    });
+    const tA = ledger.checkpointAndRelease({
+      taskId: tA0.id,
+      agentId: 'agent-a',
+      expectedRevision: tA0.revision,
+      leaseGeneration: tA0.leaseGeneration,
+      decisions: [
+        'Use shared retired cache',
+        'Use alpha parser',
+        'Drop shared retired cache',
+        'Benchmark alpha parser',
+        'Use beta parser',
+        'Use stable logger'
+      ],
+      supersededDecisions: [
+        'Use shared retired cache',
+        'Use alpha parser',
+        'Drop shared retired cache',
+        'Benchmark alpha parser'
+      ],
+      nextAction: 'Benchmark beta parser'
+    });
+    const tB0 = ledger.createAndClaim({
+      goal: 'Task B parser migration',
+      acceptanceCriteria: ['beta retired'],
+      agentId: 'agent-b'
+    });
+    const tB = ledger.checkpointAndRelease({
+      taskId: tB0.id,
+      agentId: 'agent-b',
+      expectedRevision: tB0.revision,
+      leaseGeneration: tB0.leaseGeneration,
+      decisions: [
+        'Use shared retired cache',
+        'Use beta parser',
+        'Drop shared retired cache',
+        'Benchmark beta parser',
+        'Use alpha parser',
+        'Use stable logger'
+      ],
+      supersededDecisions: [
+        'Use shared retired cache',
+        'Use beta parser',
+        'Drop shared retired cache',
+        'Benchmark beta parser'
+      ],
+      nextAction: 'Benchmark alpha parser'
+    });
+
+    const shortA = tA.id.slice(0, 13);
+    const shortB = tB.id.slice(0, 13);
+    const brief = await buildHandoffBrief(dir);
+    const activeBrief = stripAllowedMentions(brief);
+
+    expect(activeBrief).not.toContain('Use shared retired cache');
+    expect(activeBrief).not.toContain('Drop shared retired cache');
+    expect(brief).toContain(`[decision; retired by ${shortA}; active in ${shortB}] Use alpha parser`);
+    expect(brief).toContain(`[decision; retired by ${shortB}; active in ${shortA}] Use beta parser`);
+    expect(brief).toContain('[decision] Use stable logger');
+    expect(brief).toContain(`[memory; retired by ${shortA}; active in ${shortB}] Benchmark alpha parser`);
+    expect(brief).toContain(`[memory; retired by ${shortB}; active in ${shortA}] Benchmark beta parser`);
+    expect(brief).toContain('[memory] Check stable logger');
+    expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
+    expect(fs.readFileSync(storePath, 'utf8')).toBe(storeBytesBefore);
+
+    // Also verify partial-retirement nextSteps without explicit acceptance in either task is never marked active in.
+    const dir2 = makeDir();
+    initRepo(dir2);
+    const mem2 = new TemporalMemoryEngine(dir2);
+    mem2.remember('decision', 'Shared note\nOnly alpha note\nOnly beta note', ['notes'], {
+      nextSteps: 'Step shared\nStep alpha\nStep beta'
+    });
+    const led2 = new TaskLedger(dir2);
+    const a0 = led2.createAndClaim({ goal: 'Task A partial', acceptanceCriteria: ['done'], agentId: 'a' });
+    const a = led2.checkpointAndRelease({
+      taskId: a0.id,
+      agentId: 'a',
+      expectedRevision: a0.revision,
+      leaseGeneration: a0.leaseGeneration,
+      decisions: ['Shared note', 'Only alpha note', 'Step shared', 'Step alpha'],
+      supersededDecisions: ['Shared note', 'Only alpha note', 'Step shared', 'Step alpha'],
+      nextAction: ''
+    });
+    const b0 = led2.createAndClaim({ goal: 'Task B partial', acceptanceCriteria: ['done'], agentId: 'b' });
+    const b = led2.checkpointAndRelease({
+      taskId: b0.id,
+      agentId: 'b',
+      expectedRevision: b0.revision,
+      leaseGeneration: b0.leaseGeneration,
+      decisions: ['Shared note', 'Only beta note', 'Step shared', 'Step beta'],
+      supersededDecisions: ['Shared note', 'Only beta note', 'Step shared', 'Step beta'],
+      nextAction: ''
+    });
+    const brief2 = await buildHandoffBrief(dir2);
+    const activeBrief2 = stripAllowedMentions(brief2);
+    expect(activeBrief2).not.toContain('Shared note');
+    expect(activeBrief2).not.toContain('Step shared');
+    expect(brief2).toContain(`[decision; retired by ${a.id.slice(0, 13)}; not explicitly accepted] Only alpha note`);
+    expect(brief2).toContain(`[decision; retired by ${b.id.slice(0, 13)}; not explicitly accepted] Only beta note`);
+    expect(brief2).toContain(`[memory; retired by ${a.id.slice(0, 13)}; not explicitly accepted] Step alpha`);
+    expect(brief2).toContain(`[memory; retired by ${b.id.slice(0, 13)}; not explicitly accepted] Step beta`);
+    expect(brief2).not.toContain('active in ');
+    expect(TokenCompressor.estimateTokens(brief2)).toBeLessThanOrEqual(600);
+  }, 30_000);
+
+  it('projects semicolon-separated facts and nextSteps and never labels unrelated tasks as active in', async () => {
+    const dir = makeDir();
+    initRepo(dir);
+    const memory = new TemporalMemoryEngine(dir);
+    memory.remember(
+      'decision',
+      'Use shared legacy flag; Use retry jitter; Use batch flushing; Use utf8 output',
+      ['runtime'],
+      {
+        nextSteps: 'Remove shared flag; Tune retry jitter; Tune batch flushing; Verify utf8 output'
+      }
+    );
+    const storePath = path.join(dir, '.hypersabmemory', 'memory_store.json');
+    const storeBytesBefore = fs.readFileSync(storePath, 'utf8');
+
+    const ledger = new TaskLedger(dir);
+    const tA0 = ledger.createAndClaim({
+      goal: 'Task A runtime',
+      acceptanceCriteria: ['jitter retired'],
+      agentId: 'agent-a'
+    });
+    const tA = ledger.checkpointAndRelease({
+      taskId: tA0.id,
+      agentId: 'agent-a',
+      expectedRevision: tA0.revision,
+      leaseGeneration: tA0.leaseGeneration,
+      decisions: [
+        'Use shared legacy flag',
+        'Use retry jitter',
+        'Remove shared flag',
+        'Tune retry jitter',
+        'Use batch flushing',
+        'Use utf8 output'
+      ],
+      supersededDecisions: [
+        'Use shared legacy flag',
+        'Use retry jitter',
+        'Remove shared flag',
+        'Tune retry jitter'
+      ],
+      nextAction: 'Tune batch flushing'
+    });
+    const tB0 = ledger.createAndClaim({
+      goal: 'Task B runtime',
+      acceptanceCriteria: ['batch retired'],
+      agentId: 'agent-b'
+    });
+    const tB = ledger.checkpointAndRelease({
+      taskId: tB0.id,
+      agentId: 'agent-b',
+      expectedRevision: tB0.revision,
+      leaseGeneration: tB0.leaseGeneration,
+      decisions: [
+        'Use shared legacy flag',
+        'Use batch flushing',
+        'Remove shared flag',
+        'Tune batch flushing',
+        'Use retry jitter',
+        'Use utf8 output'
+      ],
+      supersededDecisions: [
+        'Use shared legacy flag',
+        'Use batch flushing',
+        'Remove shared flag',
+        'Tune batch flushing'
+      ],
+      nextAction: 'Tune retry jitter'
+    });
+
+    const shortA = tA.id.slice(0, 13);
+    const shortB = tB.id.slice(0, 13);
+
+    // Two tasks: shared retired clause is completely omitted from both facts and nextSteps, no dangling semicolons.
+    const twoTaskBrief = await buildHandoffBrief(dir);
+    const activeTwoTask = stripAllowedMentions(twoTaskBrief);
+    expect(activeTwoTask).not.toContain('Use shared legacy flag');
+    expect(activeTwoTask).not.toContain('Remove shared flag');
+    expect(twoTaskBrief).toContain(`[decision; retired by ${shortA}; active in ${shortB}] Use retry jitter`);
+    expect(twoTaskBrief).toContain(`[decision; retired by ${shortB}; active in ${shortA}] Use batch flushing`);
+    expect(twoTaskBrief).toContain('[decision] Use utf8 output');
+    expect(twoTaskBrief).toContain(`[memory; retired by ${shortA}; active in ${shortB}] Tune retry jitter`);
+    expect(twoTaskBrief).toContain(`[memory; retired by ${shortB}; active in ${shortA}] Tune batch flushing`);
+    expect(twoTaskBrief).toContain('[memory] Verify utf8 output');
+    expect(twoTaskBrief).not.toMatch(/Use (?:retry jitter|batch flushing|utf8 output);(?:\r?\n|$)/);
+    expect(TokenCompressor.estimateTokens(twoTaskBrief)).toBeLessThanOrEqual(600);
+
+    // Add unrelated Task C: it must NEVER be labeled "active in" merely for lacking a retirement.
+    const tC0 = ledger.createAndClaim({
+      goal: 'Task C unrelated docs',
+      acceptanceCriteria: ['docs updated'],
+      agentId: 'agent-c'
+    });
+    const tC = ledger.checkpointAndRelease({
+      taskId: tC0.id,
+      agentId: 'agent-c',
+      expectedRevision: tC0.revision,
+      leaseGeneration: tC0.leaseGeneration,
+      decisions: ['Use GraphQL schema docs'],
+      nextAction: ''
+    });
+    const shortC = tC.id.slice(0, 13);
+    const threeTaskBrief = await buildHandoffBrief(dir);
+
+    expect(threeTaskBrief).not.toContain(`active in ${shortC}`);
+    expect(threeTaskBrief).toMatch(new RegExp(`\\[decision; retired by (?:${shortA}, ${shortB}|${shortB}, ${shortA}); not explicitly accepted\\] Use shared legacy flag`));
+    expect(threeTaskBrief).toMatch(new RegExp(`\\[memory; retired by (?:${shortA}, ${shortB}|${shortB}, ${shortA}); not explicitly accepted\\] Remove shared flag`));
+    expect(threeTaskBrief).toContain(`[decision; retired by ${shortA}; active in ${shortB}] Use retry jitter`);
+    expect(threeTaskBrief).toContain(`[decision; retired by ${shortB}; active in ${shortA}] Use batch flushing`);
+    expect(TokenCompressor.estimateTokens(threeTaskBrief)).toBeLessThanOrEqual(600);
+    expect(fs.readFileSync(storePath, 'utf8')).toBe(storeBytesBefore);
+  }, 30_000);
+
+  it('evaluates conflict scope across all five active tasks before applying TASK_LIMIT=4 presentation cap', async () => {
+    const createAt = (
+      targetDir: string,
+      iso: string,
+      agentId: string,
+      goal: string,
+      decisions: string[],
+      supersededDecisions: string[],
+      nextAction = ''
+    ) => {
+      const ledger = new TaskLedger(targetDir, { now: () => new Date(iso) });
+      const created = ledger.createAndClaim({ goal, acceptanceCriteria: ['done'], agentId });
+      return ledger.checkpointAndRelease({
+        taskId: created.id,
+        agentId,
+        expectedRevision: created.revision,
+        leaseGeneration: created.leaseGeneration,
+        decisions: [...new Set([...decisions, ...supersededDecisions])],
+        supersededDecisions,
+        nextAction
+      });
+    };
+
+    // Scenario A: 5th oldest task (outside TASK_LIMIT=4) retires a policy/step while tasks 1-4 do not retire it.
+    const dirA = makeDir();
+    initRepo(dirA);
+    const memA = new TemporalMemoryEngine(dirA);
+    memA.remember('decision', 'Older task retired policy', ['policy'], {
+      nextSteps: 'Older task retired step'
+    });
+    memA.remember('decision', 'Contested across limit policy', ['policy'], {
+      nextSteps: 'Contested across limit step'
+    });
+    const storePathA = path.join(dirA, '.hypersabmemory', 'memory_store.json');
+    const storeBytesA = fs.readFileSync(storePathA, 'utf8');
+
+    const a5 = createAt(
+      dirA,
+      '2026-12-01T00:00:00.000Z',
+      'agent-5',
+      'Fifth oldest task',
+      [],
+      [
+        'Older task retired policy',
+        'Older task retired step',
+        'Contested across limit policy',
+        'Contested across limit step'
+      ]
+    );
+    const a4 = createAt(dirA, '2026-12-02T00:00:00.000Z', 'agent-4', 'Fourth task', [], []);
+    const a3 = createAt(dirA, '2026-12-03T00:00:00.000Z', 'agent-3', 'Third task', [], []);
+    const a2 = createAt(dirA, '2026-12-04T00:00:00.000Z', 'agent-2', 'Second task', [], []);
+    const a1 = createAt(dirA, '2026-12-05T00:00:00.000Z', 'agent-1', 'Newest task', ['Contested across limit policy'], []);
+
+    const briefA = await buildHandoffBrief(dirA);
+    const activeSectionA = briefA.split('## Active tasks')[1]?.split('## Open next steps')[0] ?? '';
+    expect(activeSectionA).toContain(a1.id.slice(0, 13));
+    expect(activeSectionA).toContain(a4.id.slice(0, 13));
+    expect(activeSectionA).not.toContain(a5.id.slice(0, 13));
+
+    expect(briefA).not.toContain('[decision] Older task retired policy');
+    expect(briefA).toContain(`[decision; retired by ${a5.id.slice(0, 13)}; not explicitly accepted] Older task retired policy`);
+    expect(briefA).toContain(`[memory; retired by ${a5.id.slice(0, 13)}; not explicitly accepted] Older task retired step`);
+    expect(briefA).toContain(`[decision; retired by ${a5.id.slice(0, 13)}; active in ${a1.id.slice(0, 13)}] Contested across limit policy`);
+    expect(briefA).toContain(`[memory; retired by ${a5.id.slice(0, 13)}; active in ${a1.id.slice(0, 13)}] Contested across limit step`);
+    for (const unrelated of [a2.id.slice(0, 13), a3.id.slice(0, 13), a4.id.slice(0, 13)]) {
+      expect(briefA).not.toContain(`active in ${unrelated}`);
+    }
+    expect(TokenCompressor.estimateTokens(briefA)).toBeLessThanOrEqual(600);
+    expect(fs.readFileSync(storePathA, 'utf8')).toBe(storeBytesA);
+
+    // Scenario B: Tasks 1-4 retire policies, while 5th oldest task retains one and retires the other.
+    const dirB = makeDir();
+    initRepo(dirB);
+    const memB = new TemporalMemoryEngine(dirB);
+    memB.remember('decision', 'Accepted only by fifth policy', ['policy'], {
+      nextSteps: 'Accepted only by fifth step'
+    });
+    memB.remember('decision', 'Retired by all five policy', ['policy'], {
+      nextSteps: 'Retired by all five step'
+    });
+    const storePathB = path.join(dirB, '.hypersabmemory', 'memory_store.json');
+    const storeBytesB = fs.readFileSync(storePathB, 'utf8');
+
+    const b5 = createAt(
+      dirB,
+      '2026-12-01T00:00:00.000Z',
+      'agent-5',
+      'Fifth oldest task',
+      ['Accepted only by fifth policy'],
+      ['Retired by all five policy', 'Retired by all five step']
+    );
+    const b4 = createAt(dirB, '2026-12-02T00:00:00.000Z', 'agent-4', 'Fourth task', [], ['Accepted only by fifth policy', 'Accepted only by fifth step', 'Retired by all five policy', 'Retired by all five step']);
+    const b3 = createAt(dirB, '2026-12-03T00:00:00.000Z', 'agent-3', 'Third task', [], ['Accepted only by fifth policy', 'Accepted only by fifth step', 'Retired by all five policy', 'Retired by all five step']);
+    const b2 = createAt(dirB, '2026-12-04T00:00:00.000Z', 'agent-2', 'Second task', [], ['Accepted only by fifth policy', 'Accepted only by fifth step', 'Retired by all five policy', 'Retired by all five step']);
+    const b1 = createAt(dirB, '2026-12-05T00:00:00.000Z', 'agent-1', 'Newest task', [], ['Accepted only by fifth policy', 'Accepted only by fifth step', 'Retired by all five policy', 'Retired by all five step']);
+
+    const briefB = await buildHandoffBrief(dirB);
+    const activeBriefB = stripAllowedMentions(briefB);
+    const activeSectionB = briefB.split('## Active tasks')[1]?.split('## Open next steps')[0] ?? '';
+    expect(activeSectionB).toContain(b1.id.slice(0, 13));
+    expect(activeSectionB).toContain(b4.id.slice(0, 13));
+    expect(activeSectionB).not.toContain(b5.id.slice(0, 13));
+
+    expect(briefB).toContain(
+      `[decision; retired by ${b1.id.slice(0, 13)}, ${b2.id.slice(0, 13)}, ${b3.id.slice(0, 13)}, ${b4.id.slice(0, 13)}; active in ${b5.id.slice(0, 13)}] Accepted only by fifth policy`
+    );
+    expect(briefB).toContain(
+      `[memory; retired by ${b1.id.slice(0, 13)}, ${b2.id.slice(0, 13)}, ${b3.id.slice(0, 13)}, ${b4.id.slice(0, 13)}; active in ${b5.id.slice(0, 13)}] Accepted only by fifth step`
+    );
+    expect(activeBriefB).not.toContain('Retired by all five policy');
+    expect(activeBriefB).not.toContain('Retired by all five step');
+    expect(TokenCompressor.estimateTokens(briefB)).toBeLessThanOrEqual(600);
+    expect(fs.readFileSync(storePathB, 'utf8')).toBe(storeBytesB);
   }, 30_000);
 });

@@ -8,7 +8,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
-import { projectTask } from '../harness/taskProjection.js';
+import { projectTask, splitStatementUnits, type StatementUnit } from '../harness/taskProjection.js';
 import { buildSurgicalEditSlice, resolveTaskReference, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
@@ -95,56 +95,206 @@ async function countCheckpoints(workspaceDir: string): Promise<number> {
 interface ProjectedFactEntry {
   record: MemoryRecord;
   retiredBy: string[];
-  retainedBy: string[];
+  acceptedBy: string[];
+}
+
+interface TaskScopeProjection {
+  shortId: string;
+  projection: ReturnType<typeof projectTask>;
+  activeDecisionKeys: Set<string>;
+  activeNextActionKeys: Set<string>;
+}
+
+interface ScopedStatementGroup {
+  text: string;
+  retiredBy: string[];
+  acceptedBy: string[];
 }
 
 function shortTaskId(id: string): string {
   return id.length > 13 ? id.slice(0, 13) : id;
 }
 
+function normalizeStatementKey(value: string): string {
+  return value
+    .normalize('NFC')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .replace(/[;；.。]+$/u, '')
+    .trim();
+}
+
+function buildTaskScopeProjections(tasks: TaskRecord[]): TaskScopeProjection[] {
+  return tasks.map((task) => {
+    const projection = projectTask(task);
+    const activeDecisionKeys = new Set<string>();
+    for (const decision of projection.active.decisions) {
+      const key = normalizeStatementKey(decision);
+      if (key) activeDecisionKeys.add(key);
+    }
+    const activeNextActionKeys = new Set<string>();
+    for (const unit of splitStatementUnits(projection.active.nextAction)) {
+      const key = normalizeStatementKey(unit.text);
+      if (key) activeNextActionKeys.add(key);
+      const fullKey = normalizeStatementKey(unit.fullText);
+      if (fullKey) activeNextActionKeys.add(fullKey);
+    }
+    return {
+      shortId: shortTaskId(task.id),
+      projection,
+      activeDecisionKeys,
+      activeNextActionKeys
+    };
+  });
+}
+
+function isUnitRetiredBy(
+  taskProj: TaskScopeProjection,
+  recordRetired: boolean,
+  unit: StatementUnit
+): boolean {
+  if (recordRetired) return true;
+  const { allowsDecision, allowsStatement } = taskProj.projection;
+  return (
+    !allowsDecision(unit.text) ||
+    !allowsDecision(unit.fullText) ||
+    !allowsStatement(unit.rawSegment) ||
+    !allowsStatement(unit.fullText)
+  );
+}
+
+function isContentUnitAccepted(
+  taskProj: TaskScopeProjection,
+  recordContentKey: string,
+  unit: StatementUnit
+): boolean {
+  const keys = taskProj.activeDecisionKeys;
+  const textKey = normalizeStatementKey(unit.text);
+  const fullKey = normalizeStatementKey(unit.fullText);
+  return (
+    (textKey.length > 0 && keys.has(textKey)) ||
+    (fullKey.length > 0 && keys.has(fullKey)) ||
+    (recordContentKey.length > 0 && keys.has(recordContentKey))
+  );
+}
+
+function rejoinStatementUnits(units: StatementUnit[]): string {
+  const lines = new Map<number, Map<number, StatementUnit[]>>();
+  for (const unit of units) {
+    let pipeMap = lines.get(unit.lineIndex);
+    if (!pipeMap) {
+      pipeMap = new Map<number, StatementUnit[]>();
+      lines.set(unit.lineIndex, pipeMap);
+    }
+    let bucket = pipeMap.get(unit.pipeIndex);
+    if (!bucket) {
+      bucket = [];
+      pipeMap.set(unit.pipeIndex, bucket);
+    }
+    bucket.push(unit);
+  }
+  const renderedLines: string[] = [];
+  for (const pipeMap of lines.values()) {
+    const pipeGroups = Array.from(pipeMap.values());
+    const renderedPipes = pipeGroups.map((bucket) => {
+      const prefix = bucket[0]?.prefix ?? '';
+      const body = bucket
+        .map((unit, idx) => (idx < bucket.length - 1 ? unit.text + (unit.joinAfter || '; ') : unit.text))
+        .join('')
+        .trimEnd();
+      return `${prefix}${body}`;
+    });
+    const lineParts: string[] = [];
+    for (let i = 0; i < renderedPipes.length; i += 1) {
+      const sep = i < renderedPipes.length - 1
+        ? (pipeGroups[i][pipeGroups[i].length - 1]?.pipeAfter || ' | ')
+        : '';
+      lineParts.push(renderedPipes[i] + sep);
+    }
+    const line = lineParts.join('').trimEnd();
+    if (line.trim()) renderedLines.push(line);
+  }
+  return renderedLines.join('\n');
+}
+
+function groupScopedStatements(
+  rawText: string,
+  perTask: Array<{ taskProj: TaskScopeProjection; projected: MemoryRecord | null }>,
+  acceptsUnit: (taskProj: TaskScopeProjection, projected: MemoryRecord | null, unit: StatementUnit) => boolean,
+  isFieldRetired: (projected: MemoryRecord | null) => boolean = (projected) => projected === null
+): ScopedStatementGroup[] {
+  const units = splitStatementUnits(rawText);
+  if (units.length === 0) return [];
+  const groups = new Map<string, { units: StatementUnit[]; retiredBy: string[]; acceptedBy: string[] }>();
+  for (const unit of units) {
+    const retiredBy: string[] = [];
+    const acceptedBy: string[] = [];
+    for (const item of perTask) {
+      if (isUnitRetiredBy(item.taskProj, isFieldRetired(item.projected), unit)) {
+        retiredBy.push(item.taskProj.shortId);
+      } else if (acceptsUnit(item.taskProj, item.projected, unit)) {
+        acceptedBy.push(item.taskProj.shortId);
+      }
+    }
+    if (retiredBy.length === perTask.length) continue;
+    const effectiveAccepted = retiredBy.length > 0 ? acceptedBy : [];
+    const key = `${retiredBy.join('\0')}\x01${effectiveAccepted.join('\0')}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { units: [], retiredBy, acceptedBy: effectiveAccepted };
+      groups.set(key, group);
+    }
+    group.units.push(unit);
+  }
+  const out: ScopedStatementGroup[] = [];
+  for (const group of groups.values()) {
+    const text = rejoinStatementUnits(group.units);
+    if (!text.trim()) continue;
+    out.push({ text, retiredBy: group.retiredBy, acceptedBy: group.acceptedBy });
+  }
+  return out;
+}
+
+function formatScopeSuffix(retiredBy: string[], acceptedBy: string[]): string {
+  if (retiredBy.length === 0) return '';
+  const acceptance = acceptedBy.length > 0
+    ? `active in ${acceptedBy.join(', ')}`
+    : 'not explicitly accepted';
+  return `; retired by ${retiredBy.join(', ')}; ${acceptance}`;
+}
+
 function projectFactsForTasks(
   records: MemoryRecord[],
-  taskEntries: ActiveTaskWithFreshness[]
+  projections: TaskScopeProjection[]
 ): ProjectedFactEntry[] {
   const active = records.filter(isActive);
-  if (taskEntries.length === 0) {
-    return active.map((record) => ({ record, retiredBy: [], retainedBy: [] }));
+  if (projections.length === 0) {
+    return active.map((record) => ({ record, retiredBy: [], acceptedBy: [] }));
   }
-  const projections = taskEntries.map((entry) => ({
-    shortId: shortTaskId(entry.task.id),
-    projection: projectTask(entry.task)
-  }));
   const entries: ProjectedFactEntry[] = [];
   for (const record of active) {
-    if (projections.length === 1) {
-      const projected = projections[0].projection.projectMemoryRecord(record);
-      if (projected) entries.push({ record: projected, retiredBy: [], retainedBy: [] });
-      continue;
-    }
-    const perTask = projections.map((p) => ({
-      shortId: p.shortId,
-      projected: p.projection.projectMemoryRecord(record)
+    const perTask = projections.map((taskProj) => ({
+      taskProj,
+      projected: taskProj.projection.projectMemoryRecord(record)
     }));
     const retained = perTask.filter((item) => item.projected !== null);
     if (retained.length === 0) continue;
-    const retiredBy = perTask
-      .filter((item) => item.projected === null || item.projected.content !== record.content)
-      .map((item) => item.shortId);
-    const retainedBy = perTask
-      .filter((item) => item.projected !== null && item.projected.content === record.content)
-      .map((item) => item.shortId);
-    if (retiredBy.length === 0) {
-      entries.push({ record, retiredBy: [], retainedBy: [] });
-    } else if (retainedBy.length === 0) {
-      const distinct = [...new Set(retained.map((item) => item.projected!.content))];
-      const displayContent = distinct.length === 1 ? distinct[0] : record.content;
+    if (perTask.every((item) => item.projected === record)) {
+      entries.push({ record, retiredBy: [], acceptedBy: [] });
+      continue;
+    }
+    const recordContentKey = normalizeStatementKey(record.content);
+    const groups = groupScopedStatements(
+      record.content,
+      perTask,
+      (taskProj, _projected, unit) => isContentUnitAccepted(taskProj, recordContentKey, unit)
+    );
+    for (const group of groups) {
       entries.push({
-        record: { ...record, content: displayContent },
-        retiredBy: distinct.length === 1 ? [] : retiredBy,
-        retainedBy: distinct.length === 1 ? [] : retained.map((item) => item.shortId)
+        record: { ...record, content: group.text },
+        retiredBy: group.retiredBy,
+        acceptedBy: group.acceptedBy
       });
-    } else {
-      entries.push({ record, retiredBy, retainedBy });
     }
   }
   return entries;
@@ -160,17 +310,13 @@ function topFacts(entries: ProjectedFactEntry[]): ProjectedFactEntry[] {
     .slice(0, FACT_LIMIT);
 }
 
-function formatFactEntry({ record, retiredBy, retainedBy }: ProjectedFactEntry): string {
-  const scope = retiredBy.length > 0
-    ? `; retired by ${retiredBy.join(', ')}; active in ${retainedBy.join(', ')}`
-    : '';
-  return `- [${record.category}${scope}] ${record.content}`;
+function formatFactEntry({ record, retiredBy, acceptedBy }: ProjectedFactEntry): string {
+  return `- [${record.category}${formatScopeSuffix(retiredBy, acceptedBy)}] ${record.content}`;
 }
 
-function topActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
+function sortActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
   return [...tasks]
-    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id))
-    .slice(0, TASK_LIMIT);
+    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id));
 }
 
 interface TaskFreshness {
@@ -216,12 +362,12 @@ function formatTaskLine({ task, freshness }: ActiveTaskWithFreshness): string {
   return `- [${task.state}${owner}] ${shortId}: ${task.goal}${summary}`;
 }
 
-function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFreshness[]): string[] {
+function openNextSteps(
+  records: MemoryRecord[],
+  taskEntries: ActiveTaskWithFreshness[],
+  projections: TaskScopeProjection[]
+): string[] {
   const steps = new Set<string>();
-  const projections = taskEntries.map((entry) => ({
-    shortId: shortTaskId(entry.task.id),
-    projection: projectTask(entry.task)
-  }));
   for (const { task, freshness } of taskEntries) {
     const shortId = shortTaskId(task.id);
     const projectedNext = projectTask(task).active.nextAction.trim();
@@ -236,33 +382,48 @@ function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFresh
     if (!rawStep) continue;
     if (projections.length === 0) {
       steps.add(`[memory] ${rawStep}`);
-    } else if (projections.length === 1) {
-      const projectedRec = projections[0].projection.projectMemoryRecord(record);
-      const step = projectedRec?.nextSteps?.trim();
-      if (step) steps.add(`[memory] ${step}`);
-    } else {
-      const perTask = projections.map((p) => {
-        const projectedRec = p.projection.projectMemoryRecord(record);
-        return {
-          shortId: p.shortId,
-          step: projectedRec ? (projectedRec.nextSteps?.trim() ?? '') : ''
-        };
-      });
-      const activeForStep = perTask.filter((item) => item.step.length > 0);
-      if (activeForStep.length === 0) continue;
-      const retiredForStep = perTask.filter((item) => item.step.length === 0).map((item) => item.shortId);
-      const distinctSteps = [...new Set(activeForStep.map((item) => item.step))];
-      if (retiredForStep.length === 0 && distinctSteps.length === 1) {
-        steps.add(`[memory] ${distinctSteps[0]}`);
-      } else if (distinctSteps.length === 1) {
-        const activeIds = activeForStep.map((item) => item.shortId).join(', ');
-        steps.add(`[memory; retired by ${retiredForStep.join(', ')}; active in ${activeIds}] ${distinctSteps[0]}`);
-      } else {
-        for (const item of activeForStep) {
-          steps.add(`[memory; scope ${item.shortId}] ${item.step}`);
-          if (steps.size >= NEXT_STEP_LIMIT) break;
-        }
-      }
+      if (steps.size >= NEXT_STEP_LIMIT) break;
+      continue;
+    }
+    const perTask = projections.map((taskProj) => ({
+      taskProj,
+      projected: taskProj.projection.projectMemoryRecord(record)
+    }));
+    const retained = perTask.filter((item) => item.projected !== null);
+    if (retained.length === 0) continue;
+    if (perTask.every((item) => item.projected !== null && (item.projected.nextSteps?.trim() ?? '') === rawStep)) {
+      steps.add(`[memory] ${rawStep}`);
+      if (steps.size >= NEXT_STEP_LIMIT) break;
+      continue;
+    }
+    const recordContentKey = normalizeStatementKey(record.content);
+    const contentUnits = splitStatementUnits(record.content);
+    const acceptedWholeRecord = new Set<string>();
+    for (const item of perTask) {
+      if (item.projected === null || contentUnits.length === 0) continue;
+      const allAccepted = contentUnits.every((unit) =>
+        !isUnitRetiredBy(item.taskProj, false, unit) &&
+        isContentUnitAccepted(item.taskProj, recordContentKey, unit)
+      );
+      if (allAccepted) acceptedWholeRecord.add(item.taskProj.shortId);
+    }
+    const groups = groupScopedStatements(
+      rawStep,
+      perTask,
+      (taskProj, _projected, unit) => {
+        const textKey = normalizeStatementKey(unit.text);
+        const fullKey = normalizeStatementKey(unit.fullText);
+        return (
+          (textKey.length > 0 && (taskProj.activeNextActionKeys.has(textKey) || taskProj.activeDecisionKeys.has(textKey))) ||
+          (fullKey.length > 0 && (taskProj.activeNextActionKeys.has(fullKey) || taskProj.activeDecisionKeys.has(fullKey))) ||
+          acceptedWholeRecord.has(taskProj.shortId)
+        );
+      },
+      (projected) => projected === null || !projected.nextSteps?.trim()
+    );
+    for (const group of groups) {
+      steps.add(`[memory${formatScopeSuffix(group.retiredBy, group.acceptedBy)}] ${group.text}`);
+      if (steps.size >= NEXT_STEP_LIMIT) break;
     }
     if (steps.size >= NEXT_STEP_LIMIT) break;
   }
@@ -271,7 +432,9 @@ function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFresh
 
 async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BUDGET): Promise<string> {
   const records = readStoreRecords(workspaceDir);
-  const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map(task => {
+  const allActiveTasks = sortActiveTasks(readActiveTasks(workspaceDir));
+  const projections = buildTaskScopeProjections(allActiveTasks);
+  const activeTasks: ActiveTaskWithFreshness[] = allActiveTasks.slice(0, TASK_LIMIT).map(task => {
     const context = restoreTaskContext(workspaceDir, task);
     return { task, context, freshness: inspectTaskFreshness(task, context) };
   });
@@ -279,9 +442,9 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
   ]);
-  const projectedFacts = projectFactsForTasks(records, activeTasks);
+  const projectedFacts = projectFactsForTasks(records, projections);
   const facts = topFacts(projectedFacts);
-  const nextSteps = openNextSteps(records, activeTasks);
+  const nextSteps = openNextSteps(records, activeTasks, projections);
 
   // Priority-based section selection: protect active focus, tasks, warnings, and next steps
   // so unrelated facts or long checkpoint lists cannot displace essential continuation state.

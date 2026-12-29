@@ -53,6 +53,17 @@ interface StatementSegment {
   trailing: string;
 }
 
+export interface StatementUnit {
+  lineIndex: number;
+  pipeIndex: number;
+  prefix: string;
+  text: string;
+  fullText: string;
+  rawSegment: string;
+  joinAfter: string;
+  pipeAfter: string;
+}
+
 function splitLineStatements(line: string): { prefix: string; segments: StatementSegment[] } {
   const prefixMatch = line.match(LEADING_PREFIX_RE);
   const prefix = prefixMatch ? prefixMatch[1] : '';
@@ -138,6 +149,49 @@ function splitLineStatements(line: string): { prefix: string; segments: Statemen
     segments.push({ text: tail, trailing: '' });
   }
   return { prefix, segments };
+}
+
+/** Split text into statement units matching filterStatementLines boundaries (lines, pipes, sentences, semicolons). */
+export function splitStatementUnits(value: string): StatementUnit[] {
+  if (!value || !value.trim()) return [];
+  const units: StatementUnit[] = [];
+  const rawLines = value.split(/\r?\n/);
+  for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
+    const rawLine = rawLines[lineIndex];
+    if (!rawLine.trim()) continue;
+    const pipeParts = rawLine.split(/(\s+\|\s+)/u);
+    for (let i = 0; i < pipeParts.length; i += 2) {
+      const pipePart = pipeParts[i];
+      if (!pipePart.trim()) continue;
+      const pipeAfter = i + 1 < pipeParts.length ? pipeParts[i + 1] : '';
+      const pipeIndex = i / 2;
+      const { prefix, segments } = splitLineStatements(pipePart);
+      for (let j = 0; j < segments.length; j += 1) {
+        const seg = segments[j];
+        const isLastInPipe = j === segments.length - 1;
+        let text = seg.text;
+        let joinAfter = seg.trailing;
+        // Strip statement-list semicolon only when separating segments inside a pipe part.
+        if (!isLastInPipe && (text.endsWith(';') || text.endsWith('；'))) {
+          const delim = text.slice(-1);
+          text = text.slice(0, -1).trimEnd();
+          joinAfter = `${delim}${seg.trailing}`;
+        }
+        if (!text.trim()) continue;
+        units.push({
+          lineIndex,
+          pipeIndex,
+          prefix,
+          text,
+          fullText: `${prefix}${text}`,
+          rawSegment: seg.text,
+          joinAfter,
+          pipeAfter: isLastInPipe ? pipeAfter : ''
+        });
+      }
+    }
+  }
+  return units;
 }
 
 function normalizeWhitespace(input: string): string {
