@@ -3,15 +3,18 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.9.0",
-  "evaluatedAt": "2026-12-29T13:06:05.000Z",
-  "candidateCommit": "a6e1eebfccb7043367a52461c382763ccd087f75",
-  "artifactId": "sha256:54563453723ad7b91b4140267064b483d433482ab353b79c7e3d4eae2155c369",
-  "tarballSha256": "54563453723ad7b91b4140267064b483d433482ab353b79c7e3d4eae2155c369",
-  "tarballIntegrity": "sha512-aP5rKsCCKAIntoUga8NrtfVjvs0p/C6gUyGXqbwWGDiurop8wnQw/48T+GM6EcR9HWaPkD16PsQ3zAMd3Lut8Q==",
-  "contentManifestSha256": "442603068ad18eefbc03b11239abd50ee0b789bff23162b51120bcd8d2ca8d4e",
+  "evaluatedAt": "2026-12-29T13:15:23.000Z",
+  "qualifiedArtifactRunId": "52527038642",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52527038642",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52527038649",
+  "candidateCommit": "d7e4403f3edf93d7d0d24d5ebcd79018d17edcf0",
+  "artifactId": "sha256:af2ad3127bbc4e57efaa0a93df9cd927e840a67f260fc04f442c4c963ed79427",
+  "tarballSha256": "af2ad3127bbc4e57efaa0a93df9cd927e840a67f260fc04f442c4c963ed79427",
+  "tarballIntegrity": "sha512-2DxeSWyBhOIQ0TsupJOG4fU8tJ5//5GCOvunZHobTccdFP3Pw4ZlSy+ljLyAmJzG1QqMPk4w/VQoD4jGDIqJwg==",
+  "contentManifestSha256": "7e4db3a0113825dd448ce85f84b80652d16a018cc8ba0a6d410a889ba3634cd1",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "win32-x64 / node-22.14.0 (bootstrap pending Ubuntu node-24 qualification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 77,
   "srcTreeSha256": "fe81e6e1b8670e80b8f59a960174d0744c6e84e8fc7ff96dfe7df8520245795e",
   "previewBaseline": {
@@ -35,10 +38,11 @@
     "fullSuite": {
       "filesPassed": 87,
       "filesTotal": 87,
-      "testsPassed": 785,
-      "testsTotal": 785,
-      "skipped": 0,
-      "sourceRun": "local win32-x64 node 22.14.0 (bootstrap pending Linux node-24 CI/release runs)"
+      "testsPassed": 784,
+      "testsTotal": 784,
+      "skipped": 1,
+      "skippedReason": "win32-only test in tests/adaptiveTaskContext.test.ts:139 (local Windows Node 22.14.0 ran 785/785 passed)",
+      "sourceRun": "52527038642 (ubuntu-latest, node 24)"
     },
     "memoryBench": {
       "passed": true,
@@ -49,8 +53,8 @@
     },
     "retrievalBaseline": {
       "passed": true,
-      "latencyP50Ms": 0.9968,
-      "latencyP95Ms": 1.7038,
+      "latencyP50Ms": 0.1614,
+      "latencyP95Ms": 0.239,
       "estimatedTokens": 276,
       "staleLeaks": 0
     },
@@ -61,13 +65,15 @@
     "upgradeSafety": {
       "passed": true,
       "fromVersion": "1.4.0,1.4.1,1.5.0-preview.1,1.8.0,1.9.0-preview.1,1.9.0-preview.2,1.9.0-preview.3",
-      "candidateIntegrity": "sha512-aP5rKsCCKAIntoUga8NrtfVjvs0p/C6gUyGXqbwWGDiurop8wnQw/48T+GM6EcR9HWaPkD16PsQ3zAMd3Lut8Q=="
+      "candidateIntegrity": "sha512-2DxeSWyBhOIQ0TsupJOG4fU8tJ5//5GCOvunZHobTccdFP3Pw4ZlSy+ljLyAmJzG1QqMPk4w/VQoD4jGDIqJwg==",
+      "note": "7/7 published versions passed locally on win32-x64 node 22.14.0 (bootstrap integrity sha512-aP5rKsCCKAIntoUga8NrtfVjvs0p/C6gUyGXqbwWGDiurop8wnQw/48T+GM6EcR9HWaPkD16PsQ3zAMd3Lut8Q==); candidateIntegrity binds the canonical Linux node-24 artifact from run 52527038642."
     },
     "reliabilityStress": {
       "passed": true,
       "iterations": 2,
       "testsPerIteration": 81,
-      "files": 64
+      "files": 64,
+      "source": "local win32-x64 node 22.14.0"
     },
     "dependencyAudit": {
       "command": "npm audit --audit-level=moderate",
@@ -76,7 +82,7 @@
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Bootstrap local win32-x64/node-22.14.0 verification of hypersabmemory-1.9.0.tgz (657,868 B, 290 entries, 0 forbidden dev/research entries): package:smoke passed including Sprint 3.1 installed MCP handoff; separate-child-process tarball verification passed CLI 1.9.0, setup --mcp-only, doctor, session-bound fencing, recover --claim (no false UNCLEAN EXIT, lease=active), recover --format json --write HANDOFF.md (valid stdout JSON, stderr confirmation, overwrite guard), mixed-statement supersession filtering in recover & handoff (Top active facts kept only 'Keep cookies HttpOnly.', retired pin labelled SUPERSEDED), source drift suppressing obsolete nextAction, 18-tool separate-process MCP handoff, and standalone dashboard (7 endpoints HTTP 200, HEAD unchanged) with zero Windows cleanup locking (exit 0). Builds on published v1.9.0-preview.3 (run 52462785127, 9/9 CI run 52462765572) and reused v1.8.0/v1.7.0 evidence. All 3 README dashboard screenshot URLs pinned to 8b4e1aa3e760966758145b99b686fe41530f694c verified HTTP 200 image/png."
+      "evidence": "Canonical Linux node-24 artifact hypersabmemory-1.9.0.tgz (run 52527038642, 657,570 B, 290 entries, 0 forbidden dev/research entries) independently verified matching pack.json SHA-256, SHA-512, and hsm-tar-manifest-v2 digest across 3/3 OS lanes (ubuntu/windows/macos node 24) and 9/9 CI matrix lanes (run 52527038649). Local win32-x64/node-22.14.0 separate-child-process installed-tarball verification (657,868 B bootstrap pack, 290 entries, 0 forbidden entries) passed CLI 1.9.0, setup --mcp-only, doctor, session-bound fencing, recover --claim (no false UNCLEAN EXIT, lease=active), recover --format json --write HANDOFF.md (valid stdout JSON, stderr confirmation, overwrite guard), mixed-statement supersession filtering in recover & handoff (Top active facts kept only 'Keep cookies HttpOnly.', retired pin labelled SUPERSEDED), source drift suppressing obsolete nextAction, 18-tool separate-process MCP handoff, and standalone dashboard (7 endpoints HTTP 200, HEAD unchanged) with zero Windows cleanup locking (exit 0). Builds on published v1.9.0-preview.3 (run 52462785127, 9/9 CI run 52462765572) and reused v1.8.0/v1.7.0 evidence. All 3 README dashboard screenshot URLs pinned to 8b4e1aa3e760966758145b99b686fe41530f694c verified HTTP 200 image/png."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
