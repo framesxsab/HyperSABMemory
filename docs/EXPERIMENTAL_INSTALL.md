@@ -1,4 +1,4 @@
-> Historical qualification instructions for preview.1. For the published preview.3 use `npx -y hypersabmemory@preview setup` in a separate checkout. The package status table below describes the earlier trial.
+> Historical qualification instructions for preview.1. For stable releases use `npx -y hypersabmemory setup` (and for developer previews use `npx -y hypersabmemory@preview setup`) in a separate checkout. The package status table below describes the earlier trial.
 
 # HyperSABMemory — Upcoming Developer Preview (`v1.6.0-preview.1`) Technical & Install Guide
 

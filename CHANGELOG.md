@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-29
+
+Promotes HyperSABMemory `1.9.0` to stable release (`latest` candidate) from the published `v1.9.0-preview.3` baseline (`fd8bc241f54a9457acc807f0cc98145f498ed525`) with post-preview.3 **recovery consistency and handoff attribution hardening** (`7bb9233`, `1f0ff0c`; `srcChangedFromPreview: true`). Combines every improvement delivered across `preview.1`, `preview.2`, and `preview.3` — fully local-first and offline-capable with zero telemetry, no mandatory watchers, and no paid APIs.
+
+### Added (Cumulative Since `v1.8.0`)
+
+- **Modular 7-view local dashboard (`preview.3`, `src/server/dashboard*.ts`)**: `Overview`, `Memories` (paginated, searchable, active/superseded filtering via `/api/memories`), `Tasks`, `Continuity` (task-scoped copyable commands and drift status), `History` (`/api/diff` vs `HEAD` plus guarded destructive `Roll back…` via `POST /api/rollback`), `Diagnostics` (context budget, traces, graph, swarm), and `Settings` (theme + opt-in 10s auto-refresh). Strictly bound to `127.0.0.1`; standalone `hypersabmemory dashboard` does not start watchers or auto-checkpoints.
+- **One-command cross-agent session continuity (`preview.1`, `src/harness/sessionRecovery.ts`, `src/cli/recoverCommand.ts`)**: Automatic secret-redacted task-scoped snapshots (`.hypersabmemory/session_recovery.json`, `schemaVersion: 2`) distinguishing **observed**, **inferred**, and **unknown** fields; `hypersabmemory recover` with `--agent <id> --claim`, `--format text|handoff|markdown|json`, overwrite-safe `--write <path>` (`flag: 'wx'`), strict `--budget`, `--cwd`, `--json`, and `--explain`.
+- **Session-bound lease credentials (`preview.2`, `src/memory/sessionCredentials.ts`, `src/memory/taskLedger.ts`)**: Binds leases to `(agentId, sessionId, sha256(leaseToken))` inside `tasks-coordinator.sqlite` while keeping private 256-bit tokens outside the repository under OS user-private state (`0o700`/`0o600`). Blocks same-`agentId` takeovers and silent revision/generation adoption across CLI, `recover --claim`, MCP (`full` and `relay`), and `RelayLifecycleEngine`.
+- **Crash-consistent recoverable task persistence (`preview.2`, `src/memory/taskLedger.ts`)**: Durable `synchronous = FULL` journal (`tasks-journal.sqlite`) + `BEGIN IMMEDIATE` coordinator lock before replacing `tasks.json`, deterministic roll-forward/rollback recovery, and explicit `TASK_COMMIT_UNCERTAIN` / `bindingMode: "uncertain"` surfacing on divergence.
+- **Snapshot-cached hybrid search (`preview.1`, `src/memory/hybridSearch.ts`)**: Inverted posting index keyed by `ActiveMemorySnapshotToken` with redundant tokenization eliminated in fused `search()` (`2.27×` BM25 warm avg, `9.47×` fused warm avg on a 500-record corpus).
+- **Priority-based Unicode-safe context compression (`preview.1`, `src/harness/tokenCompressor.ts`)**: Fixes `0–24` token budget overflow, adds surrogate-pair-safe `sliceUtf16Safe()`, and preserves objectives, blockers, next actions, warnings, and delimiters via `compressStructuredSections()`.
+- **Updated public dashboard screenshots (`preview.3`)**: `docs/dashboard.png`, `docs/dashboard-tasks.png`, and `docs/dashboard-continuity.png` pinned to commit `8b4e1aa3e760966758145b99b686fe41530f694c`.
+
+### Fixed (Post-`v1.9.0-preview.3` Recovery Consistency Hardening — `7bb9233`, `1f0ff0c`)
+
+- **Unified task-scoped memory projection (`projectMemoryRecord()` in `src/harness/taskProjection.ts`)**: Enforces deterministic supersession filtering across `content`, `intent`, `errorsAndFixes`, `artifacts`, and `evidence` paths identically in `src/mcp/taskTools.ts` (`task_grounded_query`), `src/cli/recoverCommand.ts`, and `src/cli/handoffCommand.ts`.
+- **Multi-task handoff attribution & surviving-statement projection (`splitStatementUnits()` in `src/harness/taskProjection.ts`, `src/cli/handoffCommand.ts`)**: Splits statements across line, pipe (`|`), sentence, and semicolon boundaries; evaluates supersession against **all active tasks**; preserves surviving statements with per-task `retiredBy` attribution; and requires **explicit acceptance** (`acceptedBy`) rather than silently attributing non-retired statements in mixed records to a task.
+- **Active-pin decision classification (`src/harness/taskContext.ts`)**: `decisionPins` evaluates only non-`SUPERSEDED` pins (`activePins`) so retired pins do not distort `VERIFIED`/`DRIFTED` status.
+- **Task-scoped recovery file filtering (`src/harness/sessionRecovery.ts`)**: Filters `activeFile` and `modifiedFiles` through `projection.eligible(...)` when building task-scoped recovery snapshots.
+- **Clean JSON stdout on `recover --format json --write` (`src/cli/program.ts`)**: Routes the `✔ Wrote portable handoff` confirmation message to `stderr` in JSON mode so `stdout` remains strictly valid JSON; clarifies `--explain` help text (`not a complete retrieval trace`).
+- **Regression coverage (`tests/recoveryConsistency.test.ts`)**: Adds 846 lines of deterministic tests covering task-scoped projection, mixed-statement surviving attribution, multi-task supersession scoping, active-pin filtering, and JSON stdout purity.
+
+### Changed (Intentional Behavior Changes Since `v1.8.0`)
+
+- **Strict automatic supersession (`src/memory/temporalMemory.ts`)**: `remember()` auto-supersedes an active record only on normalized content equality **and** equivalent structured metadata; the legacy 48-character shared-prefix heuristic is removed. Use explicit `supersedeDecision()` / `supersedesIds` for replacement.
+- **Non-polluting, bounded, debounced watcher (`src/hooks/fileWatcher.ts`)**: File events no longer persist ephemeral `architecture` records into `memory_store.json`; tracking is bounded (`MAX_TRACKED_FILES = 200`) with trailing-edge debounce (`150 ms`).
+- **Tarball & maintenance hygiene**: Excludes `!dist/eval/relayProof.*` from published npm packages; upgrades dev-only `vite` to resolve `GHSA-p4f5-76q4-ffq7` (`npm audit` = `0`); aligns GitHub Actions to Node.js 24-native majors (`checkout@v7`, `setup-node@v6`, `upload-artifact@v7`, `download-artifact@v8`).
+
 ## [1.9.0-preview.3] - 2026-12-29
 
 Modular **7-view local dashboard redesign**, recovery/handoff task-ID fidelity, CLI active-claim warning parity, and onboarding/documentation updates on top of `v1.9.0-preview.2`.

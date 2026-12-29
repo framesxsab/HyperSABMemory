@@ -1,5 +1,7 @@
 # External Tester Guide — HyperSABMemory v1.9.0-preview.3 (5-Minute Workflow)
 
+> **Historical preview guide**: `v1.9.0-preview.3` has been promoted to the stable `v1.9.0` qualification candidate. For stable `v1.9.0` walkthroughs, see [DEMO_V190.md](DEMO_V190.md) and [README.md](../README.md).
+
 Thanks for testing **HyperSABMemory v1.9.0-preview.3**! This **5-minute walkthrough** runs locally in any Git repo with **zero** paid services, API keys, or background watchers.
 
 > Use the exact preview spec `hypersabmemory@1.9.0-preview.3`. Periodic auto-checkpoints remain **off by default**.
