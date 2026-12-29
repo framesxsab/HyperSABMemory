@@ -151,8 +151,8 @@ export interface AdversarialRecord {
 /**
  * F4 adversarial fixtures. negation: active "X dropped, migrated to Y" facts
  * plus a forgotten pure-X companion per query. superseded-stale: A←B←C chains
- * (shared >48-char prefix triggers remember()'s auto-supersede in seed order;
- * the last record per query is the chain tip C). artifact-linked: file-path
+ * (linked explicitly via supersedesIds in seed order; the last record per query
+ * is the chain tip C). artifact-linked: file-path
  * queries over facts carrying artifacts entries (path also in content so the
  * substring-based direct-engine path can match it).
  */
@@ -181,10 +181,24 @@ export const ADVERSARIAL_CLASSES: Record<AdversarialClassName, AdversarialRecord
 };
 
 export function seedAdversarialClasses(engine: TemporalMemoryEngine): void {
+  const lastChainIdByQuery = new Map<string, string>();
   for (const records of Object.values(ADVERSARIAL_CLASSES)) {
     for (const record of records) {
       if (record.role === 'stale') continue;
-      engine.remember(record.category, record.content, [record.id], record.artifacts?.length ? { artifacts: record.artifacts } : undefined);
+      const previousId = record.role === 'chain' ? lastChainIdByQuery.get(record.query) : undefined;
+      const structured = {
+        ...(record.artifacts?.length ? { artifacts: record.artifacts } : {}),
+        ...(previousId ? { supersedesIds: [previousId] } : {})
+      };
+      const saved = engine.remember(
+        record.category,
+        record.content,
+        [record.id],
+        Object.keys(structured).length > 0 ? structured : undefined
+      );
+      if (record.role === 'chain') {
+        lastChainIdByQuery.set(record.query, saved.id);
+      }
     }
   }
   for (const records of Object.values(ADVERSARIAL_CLASSES)) {

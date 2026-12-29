@@ -104,7 +104,7 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
   const drifted = pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED');
-  lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(task.nextAction) || '(not recorded)'));
+  lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(view.nextAction) || '(not recorded)'));
   const base = lines.join('\n');
   if (!pins) return base;
   // Never evict required facts to make room for derived status or a partial hunk.
@@ -198,13 +198,20 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   const showDetails = typeof options !== 'object' || options.includeDiff !== false;
   const projection = projectTask(task);
   const view = projection.active;
-  const notes = [task.nextAction, task.summary, ...view.decisions, ...task.checks].join('\n');
+  const notes = [view.nextAction, task.summary, ...view.decisions, ...task.checks].join('\n');
   const cold = new Map<string, number>();
   const current = (s: TaskSourceContentInspection) => {
     if (!projection.eligible(s.path)) return;
     if (!s.isProtectedMemoryFile) cold.set(s.path, TokenCompressor.estimateTokens(s.safeText ?? ''));
     const anchor = recordedLine(s, notes, workspaceDir, showDetails && anchors.size < 2);
-    if (anchor) anchors.set(s.path, anchor.excerpt && !projection.allowsStatement(anchor.excerpt) ? { line: anchor.line } : anchor);
+    if (anchor) {
+      if (anchor.excerpt) {
+        const filteredExcerpt = projection.filterStatementLines(anchor.excerpt);
+        anchors.set(s.path, filteredExcerpt ? { line: anchor.line, excerpt: filteredExcerpt } : { line: anchor.line });
+      } else {
+        anchors.set(s.path, anchor);
+      }
+    }
     onContent?.(s);
   };
   const historicalLinks = new Map<string, string>();
@@ -259,8 +266,9 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
         if (verifyQuotedTextClaim({ ...ref, status: 'current', content: lines.join('\n') }, excerpt).status !== 'supported') continue;
         const rationaleLine = lines[index + 1];
         const rationaleMatch = rationaleLine?.length <= 320 && !rationaleLine.includes('<!--') && !rationaleLine.includes('-->') ? rationaleLine.match(/^Rationale: (\S(?:.*\S)?)$/) : null;
-        const rationale = rationaleMatch && projection.allowsStatement(rationaleMatch[1]) ? rationaleMatch : null;
-        decisionEvidence.push({ decision, sourcePath: ref.path, sha256: ref.sha256, line: index + 1, excerpt, ...(rationale ? { rationale: { text: rationale[1], line: index + 2, excerpt: rationaleLine } } : {}) });
+        const filteredRationale = rationaleMatch ? projection.filterStatementLines(rationaleMatch[1]) : '';
+        const rationale = rationaleMatch && filteredRationale ? filteredRationale : null;
+        decisionEvidence.push({ decision, sourcePath: ref.path, sha256: ref.sha256, line: index + 1, excerpt, ...(rationale ? { rationale: { text: rationale, line: index + 2, excerpt: `Rationale: ${rationale}` } } : {}) });
       }
     }
     const checked = new Map<string, TaskSourceInspection>();
@@ -286,12 +294,17 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
   if (estimatedTokens > TASK_CAPSULE_TOKEN_BUDGET) throw new TaskContextError(estimatedTokens);
   const decisionPins = task.decisions.map(decision => {
     const link = decisionEvidence.find(e => e.decision === decision);
-    const path = historicalLinks.get(decision) ?? link?.sourcePath;
-    const pins = path ? inspections.filter(p => p.path === path) : inspections;
-    const classification = !projection.allowsDecision(decision) ||
-      (pins.length && pins.every(p => p.classification === 'SUPERSEDED')) ? 'SUPERSEDED' as const :
-      pins.length && !pins.some(p => p.classification === 'DRIFTED') ? 'VERIFIED' as const : 'DRIFTED' as const;
-    return { decision, classification, paths: pins.map(p => p.path) };
+    const linkedPath = historicalLinks.get(decision) ?? link?.sourcePath;
+    const pins = linkedPath ? inspections.filter(p => p.path === linkedPath) : inspections;
+    if (!projection.allowsDecision(decision) || (pins.length && pins.every(p => p.classification === 'SUPERSEDED'))) {
+      return { decision, classification: 'SUPERSEDED' as const, paths: pins.map(p => p.path) };
+    }
+    // Contradictory/conflicting decisions MUST NEVER be classified VERIFIED even when source bytes match.
+    const activePins = pins.filter(p => p.classification !== 'SUPERSEDED');
+    if (conflicts.length > 0 || !activePins.length || activePins.some(p => p.classification === 'DRIFTED')) {
+      return { decision, classification: 'DRIFTED' as const, paths: activePins.map(p => p.path) };
+    }
+    return { decision, classification: 'VERIFIED' as const, paths: activePins.map(p => p.path) };
   });
   const changed = inspections.filter(pin => pin.classification === 'DRIFTED');
   const warnings = changed.map(({ path, status, detail }) =>

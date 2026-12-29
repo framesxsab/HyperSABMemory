@@ -32,6 +32,8 @@ import { registerTaskCommands } from './taskCommands.js';
 import { runDoctor } from './doctor.js';
 import { runEvalCommand } from './evalCommand.js';
 import { buildHandoffBrief } from './handoffCommand.js';
+import { runRecover, type RecoverFormat } from './recoverCommand.js';
+import { captureSessionRecovery } from '../harness/sessionRecovery.js';
 import { removeInjection } from './removeCommand.js';
 import { setupNextStepsFlow } from './setupOutput.js';
 
@@ -68,6 +70,8 @@ program
     '\nPreview flags:\n' +
       '  setup --zero-tax            Skip static rule files (AGENTS.md) and report schema/rule token overhead\n' +
       '  setup --native-hooks        Opt-in experimental warm Codex mcp_tool lifecycle hooks\n' +
+      '  recover [--task <id>] [--agent <id> --claim] [--format text|handoff|json] [--write <path> [--force]]\n' +
+      '                              Task-scoped session recovery & cross-agent handoff (never overwrites without --force)\n' +
       '  handoff --task <id> --surgical [--slice-mode full|framing-only]\n' +
       '                              Opt-in <=600-token verified AST edit slice (default: full)\n' +
       '  remove --purge-data         Explicitly delete .hypersabmemory/ task and memory data (preserved by default)\n'
@@ -137,7 +141,7 @@ program
 program
   .command('watch')
   .alias('start')
-  .description('Start real-time file watcher hook and 3-5 min hyperfrequent auto-commit engine')
+  .description('Start opt-in file watcher hook and periodic auto-commit engine (default: 3m interval; off until started)')
   .option('-i, --interval <minutes>', 'Auto-commit interval in minutes', '3')
   .option('-d, --dashboard', 'Also launch the live web dashboard at http://localhost:4321')
   .option('-p, --port <port>', 'Dashboard port (with --dashboard)', '4321')
@@ -200,6 +204,103 @@ program
       console.log(`  ${picocolors.green(entry.hash)}  ${entry.date}  ${entry.message}`);
     }
     console.log(picocolors.gray(`\nPreview a rollback with: hypersabmemory diff <hash>`));
+  });
+
+// Command: recover (Unified cross-agent session recovery)
+program
+  .command('recover')
+  .description('One-command session recovery & cross-agent continuity (auto-selects sole active task; flags unclean exits & stale evidence)')
+  .option('--task <id>', 'Select a specific task ID or unique prefix when multiple active tasks exist')
+  .option('--agent <id>', 'Agent identity when switching/claiming (e.g. codex, claude-code, antigravity, gemini-cli)')
+  .option('--session <id>', 'Session ID binding/renewing ownership on --claim (or set HYPERSABMEMORY_SESSION_ID)')
+  .option('--lease-token <token>', 'Lease ownership credential when renewing on --claim (or set HYPERSABMEMORY_LEASE_TOKEN)')
+  .option('--claim', 'Acquire or renew the active task lease during recovery (safe conflict check)', false)
+  .addOption(new Option('--format <format>', 'Output format').choices(['text', 'handoff', 'markdown', 'json']).default('text'))
+  .option('--json', 'Alias for --format json', false)
+  .option('--cwd <path>', 'Run recovery against a different workspace directory')
+  .option('--budget <tokens>', 'Strict estimated-token budget (default: 600 for text/handoff; unbounded valid JSON unless set)')
+  .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace (refuses overwrite unless --force)')
+  .option('--force', 'Allow overwriting an existing --write target file atomically', false)
+  .option('--explain', 'Include retained vs excluded data transparency policy (not a complete retrieval trace)', false)
+  .action((options: {
+    task?: string;
+    agent?: string;
+    session?: string;
+    leaseToken?: string;
+    claim?: boolean;
+    format: RecoverFormat;
+    json?: boolean;
+    cwd?: string;
+    budget?: string;
+    write?: string;
+    force?: boolean;
+    explain?: boolean;
+  }) => {
+    const effectiveFormat: RecoverFormat = options.json ? 'json' : options.format;
+    try {
+      const targetDir = options.cwd ? path.resolve(options.cwd) : process.cwd();
+      if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+        if (effectiveFormat === 'json') {
+          console.error(JSON.stringify({ ok: false, code: 'INVALID_CWD', error: `Invalid --cwd directory: ${options.cwd}` }));
+        } else {
+          console.error(picocolors.red(`✖ Invalid --cwd directory: ${options.cwd}`));
+        }
+        process.exitCode = 1;
+        return;
+      }
+      let budget: number | undefined;
+      if (options.budget !== undefined) {
+        const parsedBudget = Number(options.budget);
+        if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
+          if (effectiveFormat === 'json') {
+            console.error(JSON.stringify({ ok: false, code: 'INVALID_BUDGET', error: 'Invalid --budget: expected a non-negative integer token count.' }));
+          } else {
+            console.error(picocolors.red('✖ Invalid --budget: expected a non-negative integer token count.'));
+          }
+          process.exitCode = 1;
+          return;
+        }
+        budget = Math.floor(parsedBudget);
+      }
+      const result = runRecover(targetDir, {
+        taskId: options.task,
+        agent: options.agent,
+        sessionId: options.session,
+        leaseToken: options.leaseToken,
+        claim: options.claim === true,
+        format: effectiveFormat,
+        ...(budget !== undefined ? { budget } : {}),
+        writePath: options.write,
+        force: options.force === true,
+        explain: options.explain === true
+      });
+      console.log(result.output);
+      if (result.claimedTask?.sessionId && result.claimedTask.sessionIdGenerated && effectiveFormat !== 'json') {
+        console.log(picocolors.yellow(
+          `  Session ID: ${result.claimedTask.sessionId} (credential stored privately). Reuse it with --session ${result.claimedTask.sessionId} or set HYPERSABMEMORY_SESSION_ID=${result.claimedTask.sessionId}`
+        ));
+      }
+      if (result.writtenFile) {
+        const msg = `\n✔ Wrote portable handoff to ${result.writtenFile}`;
+        if (effectiveFormat === 'json') {
+          console.error(msg.trimStart());
+        } else {
+          console.log(picocolors.green(msg));
+        }
+      }
+      if (result.ambiguousSelection && effectiveFormat !== 'json') {
+        process.exitCode = 2;
+      }
+    } catch (err) {
+      const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
+      const message = err instanceof Error ? err.message : String(err);
+      if (effectiveFormat === 'json') {
+        console.error(JSON.stringify({ ok: false, code, error: message }));
+      } else {
+        console.error(picocolors.red(`✖ Recover failed [${code}]: ${message}`));
+      }
+      process.exitCode = 1;
+    }
   });
 
 // Command: handoff
@@ -374,14 +475,32 @@ program
       }
     }
     const activeTasks = readActiveTasks(root).length;
+    const recovery = captureSessionRecovery(root);
     console.log(picocolors.cyan(`\nLocal store: ${activeRecords} active memory record(s), ${activeTasks} active task(s)`));
-    console.log(picocolors.cyan('\nAgent tools:'));
+    console.log(
+      picocolors.cyan(
+        `Session continuity: ${recovery.recoveryStatus}` +
+        (recovery.uncleanTerminationDetected ? ' (unclean exit detected)' : '') +
+        (recovery.staleSources.length > 0 ? ` | ${recovery.staleSources.length} stale source(s)` : '')
+      )
+    );
+    if (recovery.observed.objective) {
+      console.log(picocolors.gray(`  Objective: ${recovery.observed.objective}`));
+    }
+    if (recovery.observed.nextActions.length > 0) {
+      console.log(picocolors.gray(`  Next action: ${recovery.observed.nextActions[0]}`));
+    }
+    if ((recovery.recoveryStatus === 'git_only' || recovery.recoveryStatus === 'empty') && activeTasks === 0) {
+      console.log(picocolors.gray(`  Start tracking: ${formatCliInvocation()} task start "<goal>" --next "<action>"`));
+    }
+    console.log(picocolors.gray('  Retained locally: tasks, bounded file paths, SHA-256 pins, redacted status (never secrets or raw transcripts).'));
+    console.log(picocolors.cyan('\nAgent tools (17 interactive; full profile also registers opt-in hypersabmemory_lifecycle_event = 18):'));
     for (const tool of MCP_TOOL_FLOW) {
       console.log(picocolors.gray(`  ${tool}`));
     }
     if (anyUnwired) {
       const cli = formatCliInvocation();
-      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --mcp-only\`) then run \`${cli} doctor\` and reload the IDE.\n`));
+      console.log(picocolors.cyan(`\nIf a host is unwired, run \`${cli} connect\` (or \`setup --all\` / \`setup --targets cursor,vscode,claude\`) then run \`${cli} doctor\` and reload the IDE.\n`));
     } else {
       console.log(picocolors.cyan(`\nRun \`${formatCliInvocation()} doctor\` to test the live MCP handshake.\n`));
     }

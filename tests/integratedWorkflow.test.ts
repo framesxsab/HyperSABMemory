@@ -56,7 +56,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
     const runCliCheckpoint = () => new Promise<{ code: number; stdout: string }>((resolve, reject) => {
       const child = spawn(
         process.execPath,
-        [cliEntry, 'task', 'checkpoint', started.shortId, '--summary', 'from-cli', '--revision', '1', '--agent', 'shared-owner', '--json'],
+        [cliEntry, 'task', 'checkpoint', started.shortId, '--summary', 'from-cli', '--revision', '1', '--agent', 'shared-owner', '--session', started.sessionId!, '--json'],
         { cwd: ws, stdio: ['ignore', 'pipe', 'pipe'] }
       );
       let stdout = '';
@@ -75,6 +75,8 @@ describe('combined workflow + adaptive intelligence integration', () => {
         `const res = executeTaskTool(${JSON.stringify(ws)}, ledger, 'hypersabmemory_task_checkpoint', ${JSON.stringify({
           taskId: started.task.id,
           agentId: 'shared-owner',
+          sessionId: started.sessionId,
+          leaseToken: started.leaseToken,
           expectedRevision: 1,
           leaseGeneration: started.task.leaseGeneration,
           summary: 'from-mcp'
@@ -138,7 +140,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
         rememberDecisions: true,
         release: true
       })),
-      { selector: started.shortId, agent: 'codex-s1' }
+      { selector: started.shortId, agent: 'codex-s1', sessionId: started.sessionId }
     );
     expect(handedOff.released).toBe(true);
     expect(handedOff.task.revision).toBe(2);
@@ -208,6 +210,8 @@ describe('combined workflow + adaptive intelligence integration', () => {
     const unlinked = ledger.checkpoint({
       taskId: resumed.task.id,
       agentId: 'antigravity-s2',
+      sessionId: resumed.sessionId,
+      leaseToken: resumed.leaseToken,
       expectedRevision: resumed.task.revision,
       leaseGeneration: resumed.task.leaseGeneration,
       evidencePaths: ['src/matcher.ts']
@@ -232,7 +236,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
         clearIssues: true,
         complete: true
       })),
-      { selector: started.shortId, agent: 'antigravity-s2' }
+      { selector: started.shortId, agent: 'antigravity-s2', sessionId: resumed.sessionId, leaseToken: resumed.leaseToken, revision: unlinked.revision, leaseGeneration: unlinked.leaseGeneration }
     );
     expect(completed.task.state).toBe('reported_complete');
     const donePayload = JSON.parse(executeTaskTool(ws, ledger, 'hypersabmemory_task_context', {
@@ -242,7 +246,7 @@ describe('combined workflow + adaptive intelligence integration', () => {
       focus: 'fix matcher boundary'
     })!.content[0].text) as { experience?: unknown };
     expect(donePayload.experience).toBeUndefined();
-  });
+  }, 15_000);
 
   it('guards gitStatusExecutable against UNC paths, relative PATH entries, and workspace-local git.exe', () => {
     const ws = makeTempDir('hm-git-exe-');

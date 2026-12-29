@@ -13,3 +13,23 @@ Use the current source and tests to verify any recovered context. Treat stale or
 In clients that surface tools but lack MCP resource browsing, provide the task ID when handing off. Use the same workspace directory for the server and the agent. A handoff can be used with only the task-context and evidence-query tools enabled.
 
 > **Evaluating the unpublished `1.6.0-preview.1` candidate (`13f59690`)?** Request a file-scoped brief with `{"brief": true, "includePaths": ["<target-file>"]}`. Its scope applies to this brief. Grounded follow-ups use the task's captured references. Reread modified files and [refresh their task references](WORKFLOWS.md#workflow-c--recovering-from-modified-files--stale-evidence) before querying current evidence. [Windows install and first task](EXPERIMENTAL_INSTALL.md)
+
+## Cross-Agent Recovery & Host Capabilities (`v1.9.0` development)
+
+Use one command from any terminal to resume interrupted work or switch coding agents without memorizing task IDs:
+
+```bash
+hypersabmemory recover                                      # Concise status, warnings & next action
+hypersabmemory recover --format handoff --write HANDOFF.md  # Portable Markdown (refuses overwrite unless --force)
+hypersabmemory recover --agent codex --claim                # Acquire/renew unambiguous active task lease
+hypersabmemory recover --format json --explain              # Machine-readable observed/inferred/unknown report
+```
+
+| Host | MCP Support | Lifecycle Hooks | Fallback | Honest Limitation |
+| --- | --- | --- | --- | --- |
+| **OpenAI Codex** | `.codex` / MCP stdio (`relay` or `full`) | Opt-in experimental warm `mcp_tool` hooks (`--native-hooks`) with private `channelToken` | `recover --format handoff --write HANDOFF.md` | No cold CLI hooks by default; advisory-only without private channel secret |
+| **Claude Code** | `.mcp.json` (JSON/JSONC, auto-wired by `setup`/`connect`) | Advisory-only (no native hook write plan emitted) | `recover --format handoff --write HANDOFF.md` | No automatic mid-turn denial hooks |
+| **Gemini / Antigravity** | MCP stdio + `.agents/skills/hypersabmemory/SKILL.md` | Advisory-only (`gemini-cli` native hooks not wired) | `recover --format handoff --write HANDOFF.md` | Skill provides guidance; Gemini CLI uses MCP or portable handoff |
+| **Generic terminal / IDE** | Optional (works fully offline without MCP) | Incremental `FileWatcherHook` snapshots when `watch` is running | `recover --format handoff` | Requires manual `recover`/`handoff` invocation when no watcher/MCP host is running |
+
+When multiple unfinished tasks exist, `recover` lists all candidates (exit code `2`) and refuses blind `--claim` until `--task <shortId>` is passed. Modified pinned files invalidate outdated evidence and replace stale next-action text with a re-read warning.

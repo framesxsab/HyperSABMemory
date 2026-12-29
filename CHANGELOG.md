@@ -6,6 +6,124 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-29
+
+Promotes HyperSABMemory `1.9.0` to stable release (`latest` candidate) from the published `v1.9.0-preview.3` baseline (`fd8bc241f54a9457acc807f0cc98145f498ed525`) with post-preview.3 **recovery consistency and handoff attribution hardening** (`7bb9233`, `1f0ff0c`; `srcChangedFromPreview: true`). Combines every improvement delivered across `preview.1`, `preview.2`, and `preview.3` — fully local-first and offline-capable with zero telemetry, no mandatory watchers, and no paid APIs.
+
+### Added (Cumulative Since `v1.8.0`)
+
+- **Modular 7-view local dashboard (`preview.3`, `src/server/dashboard*.ts`)**: `Overview`, `Memories` (paginated, searchable, active/superseded filtering via `/api/memories`), `Tasks`, `Continuity` (task-scoped copyable commands and drift status), `History` (`/api/diff` vs `HEAD` plus guarded destructive `Roll back…` via `POST /api/rollback`), `Diagnostics` (context budget, traces, graph, swarm), and `Settings` (theme + opt-in 10s auto-refresh). Strictly bound to `127.0.0.1`; standalone `hypersabmemory dashboard` does not start watchers or auto-checkpoints.
+- **One-command cross-agent session continuity (`preview.1`, `src/harness/sessionRecovery.ts`, `src/cli/recoverCommand.ts`)**: Automatic secret-redacted task-scoped snapshots (`.hypersabmemory/session_recovery.json`, `schemaVersion: 2`) distinguishing **observed**, **inferred**, and **unknown** fields; `hypersabmemory recover` with `--agent <id> --claim`, `--format text|handoff|markdown|json`, overwrite-safe `--write <path>` (`flag: 'wx'`), strict `--budget`, `--cwd`, `--json`, and `--explain`.
+- **Session-bound lease credentials (`preview.2`, `src/memory/sessionCredentials.ts`, `src/memory/taskLedger.ts`)**: Binds leases to `(agentId, sessionId, sha256(leaseToken))` inside `tasks-coordinator.sqlite` while keeping private 256-bit tokens outside the repository under OS user-private state (`0o700`/`0o600`). Blocks same-`agentId` takeovers and silent revision/generation adoption across CLI, `recover --claim`, MCP (`full` and `relay`), and `RelayLifecycleEngine`.
+- **Crash-consistent recoverable task persistence (`preview.2`, `src/memory/taskLedger.ts`)**: Durable `synchronous = FULL` journal (`tasks-journal.sqlite`) + `BEGIN IMMEDIATE` coordinator lock before replacing `tasks.json`, deterministic roll-forward/rollback recovery, and explicit `TASK_COMMIT_UNCERTAIN` / `bindingMode: "uncertain"` surfacing on divergence.
+- **Snapshot-cached hybrid search (`preview.1`, `src/memory/hybridSearch.ts`)**: Inverted posting index keyed by `ActiveMemorySnapshotToken` with redundant tokenization eliminated in fused `search()` (`2.27×` BM25 warm avg, `9.47×` fused warm avg on a 500-record corpus).
+- **Priority-based Unicode-safe context compression (`preview.1`, `src/harness/tokenCompressor.ts`)**: Fixes `0–24` token budget overflow, adds surrogate-pair-safe `sliceUtf16Safe()`, and preserves objectives, blockers, next actions, warnings, and delimiters via `compressStructuredSections()`.
+- **Updated public dashboard screenshots (`preview.3`)**: `docs/dashboard.png`, `docs/dashboard-tasks.png`, and `docs/dashboard-continuity.png` pinned to commit `8b4e1aa3e760966758145b99b686fe41530f694c`.
+
+### Fixed (Post-`v1.9.0-preview.3` Recovery Consistency Hardening — `7bb9233`, `1f0ff0c`)
+
+- **Unified task-scoped memory projection (`projectMemoryRecord()` in `src/harness/taskProjection.ts`)**: Enforces deterministic supersession filtering across `content`, `intent`, `errorsAndFixes`, `artifacts`, and `evidence` paths identically in `src/mcp/taskTools.ts` (`task_grounded_query`), `src/cli/recoverCommand.ts`, and `src/cli/handoffCommand.ts`.
+- **Multi-task handoff attribution & surviving-statement projection (`splitStatementUnits()` in `src/harness/taskProjection.ts`, `src/cli/handoffCommand.ts`)**: Splits statements across line, pipe (`|`), sentence, and semicolon boundaries; evaluates supersession against **all active tasks**; preserves surviving statements with per-task `retiredBy` attribution; and requires **explicit acceptance** (`acceptedBy`) rather than silently attributing non-retired statements in mixed records to a task.
+- **Active-pin decision classification (`src/harness/taskContext.ts`)**: `decisionPins` evaluates only non-`SUPERSEDED` pins (`activePins`) so retired pins do not distort `VERIFIED`/`DRIFTED` status.
+- **Task-scoped recovery file filtering (`src/harness/sessionRecovery.ts`)**: Filters `activeFile` and `modifiedFiles` through `projection.eligible(...)` when building task-scoped recovery snapshots.
+- **Clean JSON stdout on `recover --format json --write` (`src/cli/program.ts`)**: Routes the `✔ Wrote portable handoff` confirmation message to `stderr` in JSON mode so `stdout` remains strictly valid JSON; clarifies `--explain` help text (`not a complete retrieval trace`).
+- **Regression coverage (`tests/recoveryConsistency.test.ts`)**: Adds 846 lines of deterministic tests covering task-scoped projection, mixed-statement surviving attribution, multi-task supersession scoping, active-pin filtering, and JSON stdout purity.
+
+### Changed (Intentional Behavior Changes Since `v1.8.0`)
+
+- **Strict automatic supersession (`src/memory/temporalMemory.ts`)**: `remember()` auto-supersedes an active record only on normalized content equality **and** equivalent structured metadata; the legacy 48-character shared-prefix heuristic is removed. Use explicit `supersedeDecision()` / `supersedesIds` for replacement.
+- **Non-polluting, bounded, debounced watcher (`src/hooks/fileWatcher.ts`)**: File events no longer persist ephemeral `architecture` records into `memory_store.json`; tracking is bounded (`MAX_TRACKED_FILES = 200`) with trailing-edge debounce (`150 ms`).
+- **Tarball & maintenance hygiene**: Excludes `!dist/eval/relayProof.*` from published npm packages; upgrades dev-only `vite` to resolve `GHSA-p4f5-76q4-ffq7` (`npm audit` = `0`); aligns GitHub Actions to Node.js 24-native majors (`checkout@v7`, `setup-node@v6`, `upload-artifact@v7`, `download-artifact@v8`).
+
+## [1.9.0-preview.3] - 2026-12-29
+
+Modular **7-view local dashboard redesign**, recovery/handoff task-ID fidelity, CLI active-claim warning parity, and onboarding/documentation updates on top of `v1.9.0-preview.2`.
+
+### Added
+
+- **Modular 7-view local dashboard (`src/server/dashboardPage.ts`, `dashboardStyles.ts`, `dashboardRenderers.ts`, `dashboardClient.ts`, `dashboardServer.ts`)**: Replaces the single-page legacy UI with `Overview`, `Memories`, `Tasks`, `Continuity`, `History`, `Diagnostics`, and `Settings` views — strictly loopback-bound (`127.0.0.1`), local-only, no telemetry, accessible navigation, light/dark/system theme, and opt-in 10s auto-refresh that pauses when the tab is hidden.
+- **Paginated `/api/memories` and `/api/diff` endpoints**: Supports bounded search, category/state filtering (including `superseded` while excluding forgotten records), secret redaction, and `HEAD` diff preview with loopback `Host` and `GET`-only guards.
+- **Updated dashboard screenshots**: Replaced outdated `docs/dashboard.png` (Overview) and added `docs/dashboard-tasks.png` (Tasks) and `docs/dashboard-continuity.png` (Continuity) captured from realistic sample data (`acme-payments`).
+
+### Fixed
+
+- **Copyable command task-ID preservation (`src/server/dashboardRenderers.ts`, `src/server/dashboardClient.ts`)**: All three copyable recovery/handoff commands (`recover --format handoff --write HANDOFF.md`, `recover`, `handoff --surgical`) now preserve the explicitly selected `--task <id>` validated via `safeTaskId()`, and guard `handoff --surgical` against mismatched recovery payloads.
+- **Recovery warning parity with CLI `isFreshCleanActiveClaim` (`src/server/dashboardRenderers.ts`, `src/server/dashboardClient.ts`)**: Cleanly released and re-claimed tasks display `active lease` (`prov-unknown`) and `Active lease held — not yet released.` instead of false `unclean exit` alarms, while genuine interruptions, corrupt snapshots, stale-source warnings, and expired leases (`lease expired` / `prov-fail`) remain preserved.
+- **Launch & safety documentation (`README.md`, `docs/WORKFLOWS.md`, `docs/DEMO_V190.md`, `docs/PREVIEW_TESTER_GUIDE.md`)**: Corrected launch docs to use standalone `hypersabmemory dashboard` without activating watchers (removing `(or watch -d)` from `docs/WORKFLOWS.md`), and explicitly documented that the **History** view exposes a destructive `Roll back…` operation (`POST /api/rollback`) rather than describing the entire dashboard as read-only.
+
+## [1.9.0-preview.2] - 2026-12-28
+
+Coordination integrity and reliability hardening release addressing two independent Codex reviews of `v1.9.0-preview.1`.
+
+### Fixed (P0 — Session Ownership Integrity)
+
+- **Session-bound lease credentials (`src/memory/sessionCredentials.ts`, `src/memory/taskLedger.ts`)**: Separates reusable agent identity (`agentId`) from per-session ownership identity (`sessionId` + 256-bit `leaseToken`). Only the domain-separated SHA-256 hash of `leaseToken` is stored in the `task_leases` table inside `tasks-coordinator.sqlite` (same `BEGIN IMMEDIATE` transaction as `tasks.json`, zero `tasks.json` schema break, zero plaintext tokens in ledgers or logs). Private credentials are stored under OS user-private state (`0o700`/`0o600`, keyed by `(canonicalWorkspace, taskId, sessionId)` — never by `agentId` alone).
+- **Eliminated same-name takeover & silent credential adoption (`src/memory/taskLedger.ts`, `src/cli/taskWorkflow.ts`, `src/cli/recoverCommand.ts`, `src/hooks/relayLifecycle.ts`, `src/mcp/taskTools.ts`)**:
+  - `TaskLedger.claim(action: 'acquire')` now rejects **every** active unexpired lease with `CLAIM_CONFLICT`, including same-`agentId` attempts.
+  - `checkpointTask()` and `releaseTask()` never silently adopt `current.revision` or `current.leaseGeneration` from `tasks.json`. Session-bound leases require matching `sessionId` + `leaseToken` (`SESSION_OWNERSHIP_REQUIRED` / `SESSION_OWNERSHIP_CONFLICT`); unbound legacy leases require explicit `--revision` and `--lease-gen`.
+  - `resumeTask()` and `recover --claim` renew an active lease only when the caller holds the matching session credential.
+  - Added `--session <id>`, `--lease-token <token>`, and `--lease-gen <n>` across CLI `task` and `recover` commands (`HYPERSABMEMORY_SESSION_ID` / `HYPERSABMEMORY_LEASE_TOKEN` env support) and optional `sessionId` / `leaseToken` in MCP `full` and `relay` task tool schemas.
+  - `RelayLifecycleEngine.recordObservedCheckpoint()` enforces session credentials instead of silently adopting ledger revision/generation.
+  - Coordinator/ledger mismatches (`task_leases` vs `tasks.json`) fail closed with `OWNERSHIP_CONFLICT`.
+
+### Fixed (P1 — Supersession Precision)
+
+- **Deterministic Unicode-aware statement semantics (`src/harness/taskProjection.ts`)**: Replaces ASCII `\w` substring matching with Unicode NFC normalization, collapsed whitespace matching, `\p{L}\p{N}_` boundaries, hyphenated identifier protection (`cache-v2`), direct inline negation exemption (`Do not use old cache`, `Never use old cache`), and post-qualified/exception exemption (`Use old cache only in fixtures`, `Use old cache except when offline`, `Use old cache unless invalidated`, `Use old cache for testing`, `Use old cache (fixtures only)`). Adds `filterStatementLines()` for mixed multi-line evidence while preserving all previous leak protections (`Decision:`, `Rationale:`, `1|`, `L2:`, `Supersedes <retired>`, `Do not revert to <retired>`, `Replaced <retired> because ...`), historical records, and source bytes.
+
+### Fixed (P1 — Context Reliability)
+
+- **Contradictory decision classification (`src/harness/taskContext.ts`)**: `decisionPins` no longer marks decisions `VERIFIED` when unresolved conflicts exist.
+- **Corrupt graph visibility (`src/memory/structuralGraph.ts`)**: Corrupt or unreadable `graph.json` now sets `corrupt: true` / `error` and surfaces an explicit warning in `getGraphSummary()` instead of silently reporting `0 nodes mapped | Graph active`.
+- **Dashboard supersession & drift filtering (`src/server/dashboardServer.ts`)**: Excludes `SUPERSEDED` sources from `staleSources` and filters `nextAction` via `projectTask()`.
+- **Upgrade regression baseline (`scripts/upgrade-regression.mjs`)**: Added published `1.9.0-preview.1` alongside `1.4.0`, `1.4.1`, `1.5.0-preview.1`, and `1.8.0`.
+
+## [1.9.0-preview.1] - 2026-12-27
+
+Opt-in developer preview (`--tag preview`) delivering **intelligent session continuity**, **task-scoped secret-redacted recovery**, **one-command cross-agent handoffs**, **priority-based context compression**, and **snapshot-cached hybrid search** — fully local-first and offline-capable with zero paid services required.
+
+### Fixed (v1.9.0-preview.1 Distribution & Dogfooding Hardening)
+
+- **Git porcelain filename parsing (`src/harness/sessionRecovery.ts`)**: Switched `readGitState()` to NUL-delimited `git status --porcelain -z -uno` and `git ls-files --others --exclude-standard -z` without `.trim()`, preventing the leading character of the first modified filename from being dropped and handling spaces/renames cleanly.
+- **Active-lease vs unclean-exit accuracy (`src/cli/recoverCommand.ts`)**: `recover --claim` now preserves the pre-claim termination state (never reporting a false `UNCLEAN EXIT` after a clean `task release`). Subsequent `recover --format handoff` / text reads while that cleanly acquired lease remains active display `(active lease — not yet released)` / `ACTIVE LEASE` instead of warning that the prior session crashed; claiming an actually interrupted task tags `*_after_unclean` so genuine interruption warnings remain visible until a clean release (and expired leases always warn).
+- **Compression & recovery UX (`src/harness/tokenCompressor.ts`, `src/cli/recoverCommand.ts`, `src/cli/program.ts`, `src/memory/taskLedger.ts`, `src/cli/taskWorkflow.ts`, `src/cli/memoryCommands.ts`, `src/cli/setupOutput.ts`)**: Eliminated empty trailing headings under tight budgets, interpolated `${estimatedTokens}/${MAX_CAPSULE_TOKENS}` in `CAPSULE_BUDGET_EXCEEDED`, prioritized non-seeded decisions over `[seeded]` layout facts in `recover`, added `--cwd <path>` and `--json` aliases on `recover`, added `task start` guidance on `empty`/`git_only` states in `recover`/`status`, added `--tags <csv>` alias on `remember`, clarified single-host default and 17 interactive / 18 total `full`-profile MCP tools, reconciled `Rules.md` `R-2` and `watch` help text, and excluded `!dist/eval/relayProof.*` from published npm tarballs.
+- **Upgrade regression baseline (`scripts/upgrade-regression.mjs`)**: Added published `1.8.0` alongside `1.4.0`, `1.4.1`, and `1.5.0-preview.1`.
+
+### Fixed (v1.9.0 Hardening — Codex Review Defects 1–9)
+
+- **Task-scoped, revision-aware recovery (`schemaVersion: 2`, `src/harness/sessionRecovery.ts`)**: Segregated snapshots strictly under `tasks[taskId]` and `unscoped`, preventing cross-task leakage of decisions, checks, files, blockers, or next actions (preserving original path casing). Added `withFileLock` + `writeAtomicText` concurrency safety, corrupt-snapshot backup/warning (`.corrupt.bak`), and in-memory migration of legacy `v1` snapshots.
+- **Supersession & drift suppression**: Applied `projectTask()` to both authoritative task fields and task-scoped snapshot fields so superseded decisions/paths never reappear. When pinned sources drift, obsolete task and snapshot next actions are suppressed completely rather than coexisting with drift warnings.
+- **Single next-action slot & clean release lifecycle (`src/cli/taskWorkflow.ts`)**: Replaced accumulating `nextActions` arrays with a single current `nextAction` slot so replaced actions retire immediately. Explicit `releaseTask()` now records `cleanExit: true` (no false `UNCLEAN EXIT`). `checkpointTask()` replaces task-scoped lists atomically from projected authoritative state (`replaceLists: true`).
+- **Centralized secret redaction across CLI, Markdown, JSON, and dashboard (`sessionRecovery.ts`, `recoverCommand.ts`, `dashboardServer.ts`)**: Scrubbed task objectives, `openIssues`, candidate tasks, git subjects/branches, owners, memory facts, and `/api/tasks` + `/api/recovery` responses (covering `sk-`/`ghp_`/`glpat-`/`AIza`/`hf_`/JWTs/`*_API_KEY`/`*_SECRET`/`*_TOKEN`/`*_PASSWORD`/credential URLs).
+- **Fail-closed CLI safety (`src/cli/recoverCommand.ts`, `src/cli/program.ts`)**: Unknown `--task` IDs fail closed (`TASK_NOT_FOUND`, exit `1`) without returning unrelated snapshot data; `--write <path>` refuses to overwrite existing files (`HANDOFF_FILE_EXISTS`, `flag: 'wx'`) unless `--force` is passed explicitly; constrained `--format json --budget <n>` only emits valid JSON or exits `1` with `BUDGET_TOO_SMALL` (never truncating JSON mid-string); completed tasks reject `--claim` (`TASK_COMPLETE`).
+- **Fair baseline comparison (`scripts/validate-continuity.mjs`)**: Compares current hardened `v1.9.0` against the actual compiled `5c6ff2d` commit (via `git archive`) and manual `HANDOFF.md`, labelling metrics as `measured`, `simulated`, or `unavailable`.
+
+### Added (v1.9.0 — Intelligent Session Continuity, Unpublished)
+
+- **Automatic secret-redacted session recovery (`src/harness/sessionRecovery.ts`)**: Atomically persists bounded observable session state (`.hypersabmemory/session_recovery.json`) incrementally from `FileWatcherHook` (paths only, never file contents or durable memory facts), authenticated `RelayLifecycleEngine` transitions (`after` pass checks, `compact`), and `taskWorkflow` (`startTask`, `checkpointTask`). Distinguishes **observed**, **inferred**, and **unknown** fields explicitly — never fabricates missing objectives or next actions, redacts credentials/keys/tokens/URL passwords, and excludes `.env`/`.pem`/`.key` paths. Marks clean exit on watcher `stop()` and task release/completion so unclean terminations are detected automatically.
+- **One-command cross-agent continuity (`hypersabmemory recover`, `src/cli/recoverCommand.ts`)**: Auto-selects the sole active task without requiring a task ID, lists candidates safely (exit code `2`) and blocks blind `--claim` when multiple tasks are active, switches ownership with `--agent <id> --claim`, detects SHA-256 workspace drift and invalidates stale evidence/next-actions, supports `--format text|handoff|markdown|json`, `--write <path>` (workspace-contained portable `HANDOFF.md`), strict `--budget <tokens>`, and `--explain` (retained vs excluded data policy).
+- **Dashboard Session Continuity & `/api/recovery` (`src/server/dashboardServer.ts`)**: Adds loopback/GET-guarded read-only `/api/recovery` and an XSS-escaped **Session Continuity** card surfacing recovery status, unclean-exit warning, active objective, next action, blockers, stale files, unknown fields, and privacy policy. CLI `status` and `setup` next-steps now surface recovery status and `recover` commands.
+- **Offline 9-scenario validation & comparison (`tests/continuityValidation.test.ts`, `scripts/validate-continuity.mjs`)**: Deterministic offline evaluation comparing legacy blind-truncation baseline vs improved v1.9.0 vs manual `HANDOFF.md` across `order-service` and a HyperSABMemory dogfood fixture (not live model evidence).
+
+### Fixed (v1.9.0 — Intelligent Session Continuity)
+
+- **Token overflow at budgets 0–24 & priority-based compression (`src/harness/tokenCompressor.ts`, `src/memory/contextBlock.ts`, `src/harness/contextHarness.ts`, `src/cli/handoffCommand.ts`)**: Fixed the negative-slice bug (`maxChars - 100`) and oversized truncation banner in `TokenCompressor.compressText()`, ensuring `estimateTokens(out) <= maxTokens` for all budgets including `0–24`. Added surrogate-pair-safe `sliceUtf16Safe()` and `compressStructuredSections()` to protect objectives, blockers, next actions, warnings, and delimiters over unrelated noise. Deduplicated identical normalized facts in `buildContextBlock()` and added optional active-path / verified-evidence / task-term ranking boosts.
+- **CLI `recover --format json` truncation**: Removed the hardcoded `'600'` commander default so JSON output stays valid by default, and added progressive JSON compaction when an explicit `--budget` is supplied.
+
+### Performance (v1.9.0)
+
+- **Snapshot-cached inverted posting index in `HybridSearchEngine` (`src/memory/hybridSearch.ts`)**: Caches document postings keyed by `ActiveMemorySnapshotToken` (`epoch`, `storeSha256`, `tombstoneSha256`) so mutations/forgets/supersedes and external same-size/same-mtime rewrites invalidate immediately. Refactored `scoreMemoryLeg()` to reuse `searchRecordsWithScores()`, eliminating double tokenization in fused `search()` and deduplicating duplicate memory hits. On a 500-record corpus: BM25 warm avg `4.69 ms → 2.07 ms` (`2.27×`), fused `search()` warm avg `21.41 ms → 2.26 ms` (`9.47×`).
+
+### Changed (Intentional Behavior Changes — v1.9.0 Sprint 1)
+
+- **Strict automatic supersession (`src/memory/temporalMemory.ts`)**: `TemporalMemoryEngine.remember()` now auto-supersedes an active record in the same category **only** when normalized content (`lowercase`, collapsed whitespace, trimmed) matches identically **and** structured metadata (`tags`, `intent`, case-sensitive `artifacts` and `evidence` paths, `evidence` SHA-256/`sourceKind`, `errorsAndFixes`, `nextSteps`) is equivalent. Removed the legacy 48-character shared-prefix / embedded-substring heuristic that caused false auto-supersession across distinct decisions. Materially different facts now remain active alongside each other until explicitly replaced via `supersedeDecision()` / `supersedesIds` (preserving tombstones, `superseded-by` links, `invalidAt`, and invalidation history).
+- **Non-polluting, bounded, debounced file watcher (`src/hooks/fileWatcher.ts`)**: `FileWatcherHook` no longer persists ephemeral `change`/`add`/`unlink` events as durable `architecture` records in `memory_store.json`. `modifiedFiles` tracking state is bounded (`MAX_TRACKED_FILES = 200`, refreshing recency on touch and removing unlinked paths), header re-synthesis is trailing-edge debounced (`DEFAULT_HEADER_DEBOUNCE_MS = 150`, with `workspaceDir` forwarded and unref'd timer cleanly cancelled on idempotent `stop()`), dead `lastRememberAt` state is removed, and `getSummary()` failures degrade gracefully without crashing the watcher. Historical file-event records in existing stores remain down-ranked by `contextBlock.ts`.
+- **Adversarial `superseded-stale` fixture chaining (`src/eval/memoryBench.ts`)**: `seedAdversarialClasses()` now links `A ← B ← C` chains explicitly via `supersedesIds` instead of relying on the removed 48-character prefix heuristic.
+
+### Maintenance
+
+- **Dev-only `vite` security bump (Issue #6)**: Updated `package-lock.json` via `npm audit fix` (`vite` `8.3.5` → `8.4.6`, compatible with `vitest@4.1.12`) to resolve `GHSA-p4f5-76q4-ffq7`. Both `npm audit` and `npm audit --omit=dev` report `0` vulnerabilities. `better-sqlite3@12.9.0` / `prebuild-install@7.1.3` notice remains tracked upstream.
+- **GitHub Actions Node.js 24 runtime alignment (Issue #7)**: Upgraded `actions/checkout` (`v7`), `actions/setup-node` in `ci.yml` (`v6`, matching `release.yml`), `actions/upload-artifact` (`v7`), and `actions/download-artifact` (`v8`) to verified Node.js 24-native major versions.
+
 ## [1.8.0] - 2026-12-27
 
 Promotes HyperSABMemory `1.8.0` to stable qualification from the published `1.8.0-preview.1` baseline (`srcChangedFromPreview: true` due to the supersession projection backport below). Adds optional native Python AST dependency resolution inside `--surgical` / `surgical: true` edit slices, bounded 4-hop bidirectional traversal with dependency-chain prioritization, exact per-edge oracle provenance validation, sanitized per-tool telemetry, hardened sandbox preflight teardown, and deterministic active-decision supersession projection across CLI and all MCP modes. Python 3 is **optional** with graceful fallback. Existing CLI/MCP APIs, JS/TS behavior, resource limits, and the `<= 600`-token handoff ceiling are preserved.

@@ -58,6 +58,7 @@ describe('task workflow CLI layer', () => {
     // Omitted ID resolves cleanly when only one active task exists
     const cp1 = checkpointTask(ws, undefined, {
       agent: 'codex-agent',
+      sessionId: started.sessionId,
       summary: 'Implemented cursor offset fix',
       decisions: ['Use opaque base64 cursor'],
       completedWork: ['Updated src/app.ts handler'],
@@ -68,6 +69,7 @@ describe('task workflow CLI layer', () => {
     // Second checkpoint appends without wiping earlier decisions/completedWork
     const cp2 = checkpointTask(ws, started.shortId.slice(5), {
       agent: 'codex-agent',
+      sessionId: started.sessionId,
       decisions: ['Use opaque base64 cursor', 'Keep limit <= 100'],
       completedWork: ['Added regression test'],
       openIssues: ['Check null cursor edge case'],
@@ -83,6 +85,7 @@ describe('task workflow CLI layer', () => {
     // Release with handoff note -> unclaimed ready
     const rel = releaseTask(ws, started.shortId, {
       agent: 'codex-agent',
+      sessionId: started.sessionId,
       summary: 'Ready for review',
       nextAction: 'Review diff and run integration checks'
     });
@@ -103,6 +106,7 @@ describe('task workflow CLI layer', () => {
 
     const done = checkpointTask(ws, started.shortId, {
       agent: 'gemini-reviewer',
+      sessionId: resumed.sessionId,
       clearIssues: true,
       evidencePaths: ['src/app.ts'],
       checks: ['vitest 12/12 pass'],
@@ -142,13 +146,13 @@ describe('task workflow CLI layer', () => {
     ).toThrowError(/current task owner/i);
 
     // Explicit stale --revision fails closed with REVISION_CONFLICT
-    checkpointTask(ws, t1.shortId, { agent: 'codex-1', summary: 'advance to r2' });
+    checkpointTask(ws, t1.shortId, { agent: 'codex-1', sessionId: t1.sessionId, summary: 'advance to r2' });
     expect(() =>
-      checkpointTask(ws, t1.shortId, { agent: 'codex-1', revision: 1, summary: 'stale write' })
+      checkpointTask(ws, t1.shortId, { agent: 'codex-1', sessionId: t1.sessionId, revision: 1, summary: 'stale write' })
     ).toThrowError(/revision changed/i);
 
-    // Same owner active resume renews cleanly
-    const renewed = resumeTask(ws, t2.shortId, { agent: 'codex-2', leaseMinutes: 20 });
+    // Same owner active resume renews cleanly ONLY with matching session identity
+    const renewed = resumeTask(ws, t2.shortId, { agent: 'codex-2', sessionId: t2.sessionId, leaseMinutes: 20 });
     expect(renewed.action).toBe('renewed');
     expect(renewed.task.leaseGeneration).toBe(t2.task.leaseGeneration);
   });
@@ -186,13 +190,14 @@ describe('task workflow CLI layer', () => {
       '--source', 'src/app.ts',
       '--agent', 'cli-tester',
       '--json'
-    ])) as { ok: boolean; shortId: string; task: { state: string } };
+    ])) as { ok: boolean; shortId: string; sessionId: string; task: { state: string } };
     expect(startOut.ok).toBe(true);
     expect(startOut.task.state).toBe('claimed');
 
     const cpOut = JSON.parse(runCli([
       'task', 'checkpoint', startOut.shortId,
       '--agent', 'cli-tester',
+      '--session', startOut.sessionId,
       '--done', 'Patched file',
       '--evidence', 'src/app.ts',
       '--check', 'vitest pass',
@@ -262,6 +267,7 @@ describe('task workflow CLI layer', () => {
     // Single-mutation checkpointAndRelease updates summary + releases lease in one revision bump
     const released = releaseTask(ws, started.shortId, {
       agent: 'dev-a',
+      sessionId: started.sessionId,
       summary: 'Atomic handoff',
       nextAction: 'Continue review'
     });
@@ -316,7 +322,7 @@ describe('task workflow CLI layer', () => {
     // Empty checkpoint fails closed without bumping revision
     let emptyErr: unknown;
     try {
-      checkpointTask(ws, started.shortId, { agent: 'codex-1' });
+      checkpointTask(ws, started.shortId, { agent: 'codex-1', sessionId: started.sessionId });
     } catch (err) {
       emptyErr = err;
     }
@@ -325,7 +331,7 @@ describe('task workflow CLI layer', () => {
 
     // Conflicting --complete and --state blocked fails closed
     expect(() =>
-      checkpointTask(ws, started.shortId, { agent: 'codex-1', complete: true, state: 'blocked' })
+      checkpointTask(ws, started.shortId, { agent: 'codex-1', sessionId: started.sessionId, complete: true, state: 'blocked' })
     ).toThrowError(/Cannot combine --complete/i);
 
     // Modify pinned src/app.ts on disk
@@ -336,6 +342,7 @@ describe('task workflow CLI layer', () => {
     try {
       checkpointTask(ws, started.shortId, {
         agent: 'codex-1',
+        sessionId: started.sessionId,
         sourcePaths: ['src/other.ts']
       });
     } catch (err) {
@@ -350,6 +357,7 @@ describe('task workflow CLI layer', () => {
     try {
       checkpointTask(ws, started.shortId, {
         agent: 'codex-1',
+        sessionId: started.sessionId,
         decisions: ['Unverified decision on stale file'],
         rememberDecisions: true
       });
@@ -362,6 +370,7 @@ describe('task workflow CLI layer', () => {
     // Explicitly re-passing src/app.ts alongside src/other.ts succeeds and records agent-reported provenance
     const okCp = checkpointTask(ws, started.shortId, {
       agent: 'codex-1',
+      sessionId: started.sessionId,
       sourcePaths: ['src/app.ts', 'src/other.ts'],
       decisions: ['Re-read app.ts v2 and confirmed contract'],
       rememberDecisions: true
@@ -376,6 +385,7 @@ describe('task workflow CLI layer', () => {
     // Verify stale evidenceRefs are also protected against silent re-hash
     checkpointTask(ws, started.shortId, {
       agent: 'codex-1',
+      sessionId: started.sessionId,
       evidencePaths: ['src/app.ts']
     });
     fs.writeFileSync(path.join(ws, 'src', 'app.ts'), 'export const version = 3;\n', 'utf8');
@@ -383,6 +393,7 @@ describe('task workflow CLI layer', () => {
     try {
       checkpointTask(ws, started.shortId, {
         agent: 'codex-1',
+        sessionId: started.sessionId,
         evidencePaths: ['src/other.ts']
       });
     } catch (err) {

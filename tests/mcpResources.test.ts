@@ -220,7 +220,7 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_query', arguments: { query: forgetCanary } }))).toContain(forgetCanary);
       expect(toolText(await cliSession1.callTool({ name: 'hypersabmemory_context_block', arguments: {} }))).toContain(supersededOldTail);
 
-      // Step 4 & 5: Forget via hypersabmemory_forget and supersede via remember (>= 48-char shared prefix).
+      // Step 4 & 5: Forget via hypersabmemory_forget and explicitly supersede via supersedesIds.
       const forgotResp = await cliSession1.callTool({ name: 'hypersabmemory_forget', arguments: { id: forgetId } });
       expect(toolText(forgotResp)).toContain(`Forgot memory [${forgetId}]`);
 
@@ -230,7 +230,8 @@ describe('HyperSABMemory — MCP Resources (F7)', () => {
           category: 'architecture',
           content: `${sharedPrefix}: ${successorTail}`,
           tags: ['mcp-canary-v2'],
-          artifacts: ['docs/service-notes.md']
+          artifacts: ['docs/service-notes.md'],
+          supersedesIds: [supersededId]
         }
       });
       const successorId = toolText(successorRemembered).match(/Saved memory ID \[([^\]]+)\]/)?.[1];

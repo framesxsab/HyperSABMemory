@@ -96,33 +96,36 @@ describe('TemporalMemoryEngine.remember — seeded facts are never superseded (F
 });
 
 describe('TemporalMemoryEngine.remember — transactional persistence', () => {
-  it('writes one transaction for every matching supersede', () => {
-    // Given: three active architecture facts that all duplicate the incoming content
+  it('writes one transaction for every matching normalized duplicate supersede', () => {
+    // Given: three active architecture facts that are genuine normalized duplicates of the incoming content
     const workspace = tmpWorkspace();
     const seeder = new SqliteStore(path.join(workspace, '.hypersabmemory'));
-    for (let i = 0; i < 3; i++) {
+    const canonical = 'Watcher floods the store with architecture facts per changed file';
+    const variants = [
+      canonical,
+      `  ${canonical.toUpperCase()}  `,
+      'Watcher   floods\tthe store with architecture facts per changed file'
+    ];
+    for (let i = 0; i < variants.length; i++) {
       seeder.set({
         id: `old_${i}`,
         category: 'architecture',
-        content: `Watcher floods the store with architecture facts per changed file (variant ${i})`,
+        content: variants[i],
         status: 'active'
       });
     }
     const engine = new TemporalMemoryEngine(workspace);
     const transactionSpy = vi.spyOn(SqliteStore.prototype, 'setAndSupersede');
 
-    // When: a single remember() call supersedes all three duplicates
-    const record = engine.remember(
-      'architecture',
-      'Watcher floods the store with architecture facts per changed file'
-    );
+    // When: a single remember() call supersedes all three normalized duplicates
+    const record = engine.remember('architecture', canonical);
 
     // Then: the new fact and every supersede use one store transaction.
     expect(transactionSpy).toHaveBeenCalledTimes(1);
 
     // And semantics are preserved: the single batched save persisted every flip
     const persisted = new SqliteStore(path.join(workspace, '.hypersabmemory'));
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < variants.length; i++) {
       const old = persisted.get(`old_${i}`);
       expect(old?.status).toBe('superseded');
       expect(old?.tags).toContain(`superseded-by:${record.id}`);
@@ -137,7 +140,7 @@ describe('TemporalMemoryEngine.remember — transactional persistence', () => {
     const engine = new TemporalMemoryEngine(workspace);
     const transactionSpy = vi.spyOn(SqliteStore.prototype, 'setAndSupersede');
 
-    // When: a remember() with no duplicate/contradiction matches runs
+    // When: a remember() with no duplicate matches runs
     const record = engine.remember('decision', 'Unique QUANTUMWIDGET routing fact with no twins');
 
     // Then: one atomic store transaction happened and the record is active
@@ -154,12 +157,202 @@ describe('TemporalMemoryEngine.remember — transactional persistence', () => {
     fs.mkdirSync(path.join(storeDir, 'memory_store.json.tmp'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    expect(() => engine.remember('architecture', 'The stable widget route uses local state. Updated.')).toThrow();
+    expect(() => engine.remember('architecture', '  the stable widget route uses local state.  ')).toThrow();
 
     const persisted = new SqliteStore(storeDir);
     expect(persisted.get('old')?.status).toBe('active');
     expect(persisted.getAll()).toHaveLength(1);
     expect(engine.getActive().map(({ id }) => id)).toEqual(['old']);
+  });
+});
+
+describe('TemporalMemoryEngine.remember — strict auto-supersession integrity (v1.9.0 S1)', () => {
+  it('keeps distinct decisions sharing a long introductory prefix active alongside each other', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+    const sharedIntro = 'For the authentication service session storage layer, the approved backend is ';
+
+    const first = engine.remember('decision', `${sharedIntro}Redis Cluster with AOF persistence.`);
+    const second = engine.remember('decision', `${sharedIntro}PostgreSQL with advisory session locks.`);
+
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual([first.id, second.id].sort());
+    expect(engine.getAll().every((r) => r.status === 'active')).toBe(true);
+    expect(engine.getInvalidationHistory()).toEqual([]);
+  });
+
+  it('does not auto-supersede embedded shorter statements or negated supersets', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+
+    // Short-then-long (including negation)
+    const shortFirst = engine.remember('decision', 'use SQLite for production task state');
+    const negatedLong = engine.remember('decision', 'Do NOT use SQLite for production task state on NFS mounts.');
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual([shortFirst.id, negatedLong.id].sort());
+
+    // Long-then-short
+    const longFirst = engine.remember('architecture', 'Keep JSON snapshots compressed with zstd before writing archives.');
+    const shortSecond = engine.remember('architecture', 'Keep JSON snapshots compressed');
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual(
+      [shortFirst.id, negatedLong.id, longFirst.id, shortSecond.id].sort()
+    );
+  });
+
+  it('keeps conflicting decisions with different wording active until explicit replacement', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+
+    const optA = engine.remember('decision', 'Cache API responses for 10 minutes at the CDN edge.');
+    const optB = engine.remember('decision', 'Disable edge caching for API responses because payloads are per-user.');
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual([optA.id, optB.id].sort());
+
+    const replaced = engine.supersedeDecision(optA.id, {
+      content: 'Cache only public GET /catalog responses for 5 minutes at the CDN edge.',
+      reason: 'Resolved conflict after security review'
+    });
+
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual([optB.id, replaced.id].sort());
+    const history = engine.getInvalidationHistory(optA.id);
+    expect(history).toEqual([
+      expect.objectContaining({
+        status: 'superseded',
+        supersededBy: replaced.id,
+        invalidationReason: 'Resolved conflict after security review'
+      })
+    ]);
+  });
+
+  it('preserves exact normalized duplicates when structured metadata differs', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+    const content = 'Enable retry backoff on transient HTTP 503 responses.';
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    const capturedAt = '2026-12-01T00:00:00.000Z';
+
+    const base = engine.remember('decision', content, ['api', 'prod'], {
+      intent: 'Protect upstream gateway',
+      artifacts: ['src/client.ts'],
+      evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+      errorsAndFixes: 'Fixed burst 503 failures',
+      nextSteps: 'Verify jitter bounds'
+    });
+
+    const variants = [
+      engine.remember('decision', content, ['api', 'staging'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Different rationale',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/other.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaB, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'task_source' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Different fix',
+        nextSteps: 'Verify jitter bounds'
+      }),
+      engine.remember('decision', content, ['api', 'prod'], {
+        intent: 'Protect upstream gateway',
+        artifacts: ['src/client.ts'],
+        evidence: [{ path: 'src/client.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }],
+        errorsAndFixes: 'Fixed burst 503 failures',
+        nextSteps: 'Different next step'
+      })
+    ];
+
+    expect(engine.getActive()).toHaveLength(1 + variants.length);
+    expect(engine.getInvalidationHistory()).toEqual([]);
+
+    // Equivalent metadata (case/whitespace differences and reordered tags/artifacts) DOES auto-supersede
+    const equivalent = engine.remember('decision', '  enable retry   backoff on transient http 503 responses. ', ['PROD', 'api'], {
+      intent: '  protect upstream gateway ',
+      artifacts: ['src/client.ts'],
+      evidence: [{ path: 'src/client.ts', sha256: shaA.toUpperCase(), capturedAt, sourceKind: 'workspace_capture' }],
+      errorsAndFixes: 'fixed burst 503 failures',
+      nextSteps: 'verify jitter bounds'
+    });
+
+    const reloaded = new TemporalMemoryEngine(workspace);
+    expect(reloaded.getActive().map((r) => r.id)).not.toContain(base.id);
+    expect(reloaded.getActive().map((r) => r.id)).toContain(equivalent.id);
+    for (const kept of variants) {
+      expect(reloaded.getActive().map((r) => r.id)).toContain(kept.id);
+    }
+    expect(reloaded.getInvalidationHistory(base.id)).toEqual([
+      expect.objectContaining({ status: 'superseded', supersededBy: equivalent.id })
+    ]);
+  });
+
+  it('preserves case-sensitive artifact and evidence paths during deduplication', () => {
+    const workspace = tmpWorkspace();
+    const engine = new TemporalMemoryEngine(workspace);
+    const content = 'Validate request payloads at the HTTP boundary.';
+    const shaA = 'c'.repeat(64);
+    const capturedAt = '2026-12-01T00:00:00.000Z';
+
+    const upperBase = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/Handler.ts'],
+      evidence: [{ path: 'src/Handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const lowerArtifact = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/handler.ts'],
+      evidence: [{ path: 'src/Handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const lowerEvidence = engine.remember('decision', content, ['api'], {
+      artifacts: ['src/Handler.ts'],
+      evidence: [{ path: 'src/handler.ts', sha256: shaA, capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    // Distinct path casing MUST remain active across all platforms (stores are portable).
+    expect(engine.getActive().map((r) => r.id).sort()).toEqual(
+      [upperBase.id, lowerArtifact.id, lowerEvidence.id].sort()
+    );
+    expect(engine.getInvalidationHistory()).toEqual([]);
+
+    // Exact path casing with slash normalization and uppercase hex SHA-256 DOES auto-supersede.
+    const sameCase = engine.remember('decision', content, ['API'], {
+      artifacts: ['src\\Handler.ts'],
+      evidence: [{ path: 'src\\Handler.ts', sha256: shaA.toUpperCase(), capturedAt, sourceKind: 'workspace_capture' }]
+    });
+
+    const reloaded = new TemporalMemoryEngine(workspace);
+    expect(reloaded.getActive().map((r) => r.id).sort()).toEqual(
+      [lowerArtifact.id, lowerEvidence.id, sameCase.id].sort()
+    );
+    expect(reloaded.getInvalidationHistory(upperBase.id)).toEqual([
+      expect.objectContaining({ status: 'superseded', supersededBy: sameCase.id })
+    ]);
   });
 });
 
@@ -221,16 +414,16 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
     expect(engine.getContextBlock()).toContain(supersededOldTail);
     expect(engine.getContextBlock()).toContain(keepCanary);
 
-    // Step 4 & 5: Forget one canary and supersede the other (>= 48-char prefix), syncing Memory.md.
+    // Step 4 & 5: Forget one canary and explicitly supersede the other (shared prefix no longer auto-supersedes).
     const forgotten = engine.forget(forgetRecord.id);
     expect(forgotten?.status).toBe('forgotten');
 
     const successorTail = 'CANARY_SUPERSEDING_NEW_V2_9951';
-    const successorRecord = engine.remember(
-      'architecture',
-      `${sharedPrefix}: ${successorTail}`,
-      ['canary-supersede-v2']
-    );
+    const successorRecord = engine.supersedeDecision(supersededRecord.id, {
+      category: 'architecture',
+      content: `${sharedPrefix}: ${successorTail}`,
+      tags: ['canary-supersede-v2']
+    });
 
     // Step 6: R10 never writes generated indexes to Memory.md; authored document remains untouched byte-for-byte.
     const syncedMemoryMd = fs.readFileSync(memoryMdPath, 'utf-8');

@@ -112,7 +112,7 @@ describe('Integrated Experimental Candidate (Scope + Continuity + Supersession +
           release: true
         })
       ),
-      { selector: started.shortId, agent: 'gemini-int' }
+      { selector: started.shortId, agent: 'gemini-int', sessionId: started.sessionId }
     );
 
     expect(cp.rememberedItems).toHaveLength(2);
@@ -458,7 +458,7 @@ describe('Integrated Experimental Candidate (Scope + Continuity + Supersession +
           release: true
         })
       ),
-      { selector: t.shortId, agent: 'comb-agent' }
+      { selector: t.shortId, agent: 'comb-agent', sessionId: t.sessionId }
     );
     expect(cp.rememberedItems).toHaveLength(1);
     expect(cp.rememberedItems![0].evidenceCount).toBe(1);

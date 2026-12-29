@@ -253,7 +253,8 @@ function collectBriefTaskMemoryAnalysis(
   currentSources: TaskSource[],
   allKnownSources: TaskSource[],
   explicitScope?: NormalizedExplicitScope,
-  inspect?: (sources: TaskSource[]) => TaskSourceInspection[]
+  inspect?: (sources: TaskSource[]) => TaskSourceInspection[],
+  projection: ReturnType<typeof projectTask> = projectTask(task)
 ): {
   unavailableReason?: 'no_memory_store_artifacts' | 'no_task_sources_captured' | 'no_current_task_sources';
   hasStoreArtifacts: boolean;
@@ -306,7 +307,9 @@ function collectBriefTaskMemoryAnalysis(
 
   let unlinkedWorkspaceCount = 0;
   const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
-  for (const record of active) {
+  for (const rawRecord of active) {
+    const record = projection.projectMemoryRecord(rawRecord);
+    if (!record) continue;
     const artifacts = [
       ...new Set([
         ...(record.artifacts ?? []),
@@ -409,7 +412,8 @@ function collectBriefTaskMemoryAnalysis(
 /** Exact Development R10 task memory collection preserved for compact, full, and adaptive modes. */
 function collectTaskMemories(
   workspaceDir: string,
-  currentSources: TaskSource[]
+  currentSources: TaskSource[],
+  projection?: ReturnType<typeof projectTask>
 ): Array<{
   id: string;
   category: MemoryRecord['category'];
@@ -423,8 +427,10 @@ function collectTaskMemories(
   const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
   if (!currentMap.size) return [];
   const active = new TemporalMemoryEngine(workspaceDir).getActive();
-  const candidates = active.flatMap(record => {
-    if (record.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(record.content)) return [];
+  const candidates = active.flatMap(rawRecord => {
+    if (rawRecord.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(rawRecord.content)) return [];
+    const record = projection ? projection.projectMemoryRecord(rawRecord) : rawRecord;
+    if (!record) return [];
     const matchedSources = [...new Set(
       (record.artifacts ?? [])
         .map(item => currentMap.get(sourceKey(item)))
@@ -527,7 +533,9 @@ function taskAnswerBundle(
     const warning = 'Recorded decisions have no guarantee of current source support; treat them as historical/unverified until sources are re-read.';
     if (!context.unsupportedAssumptions.includes(warning)) context.unsupportedAssumptions.push(warning);
   }
-  const currentTaskSources = [...context.sources, ...context.evidence]
+  const activeContextSources = context.sources.filter(item => item.classification !== 'SUPERSEDED');
+  const activeContextEvidence = context.evidence.filter(item => item.classification !== 'SUPERSEDED');
+  const currentTaskSources = [...activeContextSources, ...activeContextEvidence]
     .filter(item => item.status === 'current')
     .map(item => ({ path: item.path, sha256: item.sha256 }));
 
@@ -538,11 +546,14 @@ function taskAnswerBundle(
       currentTaskSources,
       sources,
       briefOptions?.explicitScope,
-      inspect
+      inspect,
+      projection
     );
     const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
-      .filter(item => item.relevant && projection.allowsStatement(item.statement))
+      .filter(item => item.relevant)
+      .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
+      .filter(item => Boolean(item.statement))
       .sort((a, b) => b.relevanceScore - a.relevanceScore);
     const toBudgetShape = (item: BriefCollectedMemory) => ({
       id: item.id,
@@ -570,7 +581,7 @@ function taskAnswerBundle(
     const returnedRelevantMemoryCount = selectedCandidateMeta.length;
     const missedRelevantMemories = totalRelevantSourceMatched - returnedRelevantMemoryCount;
     const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
-    const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
+    const staleSourceItems = [...activeContextSources, ...activeContextEvidence].filter(item => item.status !== 'current');
     const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
     let historicalEvidenceStatus: HistoricalEvidenceStatus = 'none';
     if (selectedCandidateMeta.length > 0) {
@@ -722,8 +733,8 @@ function taskAnswerBundle(
       ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}),
       ...(source.detail ? { detail: source.detail } : {})
     }));
-    const currentPaths = context.sources.filter(item => item.status === 'current').map(item => item.path);
-    const currentEvidencePaths = context.evidence.filter(item => item.status === 'current').map(item => item.path);
+    const currentPaths = activeContextSources.filter(item => item.status === 'current').map(item => item.path);
+    const currentEvidencePaths = activeContextEvidence.filter(item => item.status === 'current').map(item => item.path);
     const briefWarnings = [...context.warnings];
     for (const item of selectedCandidateMeta) {
       for (const src of item.evidenceSources ?? []) {
@@ -734,8 +745,10 @@ function taskAnswerBundle(
       }
     }
     const briefMemories = selectedCandidateMeta.map(item => {
-      const safeGuidance = item.guidance && projection.allowsStatement(item.guidance) ? item.guidance : undefined;
-      const safeRationale = item.rationale && projection.allowsStatement(item.rationale) ? item.rationale : undefined;
+      const safeGuidanceRaw = item.guidance ? projection.filterStatementLines(item.guidance) : '';
+      const safeGuidance = safeGuidanceRaw || undefined;
+      const safeRationaleRaw = item.rationale ? projection.filterStatementLines(item.rationale) : '';
+      const safeRationale = safeRationaleRaw || undefined;
       const unnamedRefs = item.matchedSources.filter(
         ref =>
           !item.statement.includes(ref) &&
@@ -821,7 +834,9 @@ function taskAnswerBundle(
   }
 
   // Exact Development R10 compact and full path.
-  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources).filter(item => projection.allowsStatement(item.statement));
+  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources, projection)
+    .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
+    .filter(item => Boolean(item.statement));
   const selectedMemories: typeof validMemories = [];
   for (const item of validMemories) {
     if (
@@ -1127,11 +1142,14 @@ export function listActiveTasks(ledger: TaskLedger): Record<string, unknown> {
     total: tasks.length,
     limit: 50,
     truncated: tasks.length > 50,
-    tasks: tasks.slice(0, 50).map((task) => ({
-      ...taskMetadata(task),
-      goal: task.goal,
-      nextAction: task.nextAction
-    }))
+    tasks: tasks.slice(0, 50).map((task) => {
+      const projected = projectTask(task).active;
+      return {
+        ...taskMetadata(task),
+        goal: task.goal,
+        nextAction: projected.nextAction
+      };
+    })
   };
 }
 
@@ -1153,12 +1171,17 @@ export function executeTaskTool(
     }
     if (name === 'hypersabmemory_task_create') {
       const createAgentId = stringArg(args, 'agentId');
+      const createSessionId = stringArg(args, 'sessionId');
+      const createLeaseToken = stringArg(args, 'leaseToken');
       const leaseMinutes = args.leaseMinutes;
       if (leaseMinutes !== undefined) {
         if (!createAgentId) throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes requires agentId');
         if (typeof leaseMinutes !== 'number' || !Number.isFinite(leaseMinutes) || leaseMinutes <= 0 || leaseMinutes > 1440) {
           throw new TaskError('INVALID_ARGUMENT', 'leaseMinutes must be a positive finite number no greater than 1440');
         }
+      }
+      if ((createSessionId || createLeaseToken) && !createAgentId) {
+        throw new TaskError('INVALID_ARGUMENT', 'sessionId/leaseToken require agentId');
       }
       const rejectDuplicateGoal = args.rejectDuplicateGoal;
       if (rejectDuplicateGoal !== undefined && typeof rejectDuplicateGoal !== 'boolean') {
@@ -1172,6 +1195,20 @@ export function executeTaskTool(
         nextAction: stringArg(args, 'nextAction'),
         ...(rejectDuplicateGoal !== undefined ? { rejectDuplicateGoal } : {})
       };
+      if (createAgentId && (createSessionId || createLeaseToken)) {
+        const created = ledger.createAndClaimWithSession({
+          ...baseCreate,
+          agentId: createAgentId,
+          leaseMinutes,
+          ...(createSessionId ? { sessionId: createSessionId } : {}),
+          ...(createLeaseToken ? { leaseToken: createLeaseToken } : {})
+        });
+        return result({
+          ...taskMetadata(created.task),
+          sessionId: created.leaseSession.sessionId,
+          leaseToken: created.leaseSession.leaseToken
+        });
+      }
       const created = createAgentId
         ? ledger.createAndClaim({ ...baseCreate, agentId: createAgentId, leaseMinutes })
         : ledger.create(baseCreate);
@@ -1308,8 +1345,9 @@ export function executeTaskTool(
       }
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
+        const taskProjection = projectTask(task);
         const view = adaptiveTaskContext(workspaceDir, task, focus ?? '',
-          current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
+          current => collectTaskMemories(workspaceDir, current, taskProjection), includeExperience === true, undefined,
           { selection });
         const { receipt, sources, evidence, quarantines, decisionPins } = restoreTaskContext(workspaceDir, task);
         return { ...result(view, false, true), _meta: { receipt, sources, evidence, quarantines, decisionPins } };
@@ -1325,18 +1363,8 @@ export function executeTaskTool(
     if (name === 'hypersabmemory_task_grounded_query') {
       const projection = projectTask(ledger.get(taskId));
       const task = projection.active;
-      const sanitizeMemoryRecord = (record: MemoryRecord): MemoryRecord | null => {
-        if (!projection.allowsStatement(record.content)) return null;
-        const dropIntent = record.intent !== undefined && !projection.allowsStatement(record.intent);
-        const dropGuidance = record.errorsAndFixes !== undefined && !projection.allowsStatement(record.errorsAndFixes);
-        if (!dropIntent && !dropGuidance) return record;
-        const cleaned = { ...record };
-        if (dropIntent) delete cleaned.intent;
-        if (dropGuidance) delete cleaned.errorsAndFixes;
-        return cleaned;
-      };
       const filterMemoryRecords = (items: MemoryRecord[]) =>
-        items.map(sanitizeMemoryRecord).filter((item): item is MemoryRecord => item !== null);
+        items.map(projection.projectMemoryRecord).filter((item): item is MemoryRecord => item !== null);
       const sources = [...task.sourceRefs, ...task.evidenceRefs];
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];
@@ -1390,6 +1418,8 @@ export function executeTaskTool(
       return result(finishGroundedQuery(query, grounded, hybrid, workspaceDir, sources, projection.allowsStatement));
     }
     const agentId = stringArg(args, 'agentId', true)!;
+    const sessionId = stringArg(args, 'sessionId');
+    const leaseToken = stringArg(args, 'leaseToken');
     if (name === 'hypersabmemory_task_claim') {
       const action = stringArg(args, 'action') ?? 'acquire';
       if (!['acquire', 'renew', 'release'].includes(action)) throw new TaskError('INVALID_ARGUMENT', 'invalid claim action');
@@ -1399,7 +1429,31 @@ export function executeTaskTool(
       }
       const leaseGeneration = args.leaseGeneration;
       if (action !== 'acquire' && (!Number.isSafeInteger(leaseGeneration) || (leaseGeneration as number) < 1)) throw new TaskError('INVALID_ARGUMENT', 'leaseGeneration is required for renewal and release');
-      return result(taskMetadata(ledger.claim({ taskId, agentId, action: action as 'acquire' | 'renew' | 'release', leaseMinutes, leaseGeneration: leaseGeneration as number | undefined })));
+      if (action === 'acquire' && (sessionId || leaseToken)) {
+        const acquired = ledger.claimWithSession({
+          taskId,
+          agentId,
+          action: 'acquire',
+          leaseMinutes,
+          ...(sessionId ? { sessionId } : {}),
+          ...(leaseToken ? { leaseToken } : {})
+        });
+        return result({
+          ...taskMetadata(acquired.task),
+          ...(acquired.leaseSession
+            ? { sessionId: acquired.leaseSession.sessionId, leaseToken: acquired.leaseSession.leaseToken }
+            : {})
+        });
+      }
+      return result(taskMetadata(ledger.claim({
+        taskId,
+        agentId,
+        action: action as 'acquire' | 'renew' | 'release',
+        leaseMinutes,
+        leaseGeneration: leaseGeneration as number | undefined,
+        ...(sessionId ? { sessionId } : {}),
+        ...(leaseToken ? { leaseToken } : {})
+      })));
     }
     const expectedRevision = args.expectedRevision;
     if (typeof expectedRevision !== 'number' || !Number.isInteger(expectedRevision) || expectedRevision < 0) {
@@ -1491,6 +1545,8 @@ export function executeTaskTool(
       agentId,
       expectedRevision,
       leaseGeneration: args.leaseGeneration as number,
+      ...(sessionId ? { sessionId } : {}),
+      ...(leaseToken ? { leaseToken } : {}),
       state: state as 'claimed' | 'blocked' | 'reported_complete' | undefined,
       summary: stringArg(args, 'summary'),
       decisions,
@@ -1515,6 +1571,7 @@ export function executeTaskTool(
       const postContext = restoreTaskContext(workspaceDir, updated);
       const memory = new TemporalMemoryEngine(workspaceDir);
       const shortId = updated.id.replace(/^task_/, '').slice(0, 8);
+      const projectedUpdated = projectTask(updated).active;
       const capturedAt = new Date().toISOString();
       try {
         if (rememberDecisions === true && decisions?.length) {
@@ -1529,7 +1586,7 @@ export function executeTaskTool(
                 intent: `Agent-reported decision by ${agentId} on task ${shortId} (r${updated.revision}, ${postContext.decisionsStatus}): ${updated.goal}`,
                 ...(scopedArtifacts.length > 0 ? { artifacts: scopedArtifacts } : {}),
                 ...(evidence.length > 0 ? { evidence } : {}),
-                ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+                ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
               }
             );
             rememberedDecisions.push(cleaned);
@@ -1571,7 +1628,7 @@ export function executeTaskTool(
             ...(item.errorsAndFixes ? { errorsAndFixes: item.errorsAndFixes } : {}),
             ...(item.supersedesIds?.length ? { supersedesIds: item.supersedesIds } : {}),
             ...(item.invalidationReason ? { invalidationReason: item.invalidationReason } : {}),
-            ...(updated.nextAction ? { nextSteps: updated.nextAction } : {})
+            ...(projectedUpdated.nextAction ? { nextSteps: projectedUpdated.nextAction } : {})
           });
           rememberedItems.push({
             id: saved.id,

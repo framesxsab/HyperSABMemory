@@ -35,7 +35,8 @@ export function registerMemoryCommands(program: Command): void {
     .description('Save a memory fact from the terminal (same store the MCP tools use)')
     .argument('<content>', 'Fact or decision to remember')
     .option('-c, --category <category>', 'architecture | decision | bug | symbol | general', 'general')
-    .option('-t, --tag <tags...>', 'Searchable tags')
+    .option('-t, --tag <tags...>', 'Searchable tags (repeatable)')
+    .option('--tags <csv>', 'Comma-separated searchable tags (alias for --tag)')
     .option('--intent <text>', 'Why the work/decision happened')
     .option('--artifact <path>', 'File/module involved (repeatable)', collectArtifacts, [])
     .option('--pin-evidence', 'Capture current workspace SHA-256 hashes for --artifact files onto immutable memory evidence', false)
@@ -46,6 +47,7 @@ export function registerMemoryCommands(program: Command): void {
     .action((content: string, options: {
       category: string;
       tag?: string[];
+      tags?: string;
       intent?: string;
       artifact?: string[];
       pinEvidence?: boolean;
@@ -59,10 +61,14 @@ export function registerMemoryCommands(program: Command): void {
         const engine = new TemporalMemoryEngine(ws);
         const evidence = options.pinEvidence ? captureCliEvidence(ws, options.artifact ?? []) : undefined;
         const supersedesIds = options.supersede?.flatMap((id) => id.split(',')).map((id) => id.trim()).filter(Boolean);
+        const mergedTags = [
+          ...(options.tag ?? []),
+          ...(options.tags ? options.tags.split(',').map((t) => t.trim()).filter(Boolean) : [])
+        ];
         const record = engine.remember(
           options.category as 'architecture' | 'decision' | 'bug' | 'symbol' | 'general',
           content,
-          options.tag ?? [],
+          mergedTags,
           {
             intent: options.intent,
             artifacts: options.artifact,

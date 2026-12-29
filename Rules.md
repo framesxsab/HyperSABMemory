@@ -9,9 +9,9 @@ When interacting with or extending HyperSABMemory, AI coding agents must strictl
 - A persistence operation that fails **MUST** report failure to its caller and keep the last successfully persisted record state authoritative.
 - Background watcher/checkpoint failures may be logged and surfaced through diagnostics, but must not claim that data was persisted or committed.
 
-### R-2: Hyperfrequent Auto-Commit & Checkpointing (3-5 Min Interval)
-- HyperSABMemory includes an active Auto-Commit & Git Checkpoint engine.
-- Every 3 minutes by default, the current implementation attempts a workspace-wide Git checkpoint; overlapping requests on one engine share one in-flight commit.
+### R-2: Opt-In Auto-Commit & Checkpointing (3-5 Min Interval)
+- HyperSABMemory includes an optional Auto-Commit & Git Checkpoint engine.
+- Periodic auto-checkpoints are **off by default**. Only when `hypersabmemory watch` is explicitly started does it attempt a workspace-wide Git checkpoint every 3 minutes by default; overlapping requests on one engine share one in-flight commit.
 - Checkpoint attempts from separate HyperSABMemory engines/processes serialize through a repository lock.
 - Checkpoints stage the workspace after merge/rebase and repository-root guards pass. This scope must be clearly disclosed during setup and in documentation.
 - Guarded rollback creates a safety checkpoint before reset so prior work can be recovered.

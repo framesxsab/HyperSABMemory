@@ -5,7 +5,7 @@
  * rendered chronologically.
  */
 
-import { TokenCompressor } from '../harness/tokenCompressor.js';
+import { TokenCompressor, sliceUtf16Safe } from '../harness/tokenCompressor.js';
 import { MemoryRecord } from './sqliteStore.js';
 import { SEED_TAG } from './seeding.js';
 
@@ -23,6 +23,20 @@ export const CATEGORY_WEIGHTS: Record<MemoryRecord['category'], number> = {
   symbol: 1.0,
   general: 1.0
 };
+
+/** Optional relevance hints for task-aware Context Block ranking. */
+export interface ContextBlockOptions {
+  /** Active task or focus file paths to boost via artifact/evidence affinity. */
+  activePaths?: string[];
+  /** Active task goal/next-action terms for soft relevance ranking. */
+  taskTerms?: string[];
+  /** Source paths currently verified (matching SHA-256) in the workspace. */
+  verifiedPaths?: string[];
+  /** Maximum estimated token budget (defaults to 400). */
+  maxTokens?: number;
+  /** Maximum number of fact lines (defaults to 8). */
+  maxFacts?: number;
+}
 
 /** Matches ephemeral file-watcher facts so they can be down-ranked. */
 export const FILE_EVENT_FACT_PATTERN = /^File (change|add|unlink): /;
@@ -46,15 +60,66 @@ function noisePenalty(content: string): number {
   return FILE_EVENT_FACT_PATTERN.test(content) ? 0.1 : 1.0;
 }
 
-function scoreRecord(record: MemoryRecord): number {
+function normalizePathKey(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function normalizeFactKey(content: string): string {
+  return content.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function affinityBoost(
+  record: MemoryRecord,
+  activePathSet: Set<string>,
+  verifiedPathSet: Set<string>,
+  taskTermSet: Set<string>
+): number {
+  let boost = 1.0;
+  if (activePathSet.size > 0 || verifiedPathSet.size > 0) {
+    const recPaths = [
+      ...(record.artifacts ?? []),
+      ...((record.evidence ?? []).map((ref) => ref.path))
+    ].map(normalizePathKey);
+    if (recPaths.some((p) => activePathSet.has(p))) {
+      boost *= 1.8;
+    }
+    if (recPaths.some((p) => verifiedPathSet.has(p))) {
+      boost *= 1.25;
+    }
+  }
+  if (taskTermSet.size > 0) {
+    const hay = `${record.content} ${record.intent ?? ''} ${record.nextSteps ?? ''}`.toLowerCase();
+    let hits = 0;
+    for (const term of taskTermSet) {
+      if (hay.includes(term)) hits += 1;
+    }
+    if (hits > 0) {
+      boost *= 1 + Math.min(hits, 4) * 0.2;
+    }
+  }
+  return boost;
+}
+
+function scoreRecord(
+  record: MemoryRecord,
+  activePathSet: Set<string>,
+  verifiedPathSet: Set<string>,
+  taskTermSet: Set<string>
+): number {
   const weight = CATEGORY_WEIGHTS[record.category] ?? 1.0;
-  return recencyDecay(record.timestamp) * weight * noisePenalty(record.content);
+  return (
+    recencyDecay(record.timestamp) *
+    weight *
+    noisePenalty(record.content) *
+    affinityBoost(record, activePathSet, verifiedPathSet, taskTermSet)
+  );
 }
 
 const SEGMENT_CLIP = 80;
 
 function clipSegment(text: string): string {
-  return text.length > SEGMENT_CLIP ? text.slice(0, SEGMENT_CLIP) : text;
+  return text.length > SEGMENT_CLIP ? sliceUtf16Safe(text, SEGMENT_CLIP) : text;
 }
 
 function structuredSuffix(record: MemoryRecord): string {
@@ -66,32 +131,94 @@ function structuredSuffix(record: MemoryRecord): string {
   return segments.length > 0 ? ` | ${segments.join(' | ')}` : '';
 }
 
-export function buildContextBlock(records: MemoryRecord[], projectSummary?: string): string {
+function formatFactLine(record: MemoryRecord): string {
+  const day = record.timestamp.slice(0, 10);
+  const seedMark = record.tags?.includes(SEED_TAG) ? '[seeded] ' : '';
+  return `- ${day} [${record.category}] ${seedMark}${record.content}${structuredSuffix(record)}`;
+}
+
+export function buildContextBlock(
+  records: MemoryRecord[],
+  projectSummary?: string,
+  options?: ContextBlockOptions
+): string {
+  const maxTokens = options?.maxTokens ?? BLOCK_TOKEN_BUDGET;
+  const maxFacts = options?.maxFacts ?? MAX_FACTS;
+  const budget = Number.isFinite(maxTokens) ? Math.floor(maxTokens) : 0;
+  if (budget <= 0) return '';
+
+  const activePathSet = new Set((options?.activePaths ?? []).map(normalizePathKey).filter(Boolean));
+  const verifiedPathSet = new Set((options?.verifiedPaths ?? []).map(normalizePathKey).filter(Boolean));
+  const taskTermSet = new Set(
+    (options?.taskTerms ?? [])
+      .map((term) => term.toLowerCase().trim())
+      .filter((term) => term.length > 2)
+  );
+
+  // Rank active records and deduplicate identical normalized fact statements
+  // so redundant copies cannot crowd out distinct decisions/bugs.
+  const seenContent = new Set<string>();
   const ranked = records
     .filter((record) => (record.status ?? 'active') === 'active')
-    .map((record) => ({ record, score: scoreRecord(record) }))
+    .map((record) => ({
+      record,
+      score: scoreRecord(record, activePathSet, verifiedPathSet, taskTermSet)
+    }))
     .sort((a, b) =>
       b.score - a.score || a.record.timestamp.localeCompare(b.record.timestamp)
     )
-    .slice(0, MAX_FACTS)
-    // Render chronological regardless of ranking order.
-    .sort((a, b) => a.record.timestamp.localeCompare(b.record.timestamp));
+    .filter(({ record }) => {
+      const key = `${record.category}\0${normalizeFactKey(record.content)}\0${(record.nextSteps ?? '').trim()}`;
+      if (seenContent.has(key)) return false;
+      seenContent.add(key);
+      return true;
+    });
 
   const summary = projectSummary?.trim() || 'HyperSABMemory local-first harness';
-  const facts = ranked.length === 0
+  const header = `[CONTEXT BLOCK]\nSummary: ${summary}\nFacts:`;
+
+  // Priority-based selection of complete fact lines (never truncate mid-fact or mid-codepoint).
+  const selected: MemoryRecord[] = [];
+  for (const { record } of ranked) {
+    if (selected.length >= maxFacts) break;
+    const candidateLines = [...selected, record]
+      .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+      .map(formatFactLine);
+    const candidateBlock = `${header}\n${candidateLines.join('\n')}`;
+    if (TokenCompressor.estimateTokens(candidateBlock) <= budget) {
+      selected.push(record);
+    }
+  }
+
+  // If no full fact fit with the full summary, try again with a compact summary before giving up.
+  if (selected.length === 0 && ranked.length > 0 && budget >= 24) {
+    const compactSummary = sliceUtf16Safe(summary, Math.max(16, Math.min(80, budget * 2)));
+    const compactHeader = `[CONTEXT BLOCK]\nSummary: ${compactSummary}\nFacts:`;
+    for (const { record } of ranked) {
+      if (selected.length >= maxFacts) break;
+      const line = formatFactLine(record);
+      const candidateBlock = `${compactHeader}\n${[...selected.map(formatFactLine), line].join('\n')}`;
+      if (TokenCompressor.estimateTokens(candidateBlock) <= budget) {
+        selected.push(record);
+      }
+    }
+    if (selected.length > 0) {
+      selected.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      return `${compactHeader}\n${selected.map(formatFactLine).join('\n')}`;
+    }
+  }
+
+  const facts = selected.length === 0
     ? '- (none)'
-    : ranked
-        .map(({ record }) => {
-          const day = record.timestamp.slice(0, 10);
-          const seedMark = record.tags?.includes(SEED_TAG) ? '[seeded] ' : '';
-          return `- ${day} [${record.category}] ${seedMark}${record.content}${structuredSuffix(record)}`;
-        })
+    : selected
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+        .map(formatFactLine)
         .join('\n');
 
-  const raw = `[CONTEXT BLOCK]
-Summary: ${summary}
-Facts:
-${facts}`;
+  const raw = `${header}\n${facts}`;
+  if (TokenCompressor.estimateTokens(raw) <= budget) {
+    return raw;
+  }
 
-  return TokenCompressor.compressText(raw, BLOCK_TOKEN_BUDGET);
+  return TokenCompressor.compressText(raw, budget);
 }

@@ -27,8 +27,22 @@ function collect(value: string, previous: string[]): string[] {
 }
 
 function identityHint(agentId: string): string {
-  return `  Session identity: ${agentId}. Reuse it for checkpoint/release with --agent ${agentId}, ` +
+  return `  Session agent: ${agentId}. Reuse it for checkpoint/release with --agent ${agentId}, ` +
     `or set it once: PowerShell \`$env:HYPERSABMEMORY_AGENT='${agentId}'\` | bash \`export HYPERSABMEMORY_AGENT='${agentId}'\``;
+}
+
+function sessionHint(sessionId: string): string {
+  return `  Session ID: ${sessionId} (credential stored privately). Reuse it with --session ${sessionId}, ` +
+    `or set it once: PowerShell \`$env:HYPERSABMEMORY_SESSION_ID='${sessionId}'\` | bash \`export HYPERSABMEMORY_SESSION_ID='${sessionId}'\``;
+}
+
+function parseLeaseGeneration(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new TaskWorkflowError('INVALID_INPUT', `--lease-gen must be a positive integer (received "${raw}").`, { raw });
+  }
+  return Number(trimmed);
 }
 
 function parseLeaseMinutes(raw: string): number {
@@ -271,6 +285,8 @@ export function registerTaskCommands(program: Command): void {
     .option('--summary <text>', 'Initial summary')
     .option('--next <text>', 'Immediate next action')
     .option('--agent <id>', 'Claiming agent ID (defaults to HYPERSABMEMORY_AGENT or a unique session ID)')
+    .option('--session <id>', 'Explicit session ID binding ownership (defaults to HYPERSABMEMORY_SESSION_ID or generated)')
+    .option('--lease-token <token>', 'Optional explicit lease ownership credential (defaults to generated private token)')
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--no-claim', 'Create in ready state without claiming a lease')
     .option('--allow-duplicate', 'Create even if an unfinished task with the same goal exists (default: fail closed)', false)
@@ -284,6 +300,8 @@ export function registerTaskCommands(program: Command): void {
       summary?: string;
       next?: string;
       agent?: string;
+      session?: string;
+      leaseToken?: string;
       lease: string;
       claim: boolean;
       allowDuplicate?: boolean;
@@ -300,6 +318,8 @@ export function registerTaskCommands(program: Command): void {
           summary: options.summary,
           nextAction: options.next,
           agent: options.agent,
+          sessionId: options.session,
+          leaseToken: options.leaseToken,
           leaseMinutes,
           claim: options.claim,
           allowDuplicate: options.allowDuplicate === true
@@ -314,6 +334,9 @@ export function registerTaskCommands(program: Command): void {
         );
         if (result.agentIdGenerated) {
           console.log(picocolors.yellow(identityHint(result.agentId)));
+        }
+        if (result.claimed && result.sessionId && result.sessionIdGenerated) {
+          console.log(picocolors.yellow(sessionHint(result.sessionId)));
         }
         if (result.usedDefaultAcceptance) {
           console.log(picocolors.gray('  Default acceptance applied: "Goal verified against current source and checks"'));
@@ -410,7 +433,10 @@ export function registerTaskCommands(program: Command): void {
     .option('--replace', 'Replace array fields (including all source/evidence pins) instead of appending', false)
     .option('--remember-decisions', 'Explicitly promote new --decision entries into durable memory (tagged agent-reported)', false)
     .option('--revision <n>', 'Explicit expected revision number (fail closed if stale)')
+    .option('--lease-gen <n>', 'Explicit expected lease generation (fail closed if stale)')
     .option('--agent <id>', 'Agent ID matching the active lease owner')
+    .option('--session <id>', 'Session ID holding the active lease (or set HYPERSABMEMORY_SESSION_ID)')
+    .option('--lease-token <token>', 'Lease ownership credential (or set HYPERSABMEMORY_LEASE_TOKEN)')
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       input?: string;
@@ -430,11 +456,15 @@ export function registerTaskCommands(program: Command): void {
       replace?: boolean;
       rememberDecisions?: boolean;
       revision?: string;
+      leaseGen?: string;
       agent?: string;
+      session?: string;
+      leaseToken?: string;
       json?: boolean;
     }) => {
       try {
         const parsedRevision = parseRevision(options.revision);
+        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
 
         let result: CheckpointTaskWorkflowResult & { released?: boolean };
         if (options.input !== undefined) {
@@ -447,14 +477,24 @@ export function registerTaskCommands(program: Command): void {
           if (contentFlagsUsed) {
             throw new TaskWorkflowError(
               'INVALID_INPUT',
-              '--input cannot be combined with checkpoint content flags; put every field in the JSON document (only [id], --agent, --revision, and --json may accompany it).'
+              '--input cannot be combined with checkpoint content flags; put every field in the JSON document (only [id], --agent, --session, --lease-token, --lease-gen, --revision, and --json may accompany it).'
             );
           }
           const structured = readCheckpointInput(process.cwd(), options.input);
-          result = applyStructuredCheckpoint(process.cwd(), structured, { selector: id, agent: options.agent, revision: parsedRevision });
+          result = applyStructuredCheckpoint(process.cwd(), structured, {
+            selector: id,
+            agent: options.agent,
+            sessionId: options.session,
+            leaseToken: options.leaseToken,
+            leaseGeneration: parsedLeaseGen,
+            revision: parsedRevision
+          });
         } else {
           const payload: CheckpointTaskWorkflowInput = {
             agent: options.agent,
+            sessionId: options.session,
+            leaseToken: options.leaseToken,
+            leaseGeneration: parsedLeaseGen,
             revision: parsedRevision,
             state: options.state,
             complete: options.complete === true,
@@ -501,6 +541,9 @@ export function registerTaskCommands(program: Command): void {
     .description('Acquire an unclaimed/expired task or renew your lease, printing freshness warnings')
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
     .option('--agent <id>', 'Agent ID claiming/renewing the task (defaults to HYPERSABMEMORY_AGENT or a unique session ID)')
+    .option('--session <id>', 'Session ID binding or renewing ownership (defaults to HYPERSABMEMORY_SESSION_ID or generated)')
+    .option('--lease-token <token>', 'Lease ownership credential when renewing (or set HYPERSABMEMORY_LEASE_TOKEN)')
+    .option('--lease-gen <n>', 'Expected lease generation when renewing')
     .option('--lease <minutes>', 'Lease duration in minutes (1-1440)', '10')
     .option('--capsule', 'Print compact capsule text on resume', false)
     .option('--brief', 'Include lean read-only continuation view with historical freshness and scoped experience', false)
@@ -513,6 +556,9 @@ export function registerTaskCommands(program: Command): void {
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       agent?: string;
+      session?: string;
+      leaseToken?: string;
+      leaseGen?: string;
       lease: string;
       capsule?: boolean;
       brief?: boolean;
@@ -526,8 +572,12 @@ export function registerTaskCommands(program: Command): void {
     }) => {
       try {
         const leaseMinutes = parseLeaseMinutes(options.lease);
+        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
         const result = resumeTask(process.cwd(), id, {
           agent: options.agent,
+          sessionId: options.session,
+          leaseToken: options.leaseToken,
+          leaseGeneration: parsedLeaseGen,
           leaseMinutes,
           brief: options.brief === true,
           ...(options.include.length ? { includePaths: options.include } : {}),
@@ -548,6 +598,9 @@ export function registerTaskCommands(program: Command): void {
         if (result.agentIdGenerated) {
           console.log(picocolors.yellow(identityHint(result.agentId)));
         }
+        if (result.sessionId && result.sessionIdGenerated) {
+          console.log(picocolors.yellow(sessionHint(result.sessionId)));
+        }
         console.log(`  Next action: ${result.task.nextAction || '(not recorded)'}`);
         console.log(formatRelay(result.context));
         printFreshnessAndWarnings(result.context.sources, result.context.evidence, result.context.warnings);
@@ -567,12 +620,18 @@ export function registerTaskCommands(program: Command): void {
     .description('Release your task lease (optionally updating summary/next action before handoff)')
     .argument('[id]', 'Task ID or unique prefix (optional when only 1 active task exists)')
     .option('--agent <id>', 'Current lease owner agent ID (or set HYPERSABMEMORY_AGENT)')
+    .option('--session <id>', 'Session ID holding the active lease (or set HYPERSABMEMORY_SESSION_ID)')
+    .option('--lease-token <token>', 'Lease ownership credential (or set HYPERSABMEMORY_LEASE_TOKEN)')
+    .option('--lease-gen <n>', 'Explicit expected lease generation before handoff checkpoint')
     .option('--revision <n>', 'Explicit expected revision number before handoff checkpoint')
     .option('--summary <text>', 'Handoff summary recorded before release')
     .option('--next <text>', 'Next concrete action for the incoming agent')
     .option('--json', 'Output JSON', false)
     .action((id: string | undefined, options: {
       agent?: string;
+      session?: string;
+      leaseToken?: string;
+      leaseGen?: string;
       revision?: string;
       summary?: string;
       next?: string;
@@ -580,8 +639,12 @@ export function registerTaskCommands(program: Command): void {
     }) => {
       try {
         const parsedRevision = parseRevision(options.revision);
+        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
         const result = releaseTask(process.cwd(), id, {
           agent: options.agent,
+          sessionId: options.session,
+          leaseToken: options.leaseToken,
+          leaseGeneration: parsedLeaseGen,
           revision: parsedRevision,
           summary: options.summary,
           nextAction: options.next

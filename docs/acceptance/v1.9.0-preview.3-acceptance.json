@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.9.0-preview.3",
+  "evaluatedAt": "2026-12-29T06:28:23.000Z",
+  "qualifiedArtifactRunId": "52462785127",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52462785127",
+  "candidateCommit": "0c6e773bb3b36a0ae5f5594a1bd2d07ca2c95d5e",
+  "artifactId": "sha256:c5932dc9b8e92840d20ec3b33ea4983d98634ae6e945f5b3008abff0ed2e46f2",
+  "tarballSha256": "c5932dc9b8e92840d20ec3b33ea4983d98634ae6e945f5b3008abff0ed2e46f2",
+  "tarballIntegrity": "sha512-pvuuH5AzCLSS1OEXSx/bFitubiJ3Q127sqFgacQEC/Mq5TOomty9N+abLcBh37/3CYr1PT1yV6Pk0/fwdX3KHA==",
+  "contentManifestSha256": "a945f4c68d6cab4ac7997e108cc176446866a4561812bef3392efc5864960b86",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 77,
+  "srcTreeSha256": "f05dab18e03332eb696e4d9ec2ac78382dbe69cf1db807d2f08024508643fc5a",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "52462765572",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52462765572",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ],
+      "note": "Clean first-try 9/9 CI matrix pass (52462765572) and 3/3 Release qualification pass (52462785127) on 0c6e773bb3b36a0ae5f5594a1bd2d07ca2c95d5e. All 3 README dashboard screenshot URLs pinned to 8b4e1aa3e760966758145b99b686fe41530f694c verified HTTP 200 image/png."
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "86/86 files, 777 passed | 1 skipped (778) on ubuntu-latest (node 24, 100.04s); 86/86 files, 778/778 passed locally on Windows (node 22.14.0)",
+      "memoryBench": "8/8 tests (1/1 file passed, 559ms)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.09 ms, p95 0.15 ms, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.9.0-preview.3 (649,517 bytes, 290 files, 0 relayProof entries)"
+    },
+    "packagedDashboardVerification": {
+      "passed": true,
+      "standaloneNoWatcher": true,
+      "gitHeadUnchanged": true,
+      "browserVerification": "PASS via headless Chrome CDP against installed tarball (multi-task selection, task-ID preservation across all 3 copyable commands, isFreshCleanActiveClaim active lease vs genuine unclean exit parity, 0 runtime exceptions)"
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.8.0",
+        "1.9.0-preview.1",
+        "1.9.0-preview.2"
+      ],
+      "note": "Verified locally against all 6 published npm releases including v1.9.0-preview.2."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "note": "Verified locally (2/2 iterations, 81/81 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    }
+  }
+}

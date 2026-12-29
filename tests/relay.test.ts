@@ -70,7 +70,7 @@ it('accepts the documented checkpoint JSON and preserves linked decisions indepe
     { cwd:root, encoding:'utf8' });
   save('handoff.json', JSON.stringify({ agent:'A', decisions:['First','Second'], sources:['a.md','b.md'],
     rejectedApproaches: input.rejectedApproaches, release:true }));
-  expect(run('checkpoint',task.id,'--input','handoff.json')).toContain('Receipt');
+  expect(run('checkpoint',task.id,'--input','handoff.json','--revision',String(input.expectedRevision),'--lease-gen',String(input.leaseGeneration))).toContain('Receipt');
   save('a.md', 'Decision: Third\n');
   const c = JSON.parse(run('show',task.id,'--json')).context;
   expect(c.decisionPins).toEqual(expect.arrayContaining([
@@ -122,7 +122,7 @@ it('relays A to B via MCP, CLI, and live dashboard without exposing source text 
   const server = new DashboardServer(0,root);
   try {
     const url = 'http://127.0.0.1:' + await server.start();
-    expect(await (await fetch(url)).text()).toContain('Agent Relay Timeline');
+    expect(await (await fetch(url)).text()).toContain('Relay Trace Timeline');
     const state = await (await fetch(url+'/api/tasks')).json() as any;
     expect(state.tasks[0].relay.map((s: any) => s.agent)).toEqual(['A','A','B']);
     expect(state.tasks[0].receipt.driftedPinsCaught).toBe(1);

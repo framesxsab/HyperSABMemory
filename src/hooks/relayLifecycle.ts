@@ -22,6 +22,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { TaskError, type TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
+import { projectTask } from '../harness/taskProjection.js';
 import { canonicalPath, checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import {
   enrollVerifiedMission,
@@ -57,6 +58,12 @@ import {
   skipWsAndComments
 } from '../harness/jsonc.js';
 import { inspectTaskSources } from '../harness/taskSources.js';
+import { recordSessionSnapshot } from '../harness/sessionRecovery.js';
+import {
+  deleteSessionCredential,
+  readSessionCredential,
+  saveSessionCredential
+} from '../memory/sessionCredentials.js';
 
 export type EventKind =
   | 'start'
@@ -121,6 +128,10 @@ export interface SessionBinding {
   channelToken?: string;
   /** Separate capability token authorizing explicit override bypasses. */
   overrideToken?: string;
+  /** Optional session-bound TaskLedger ownership credential (prevents silent adoption of newer leases). */
+  leaseToken?: string;
+  expectedRevision?: number;
+  leaseGeneration?: number;
   missionId?: string;
 }
 
@@ -1604,23 +1615,65 @@ export class RelayLifecycleEngine {
       return { status: 'unavailable', reason: 'no ledgerProvider configured' };
     }
     const ledger = this.ledgerProvider(workspaceDir);
+    const storedCred = binding.sessionId
+      ? readSessionCredential(workspaceDir, update.taskId, binding.sessionId)
+      : null;
+    const leaseBinding = ledger.inspectLeaseBinding(update.taskId);
     let current: TaskRecord;
     try {
       current = ledger.get(update.taskId);
     } catch (err) {
       return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
     }
+    if (leaseBinding.bindingMode === 'session' && leaseBinding.mismatchesLedger) {
+      return {
+        status: 'unavailable',
+        reason: 'OWNERSHIP_CONFLICT: task lease coordinator state does not match tasks.json'
+      };
+    }
+    const expectedRevision = binding.expectedRevision ?? storedCred?.revision;
+    const leaseGeneration = binding.leaseGeneration ?? storedCred?.leaseGeneration;
+    const leaseToken = binding.leaseToken ?? storedCred?.leaseToken;
+    if (leaseBinding.bindingMode === 'session') {
+      if (expectedRevision === undefined || leaseGeneration === undefined || !leaseToken) {
+        return {
+          status: 'unavailable',
+          reason: 'SESSION_OWNERSHIP_REQUIRED: binding lacks matching session revision/generation/leaseToken; refusing to adopt newer ownership.'
+        };
+      }
+    } else if (binding.leaseToken !== undefined || (binding.sessionId && storedCred)) {
+      if (expectedRevision === undefined || leaseGeneration === undefined) {
+        return {
+          status: 'unavailable',
+          reason: 'SESSION_OWNERSHIP_REQUIRED: incomplete session ownership parameters.'
+        };
+      }
+    }
     try {
       const updated = ledger.checkpoint({
         taskId: current.id,
         agentId: binding.actor,
-        expectedRevision: current.revision,
-        leaseGeneration: current.leaseGeneration,
+        expectedRevision: expectedRevision ?? current.revision,
+        leaseGeneration: leaseGeneration ?? current.leaseGeneration,
+        ...(leaseBinding.bindingMode === 'session' && binding.sessionId ? { sessionId: binding.sessionId } : {}),
+        ...(leaseToken ? { leaseToken } : {}),
         ...(update.summary !== undefined ? { summary: update.summary } : {}),
         ...(update.nextAction !== undefined ? { nextAction: update.nextAction } : {}),
         ...(update.openIssues !== undefined ? { openIssues: update.openIssues } : {}),
         ...(update.checks !== undefined ? { checks: update.checks } : {})
       });
+      if (storedCred) {
+        if (updated.state === 'reported_complete') {
+          deleteSessionCredential(workspaceDir, updated.id, binding.sessionId);
+        } else {
+          saveSessionCredential(workspaceDir, {
+            ...storedCred,
+            revision: updated.revision,
+            leaseGeneration: updated.leaseGeneration,
+            updatedAt: updated.updatedAt
+          });
+        }
+      }
       this.emitTrace(workspaceDir, {
         taskId: updated.id,
         revision: updated.revision,
@@ -1921,6 +1974,18 @@ export class RelayLifecycleEngine {
           eventId: ev.eventId,
           sourceDigests: Object.fromEntries(paths.map((p) => [p.path, p.sha256]))
         });
+        if (fs.existsSync(path.join(binding.workspaceDir, '.hypersabmemory'))) {
+          recordSessionSnapshot(binding.workspaceDir, {
+            source: 'lifecycle',
+            cleanExit: false,
+            agentId: binding.actor,
+            taskId,
+            taskRevision,
+            modifiedFiles: paths.map((p) => p.path),
+            verificationResults: [ev.checkId ? `${ev.checkId}: pass` : 'lifecycle check: pass'],
+            lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'pass', at: new Date(nowMs).toISOString() }
+          });
+        }
         return { kind: 'silent' };
       }
 
@@ -2098,7 +2163,7 @@ export class RelayLifecycleEngine {
         activeRejectionIds,
         ...(task?.openIssues?.[0] ? { unresolvedIssue: task.openIssues[0] } : {}),
         checkReceiptIds: scopedRejections.map((r) => r.receiptId).sort(),
-        ...(task?.nextAction ? { nextValidAction: task.nextAction } : {}),
+        ...(task && projectTask(task).active.nextAction ? { nextValidAction: projectTask(task).active.nextAction } : {}),
         recoveryMode
       };
       const stateDigest = computeSnapshotDigest(canonical);
@@ -2120,6 +2185,19 @@ export class RelayLifecycleEngine {
         eventId: ev.eventId,
         sourceDigests: Object.fromEntries(sourcePins.map((p) => [p.path, p.sha256]))
       });
+      if (fs.existsSync(path.join(binding.workspaceDir, '.hypersabmemory'))) {
+        recordSessionSnapshot(binding.workspaceDir, {
+          source: 'lifecycle',
+          cleanExit: false,
+          agentId: binding.actor,
+          taskId: binding.taskId,
+          taskRevision: revision,
+          modifiedFiles: sourcePins.map((p) => p.path),
+          ...(task?.goal ? { objective: task.goal } : {}),
+          ...(task ? { nextAction: projectTask(task).active.nextAction } : {}),
+          lastEvent: { kind: ev.kind, actor: binding.actor, outcome: 'observed', at: new Date(nowMs).toISOString() }
+        });
+      }
       return { kind: 'silent' };
     }
 
@@ -2152,7 +2230,7 @@ export class RelayLifecycleEngine {
           const freshTask = this.ledgerProvider(binding.workspaceDir).get(binding.taskId);
           liveRevision = freshTask.revision;
           liveGeneration = freshTask.leaseGeneration;
-          liveNextAction = freshTask.nextAction;
+          liveNextAction = projectTask(freshTask).active.nextAction;
           liveUnresolvedIssue = freshTask.openIssues?.[0];
           liveOwner = freshTask.owner;
           livePins = freshTask.sourceRefs.map((s) => ({ path: s.path, sha256: s.sha256 }));

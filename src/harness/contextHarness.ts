@@ -77,22 +77,82 @@ export class ContextHarness {
       modifiedFiles: state.modifiedFiles
     });
 
-    const rawHeader = `[HYPERSABMEMORY :: CONTEXT HARNESS]
-┌─ Workspace: ${state.workspaceName} | Branch: ${branchStr} | Checkpoint: ${commitStr}
-├─ Active Focus: ${activeFileStr}
-├─ Hashline: ${hashline || 'n/a'}
-├─ Modified Files: [${modifiedStr}]
-├─ Structural Knowledge: ${state.structuralGraphSummary || 'Structural knowledge graph ready'}
-├─ Temporal Memory: ${memorySection}
-└─ Diff Snapshot:
-${compactDiff}
-${summarizedFocus ? `\n[SUMMARIZED READ]\n${summarizedFocus}\n` : ''}
-${rules.generateMinimalChangeHeader()}
+    const buildRaw = (diffText: string, focusText: string, includeStructural: boolean, memoryText: string): string => {
+      const parts = [
+        '[HYPERSABMEMORY :: CONTEXT HARNESS]',
+        `┌─ Workspace: ${state.workspaceName} | Branch: ${branchStr} | Checkpoint: ${commitStr}`,
+        `├─ Active Focus: ${activeFileStr}`,
+        `├─ Hashline: ${hashline || 'n/a'}`,
+        `├─ Modified Files: [${modifiedStr}]`,
+        ...(includeStructural ? [`├─ Structural Knowledge: ${state.structuralGraphSummary || 'Structural knowledge graph ready'}`] : []),
+        `├─ Temporal Memory: ${memoryText}`,
+        `└─ Diff Snapshot:\n${diffText}`,
+        ...(focusText ? [`\n[SUMMARIZED READ]\n${focusText}\n`] : []),
+        rules.generateMinimalChangeHeader(),
+        '',
+        '<STATE_FOCUS>',
+        'Ensure all edits maintain non-blocking execution, adhere to project Rules.md, rely on the live Context Block for authoritative current memory, and treat Memory.md as historical or potentially outdated workspace notes (automatic projection retired).',
+        `</STATE_FOCUS>${ghostLine ? `\n${ghostLine}` : ''}`
+      ];
+      return parts.join('\n');
+    };
 
-<STATE_FOCUS>
-Ensure all edits maintain non-blocking execution, adhere to project Rules.md, rely on the live Context Block for authoritative current memory, and treat Memory.md as historical or potentially outdated workspace notes (automatic projection retired).
-</STATE_FOCUS>${ghostLine ? `\n${ghostLine}` : ''}`;
+    // Priority-based assembly: shed optional read excerpt and diff detail before touching
+    // protected objective, constraints, ghost paths, or state delimiters.
+    const full = buildRaw(compactDiff, summarizedFocus, true, memorySection);
+    if (TokenCompressor.estimateTokens(full) <= this.tokenCeiling) {
+      return full;
+    }
 
-    return TokenCompressor.compressText(rawHeader, this.tokenCeiling);
+    const noRead = buildRaw(compactDiff, '', true, memorySection);
+    if (TokenCompressor.estimateTokens(noRead) <= this.tokenCeiling) {
+      return noRead;
+    }
+
+    const shortDiff = TokenCompressor.formatCompactDiff(state.recentDiff || '', 4);
+    const trimmedDiff = buildRaw(shortDiff, '', true, memorySection);
+    if (TokenCompressor.estimateTokens(trimmedDiff) <= this.tokenCeiling) {
+      return trimmedDiff;
+    }
+
+    const compressedMemory = TokenCompressor.compressText(
+      memorySection,
+      Math.max(40, Math.floor(this.tokenCeiling * 0.35))
+    );
+    const slimmed = buildRaw(
+      state.recentDiff ? '[diff omitted to preserve state delimiters]' : 'No uncommitted changes',
+      '',
+      false,
+      compressedMemory
+    );
+    if (TokenCompressor.estimateTokens(slimmed) <= this.tokenCeiling) {
+      return slimmed;
+    }
+
+    // Ultra-tiny ceiling fallback: keep structural identity + ghost warning + hard ceiling.
+    return TokenCompressor.compressStructuredSections([
+      {
+        id: 'identity',
+        protect: true,
+        priority: 100,
+        items: [
+          '[HYPERSABMEMORY :: CONTEXT HARNESS]',
+          `Workspace: ${state.workspaceName} | Branch: ${branchStr} | Focus: ${activeFileStr}`,
+          ...(ghostLine ? [ghostLine] : [])
+        ]
+      },
+      {
+        id: 'memory',
+        priority: 80,
+        items: memorySection.split('\n').filter(Boolean)
+      },
+      {
+        id: 'focus',
+        priority: 60,
+        heading: '<STATE_FOCUS>',
+        footer: '</STATE_FOCUS>',
+        items: ['Rely on live Context Block; Memory.md is historical.']
+      }
+    ], this.tokenCeiling);
   }
 }

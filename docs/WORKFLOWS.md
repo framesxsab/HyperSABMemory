@@ -219,4 +219,4 @@ hypersabmemory task checkpoint --state claimed --clear-issues --clear-blockers \
 | **Claude Code** | Verified MCP config (`.mcp.json`) + `CLAUDE.md` | `hypersabmemory connect` (comment-preserving JSONC). Optional read-only `SessionStart` snippet (`hypersabmemory task list --all` or `hypersabmemory handoff`) can be added manually to `.claude/settings.json` — never installed automatically. |
 | **Cursor** | Verified MCP config (`.cursor/mcp.json`) + `.cursor/rules/hypersabmemory.mdc` | `hypersabmemory setup` preserves user `.mdc` edits across setup/uninstall |
 | **VS Code** | Verified MCP config (`.vscode/mcp.json` using `"servers"` + `"type": "stdio"`) | `hypersabmemory connect` preserves existing `"inputs"` and sibling servers |
-| **Local Dashboard** | Read-only `Engineering Workflows` card (`/api/tasks`) at `http://127.0.0.1:4321` | `hypersabmemory dashboard` (or `watch -d`) |
+| **Local Dashboard** | 7-view local UI at `http://127.0.0.1:4321` (read-only inspection APIs plus destructive `History` rollback via `POST /api/rollback` with confirmation dialog & loopback/CSRF guards) | `hypersabmemory dashboard` |

@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.9.0-preview.2",
+  "evaluatedAt": "2026-12-28T08:35:15.000Z",
+  "qualifiedArtifactRunId": "52255770859",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52255770859",
+  "candidateCommit": "1dfa903ad9d2a43e2f29035116cf367cdfebc966",
+  "artifactId": "sha256:64b293e828fa2d8a5798fb0f915c16a46dd5a126801c3249a09284d4c7c9417c",
+  "tarballSha256": "64b293e828fa2d8a5798fb0f915c16a46dd5a126801c3249a09284d4c7c9417c",
+  "tarballIntegrity": "sha512-B7oHopAMGLJTrHQ1XXqemtUFSppNc4ca09uBW23+9/oJ/N5/PSzPe/8aWYI4XLXM1fQNaKdw/XpeStLOiDESFw==",
+  "contentManifestSha256": "ee9d17433088cdae44dd8ecb06e434b863fa37d4997d7ae1a2137dd6d9c2eca9",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 73,
+  "srcTreeSha256": "598a5191a869e123551e16461a07ea29661070d8751c70c8c9e699a8fa7f3985",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "52254601703",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52254601703",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ],
+      "note": "Raised default Vitest testTimeout to 20s (e64a090) and bounds-and-orders timeout to 60s (1dfa903) for NTFS durable-fsync contention without changing src/ or weakening assertions/persistence; clean first-try 9/9 CI pass (52254601703) and 3/3 Release qualification (52255770859) on 1dfa903ad9d2a43e2f29035116cf367cdfebc966."
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "86/86 files, 773 passed | 1 skipped (774) on ubuntu-latest (node 24); 86/86 files, 774/774 passed locally on Windows (619f2c8)",
+      "memoryBench": "8/8 tests (1/1 file passed)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.12 ms, p95 0.20 ms, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.9.0-preview.2 (636,936 bytes, 274 files, 0 relayProof entries)"
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.8.0",
+        "1.9.0-preview.1"
+      ],
+      "note": "Verified locally against published npm releases including v1.8.0 and v1.9.0-preview.1."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "note": "Verified locally (2/2 iterations, 81/81 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0
+    }
+  }
+}

@@ -8,6 +8,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
+import { projectTask, splitStatementUnits, type StatementUnit } from '../harness/taskProjection.js';
 import { buildSurgicalEditSlice, resolveTaskReference, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { StructuralGraphEngine } from '../memory/structuralGraph.js';
@@ -91,21 +92,231 @@ async function countCheckpoints(workspaceDir: string): Promise<number> {
   return Number.isFinite(count) ? count : 0;
 }
 
-function topFacts(records: MemoryRecord[]): MemoryRecord[] {
-  return records
-    .filter(isActive)
+interface ProjectedFactEntry {
+  record: MemoryRecord;
+  retiredBy: string[];
+  acceptedBy: string[];
+}
+
+interface TaskScopeProjection {
+  shortId: string;
+  projection: ReturnType<typeof projectTask>;
+  activeDecisionKeys: Set<string>;
+  activeNextActionKeys: Set<string>;
+}
+
+interface ScopedStatementGroup {
+  text: string;
+  retiredBy: string[];
+  acceptedBy: string[];
+}
+
+function shortTaskId(id: string): string {
+  return id.length > 13 ? id.slice(0, 13) : id;
+}
+
+function normalizeStatementKey(value: string): string {
+  return value
+    .normalize('NFC')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .replace(/[;；.。]+$/u, '')
+    .trim();
+}
+
+function buildTaskScopeProjections(tasks: TaskRecord[]): TaskScopeProjection[] {
+  return tasks.map((task) => {
+    const projection = projectTask(task);
+    const activeDecisionKeys = new Set<string>();
+    for (const decision of projection.active.decisions) {
+      const key = normalizeStatementKey(decision);
+      if (key) activeDecisionKeys.add(key);
+    }
+    const activeNextActionKeys = new Set<string>();
+    for (const unit of splitStatementUnits(projection.active.nextAction)) {
+      const key = normalizeStatementKey(unit.text);
+      if (key) activeNextActionKeys.add(key);
+      const fullKey = normalizeStatementKey(unit.fullText);
+      if (fullKey) activeNextActionKeys.add(fullKey);
+    }
+    return {
+      shortId: shortTaskId(task.id),
+      projection,
+      activeDecisionKeys,
+      activeNextActionKeys
+    };
+  });
+}
+
+function isUnitRetiredBy(
+  taskProj: TaskScopeProjection,
+  recordRetired: boolean,
+  unit: StatementUnit
+): boolean {
+  if (recordRetired) return true;
+  const { allowsDecision, allowsStatement } = taskProj.projection;
+  return (
+    !allowsDecision(unit.text) ||
+    !allowsDecision(unit.fullText) ||
+    !allowsStatement(unit.rawSegment) ||
+    !allowsStatement(unit.fullText)
+  );
+}
+
+function isContentUnitAccepted(
+  taskProj: TaskScopeProjection,
+  recordContentKey: string,
+  unit: StatementUnit
+): boolean {
+  const keys = taskProj.activeDecisionKeys;
+  const textKey = normalizeStatementKey(unit.text);
+  const fullKey = normalizeStatementKey(unit.fullText);
+  return (
+    (textKey.length > 0 && keys.has(textKey)) ||
+    (fullKey.length > 0 && keys.has(fullKey)) ||
+    (recordContentKey.length > 0 && keys.has(recordContentKey))
+  );
+}
+
+function rejoinStatementUnits(units: StatementUnit[]): string {
+  const lines = new Map<number, Map<number, StatementUnit[]>>();
+  for (const unit of units) {
+    let pipeMap = lines.get(unit.lineIndex);
+    if (!pipeMap) {
+      pipeMap = new Map<number, StatementUnit[]>();
+      lines.set(unit.lineIndex, pipeMap);
+    }
+    let bucket = pipeMap.get(unit.pipeIndex);
+    if (!bucket) {
+      bucket = [];
+      pipeMap.set(unit.pipeIndex, bucket);
+    }
+    bucket.push(unit);
+  }
+  const renderedLines: string[] = [];
+  for (const pipeMap of lines.values()) {
+    const pipeGroups = Array.from(pipeMap.values());
+    const renderedPipes = pipeGroups.map((bucket) => {
+      const prefix = bucket[0]?.prefix ?? '';
+      const body = bucket
+        .map((unit, idx) => (idx < bucket.length - 1 ? unit.text + (unit.joinAfter || '; ') : unit.text))
+        .join('')
+        .trimEnd();
+      return `${prefix}${body}`;
+    });
+    const lineParts: string[] = [];
+    for (let i = 0; i < renderedPipes.length; i += 1) {
+      const sep = i < renderedPipes.length - 1
+        ? (pipeGroups[i][pipeGroups[i].length - 1]?.pipeAfter || ' | ')
+        : '';
+      lineParts.push(renderedPipes[i] + sep);
+    }
+    const line = lineParts.join('').trimEnd();
+    if (line.trim()) renderedLines.push(line);
+  }
+  return renderedLines.join('\n');
+}
+
+function groupScopedStatements(
+  rawText: string,
+  perTask: Array<{ taskProj: TaskScopeProjection; projected: MemoryRecord | null }>,
+  acceptsUnit: (taskProj: TaskScopeProjection, projected: MemoryRecord | null, unit: StatementUnit) => boolean,
+  isFieldRetired: (projected: MemoryRecord | null) => boolean = (projected) => projected === null
+): ScopedStatementGroup[] {
+  const units = splitStatementUnits(rawText);
+  if (units.length === 0) return [];
+  const groups = new Map<string, { units: StatementUnit[]; retiredBy: string[]; acceptedBy: string[] }>();
+  for (const unit of units) {
+    const retiredBy: string[] = [];
+    const acceptedBy: string[] = [];
+    for (const item of perTask) {
+      if (isUnitRetiredBy(item.taskProj, isFieldRetired(item.projected), unit)) {
+        retiredBy.push(item.taskProj.shortId);
+      } else if (acceptsUnit(item.taskProj, item.projected, unit)) {
+        acceptedBy.push(item.taskProj.shortId);
+      }
+    }
+    if (retiredBy.length === perTask.length) continue;
+    const effectiveAccepted = retiredBy.length > 0 ? acceptedBy : [];
+    const key = `${retiredBy.join('\0')}\x01${effectiveAccepted.join('\0')}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { units: [], retiredBy, acceptedBy: effectiveAccepted };
+      groups.set(key, group);
+    }
+    group.units.push(unit);
+  }
+  const out: ScopedStatementGroup[] = [];
+  for (const group of groups.values()) {
+    const text = rejoinStatementUnits(group.units);
+    if (!text.trim()) continue;
+    out.push({ text, retiredBy: group.retiredBy, acceptedBy: group.acceptedBy });
+  }
+  return out;
+}
+
+function formatScopeSuffix(retiredBy: string[], acceptedBy: string[]): string {
+  if (retiredBy.length === 0) return '';
+  const acceptance = acceptedBy.length > 0
+    ? `active in ${acceptedBy.join(', ')}`
+    : 'not explicitly accepted';
+  return `; retired by ${retiredBy.join(', ')}; ${acceptance}`;
+}
+
+function projectFactsForTasks(
+  records: MemoryRecord[],
+  projections: TaskScopeProjection[]
+): ProjectedFactEntry[] {
+  const active = records.filter(isActive);
+  if (projections.length === 0) {
+    return active.map((record) => ({ record, retiredBy: [], acceptedBy: [] }));
+  }
+  const entries: ProjectedFactEntry[] = [];
+  for (const record of active) {
+    const perTask = projections.map((taskProj) => ({
+      taskProj,
+      projected: taskProj.projection.projectMemoryRecord(record)
+    }));
+    const retained = perTask.filter((item) => item.projected !== null);
+    if (retained.length === 0) continue;
+    if (perTask.every((item) => item.projected === record)) {
+      entries.push({ record, retiredBy: [], acceptedBy: [] });
+      continue;
+    }
+    const recordContentKey = normalizeStatementKey(record.content);
+    const groups = groupScopedStatements(
+      record.content,
+      perTask,
+      (taskProj, _projected, unit) => isContentUnitAccepted(taskProj, recordContentKey, unit)
+    );
+    for (const group of groups) {
+      entries.push({
+        record: { ...record, content: group.text },
+        retiredBy: group.retiredBy,
+        acceptedBy: group.acceptedBy
+      });
+    }
+  }
+  return entries;
+}
+
+function topFacts(entries: ProjectedFactEntry[]): ProjectedFactEntry[] {
+  return [...entries]
     .sort((a, b) => {
-      const rank = CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category];
+      const rank = CATEGORY_RANK[a.record.category] - CATEGORY_RANK[b.record.category];
       if (rank !== 0) return rank;
-      return b.timestamp.localeCompare(a.timestamp);
+      return b.record.timestamp.localeCompare(a.record.timestamp);
     })
     .slice(0, FACT_LIMIT);
 }
 
-function topActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
+function formatFactEntry({ record, retiredBy, acceptedBy }: ProjectedFactEntry): string {
+  return `- [${record.category}${formatScopeSuffix(retiredBy, acceptedBy)}] ${record.content}`;
+}
+
+function sortActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
   return [...tasks]
-    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id))
-    .slice(0, TASK_LIMIT);
+    .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || a.id.localeCompare(b.id));
 }
 
 interface TaskFreshness {
@@ -132,7 +343,7 @@ function inspectTaskFreshness(task: TaskRecord, context: RestoredTaskContext): T
 
   const stale = new Set<string>();
   for (const item of refs) {
-    if (item.status !== 'current') {
+    if (item.classification !== 'SUPERSEDED' && item.status !== 'current') {
       stale.add(item.path);
     }
   }
@@ -140,35 +351,90 @@ function inspectTaskFreshness(task: TaskRecord, context: RestoredTaskContext): T
 }
 
 function formatTaskLine({ task, freshness }: ActiveTaskWithFreshness): string {
-  const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+  const shortId = shortTaskId(task.id);
   const owner = task.owner ? (freshness.leaseExpired ? ' (lease expired)' : ` (${task.owner})`) : '';
+  const safeSummary = task.summary?.trim()
+    ? projectTask(task).filterStatementLines(task.summary.trim())
+    : '';
   const summary = freshness.staleSources.length > 0
     ? ` — [stale sources: ${freshness.staleSources.slice(0, 3).join(', ')} — re-read before relying]`
-    : (task.summary?.trim() ? ` — ${task.summary.trim()}` : '');
+    : (safeSummary ? ` — ${safeSummary}` : '');
   return `- [${task.state}${owner}] ${shortId}: ${task.goal}${summary}`;
 }
 
-function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFreshness[]): string[] {
+function openNextSteps(
+  records: MemoryRecord[],
+  taskEntries: ActiveTaskWithFreshness[],
+  projections: TaskScopeProjection[]
+): string[] {
   const steps = new Set<string>();
   for (const { task, freshness } of taskEntries) {
-    const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+    const shortId = shortTaskId(task.id);
+    const projectedNext = projectTask(task).active.nextAction.trim();
     const step = freshness.staleSources.length > 0
       ? `Re-verify stale sources for task ${shortId} (${freshness.staleSources.slice(0, 2).join(', ')})`
-      : task.nextAction?.trim();
-    if (step) steps.add(step);
+      : projectedNext;
+    if (step) steps.add(`[${shortId}] ${step}`);
     if (steps.size >= NEXT_STEP_LIMIT) return Array.from(steps);
   }
   for (const record of records.filter(isActive)) {
-    const step = record.nextSteps?.trim();
-    if (step) steps.add(step);
+    const rawStep = record.nextSteps?.trim();
+    if (!rawStep) continue;
+    if (projections.length === 0) {
+      steps.add(`[memory] ${rawStep}`);
+      if (steps.size >= NEXT_STEP_LIMIT) break;
+      continue;
+    }
+    const perTask = projections.map((taskProj) => ({
+      taskProj,
+      projected: taskProj.projection.projectMemoryRecord(record)
+    }));
+    const retained = perTask.filter((item) => item.projected !== null);
+    if (retained.length === 0) continue;
+    if (perTask.every((item) => item.projected !== null && (item.projected.nextSteps?.trim() ?? '') === rawStep)) {
+      steps.add(`[memory] ${rawStep}`);
+      if (steps.size >= NEXT_STEP_LIMIT) break;
+      continue;
+    }
+    const recordContentKey = normalizeStatementKey(record.content);
+    const contentUnits = splitStatementUnits(record.content);
+    const acceptedWholeRecord = new Set<string>();
+    for (const item of perTask) {
+      if (item.projected === null || contentUnits.length === 0) continue;
+      const allAccepted = contentUnits.every((unit) =>
+        !isUnitRetiredBy(item.taskProj, false, unit) &&
+        isContentUnitAccepted(item.taskProj, recordContentKey, unit)
+      );
+      if (allAccepted) acceptedWholeRecord.add(item.taskProj.shortId);
+    }
+    const groups = groupScopedStatements(
+      rawStep,
+      perTask,
+      (taskProj, _projected, unit) => {
+        const textKey = normalizeStatementKey(unit.text);
+        const fullKey = normalizeStatementKey(unit.fullText);
+        return (
+          (textKey.length > 0 && (taskProj.activeNextActionKeys.has(textKey) || taskProj.activeDecisionKeys.has(textKey))) ||
+          (fullKey.length > 0 && (taskProj.activeNextActionKeys.has(fullKey) || taskProj.activeDecisionKeys.has(fullKey))) ||
+          acceptedWholeRecord.has(taskProj.shortId)
+        );
+      },
+      (projected) => projected === null || !projected.nextSteps?.trim()
+    );
+    for (const group of groups) {
+      steps.add(`[memory${formatScopeSuffix(group.retiredBy, group.acceptedBy)}] ${group.text}`);
+      if (steps.size >= NEXT_STEP_LIMIT) break;
+    }
     if (steps.size >= NEXT_STEP_LIMIT) break;
   }
   return Array.from(steps);
 }
 
-async function buildForwardBrief(workspaceDir: string): Promise<string> {
+async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BUDGET): Promise<string> {
   const records = readStoreRecords(workspaceDir);
-  const activeTasks: ActiveTaskWithFreshness[] = topActiveTasks(readActiveTasks(workspaceDir)).map(task => {
+  const allActiveTasks = sortActiveTasks(readActiveTasks(workspaceDir));
+  const projections = buildTaskScopeProjections(allActiveTasks);
+  const activeTasks: ActiveTaskWithFreshness[] = allActiveTasks.slice(0, TASK_LIMIT).map(task => {
     const context = restoreTaskContext(workspaceDir, task);
     return { task, context, freshness: inspectTaskFreshness(task, context) };
   });
@@ -176,29 +442,62 @@ async function buildForwardBrief(workspaceDir: string): Promise<string> {
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
   ]);
-  const facts = topFacts(records);
-  const nextSteps = openNextSteps(records, activeTasks);
+  const projectedFacts = projectFactsForTasks(records, projections);
+  const facts = topFacts(projectedFacts);
+  const nextSteps = openNextSteps(records, activeTasks, projections);
 
-  const lines: string[] = ['# HyperSABMemory Handoff', '', '## Active focus'];
-  lines.push(...(focus.length > 0 ? focus : ['- no git state captured']));
-  if (activeTasks.length > 0) {
-    lines.push('', '## Active tasks');
-    for (const entry of activeTasks) {
-      lines.push(formatTaskLine(entry), formatRelay(entry.context));
+  // Priority-based section selection: protect active focus, tasks, warnings, and next steps
+  // so unrelated facts or long checkpoint lists cannot displace essential continuation state.
+  const taskItems = activeTasks.flatMap((entry) => [
+    formatTaskLine(entry),
+    formatRelay(entry.context)
+  ]);
+
+  return TokenCompressor.compressStructuredSections([
+    {
+      id: 'title',
+      protect: true,
+      priority: 100,
+      items: ['# HyperSABMemory Handoff']
+    },
+    {
+      id: 'focus',
+      protect: true,
+      priority: 95,
+      heading: '## Active focus',
+      items: focus.length > 0 ? focus : ['- no git state captured']
+    },
+    ...(taskItems.length > 0
+      ? [{
+          id: 'tasks',
+          protect: true,
+          priority: 90,
+          heading: '## Active tasks',
+          items: taskItems
+        }]
+      : []),
+    {
+      id: 'next',
+      protect: true,
+      priority: 85,
+      heading: '## Open next steps',
+      items: nextSteps.length > 0 ? nextSteps.map((step) => `- ${step}`) : ['- none recorded']
+    },
+    {
+      id: 'facts',
+      priority: 60,
+      heading: '## Top active facts (workspace memory, unverified)',
+      items: facts.length > 0 ? facts.map(formatFactEntry) : [],
+      emptyLine: '- none recorded'
+    },
+    {
+      id: 'checkpoints',
+      priority: 40,
+      heading: '## Recent checkpoints',
+      items: checkpoints,
+      emptyLine: '- none found'
     }
-  }
-  lines.push('', '## Top active facts');
-  lines.push(...(facts.length > 0
-    ? facts.map((r) => `- [${r.category}] ${r.content}`)
-    : ['- none recorded']));
-  lines.push('', '## Open next steps');
-  lines.push(...(nextSteps.length > 0
-    ? nextSteps.map((step) => `- ${step}`)
-    : ['- none recorded']));
-  lines.push('', '## Recent checkpoints');
-  lines.push(...(checkpoints.length > 0 ? checkpoints : ['- none found']));
-
-  return TokenCompressor.compressText(lines.join('\n'), TOKEN_BUDGET);
+  ], budget, { separator: '\n\n' });
 }
 
 async function buildStoryBrief(workspaceDir: string): Promise<string> {

@@ -589,7 +589,7 @@ export function buildSurgicalEditSlice(
   const metaBudgetStart = performance.now();
   const checkPlan = readCheckPlan(workspaceDir, task.checks, coverage, metaBudgetStart, deadlineMs, metaAllowed);
   const readmeInfo = readReadmeConstraints(workspaceDir, coverage, metaBudgetStart, deadlineMs, metaAllowed);
-  readmeInfo.lines = readmeInfo.lines.filter(projection.allowsStatement);
+  readmeInfo.lines = readmeInfo.lines.map(projection.filterStatementLines).filter(Boolean);
 
   // NEVER seed graph discovery from superseded refs!
   const seedPaths = [...new Set(allPins.filter((p) => p.classification !== 'SUPERSEDED').map((p) => p.path))];
@@ -1588,7 +1588,7 @@ export function buildSurgicalEditSlice(
       mandatoryLines.push(`DRIFTED ${JSON.stringify(pin.path)} (${pin.sha256.slice(0, 8)}->${liveSha.slice(0, 8)})`);
       const d = diffNotes.get(pin.path);
       if (d) {
-        const filtered = d.summary.split(/\r?\n/).filter(projection.allowsStatement).join(' | ');
+        const filtered = d.summary.split(/\r?\n/).map(projection.filterStatementLines).filter(Boolean).join(' | ');
         if (filtered) mandatoryLines.push(`  Diff(data): ${JSON.stringify(filtered)}`);
       }
     } else if (pin.classification === 'VERIFIED') {
@@ -1676,7 +1676,7 @@ export function buildSurgicalEditSlice(
     !driftedPins.some((p) => p.path === primaryTarget)
   );
   const excerptLines = primaryTarget && primaryIsCurrent
-    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget)).filter(projection.allowsStatement)
+    ? extractVerifiedTargetExcerpt(currentContents.get(primaryTarget)).map(projection.filterStatementLines).filter(Boolean)
     : [];
   const excerptLinePrefix = primaryTarget ? `Excerpt ${JSON.stringify(primaryTarget)}: ` : '';
   // Preserve concise active decisions (Prior notes) ahead of lower-priority filler when not drifted.
