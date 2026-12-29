@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.9.0-preview.3",
+  "evaluatedAt": "2026-12-29T06:07:27.000Z",
+  "status": "local_preparation_only",
+  "qualifiedArtifactRunId": null,
+  "ciRunUrl": null,
+  "candidateCommit": "31fd452f313ea3a0a18672535381565fc04f127c",
+  "artifactId": "sha256:b84478bf2c79c315db6398f434aacf7e875170ed29cd6d520f845c1c8fa2602f",
+  "tarballSha256": "b84478bf2c79c315db6398f434aacf7e875170ed29cd6d520f845c1c8fa2602f",
+  "tarballIntegrity": "sha512-LsfM6jhXuBkj2suVjwlcC60j8l6P/lpt8ykQPbhJu/R4HFOlngn51WBAKl30FWDKev/30CHoS84lBBzPypVERw==",
+  "contentManifestSha256": "5c3ae6b4d959e5dd9f66708c6767856d49256e137ffc53a12bcbe9c77f4a1d81",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "win32-x64 / node-22.14.0",
+  "srcFileCount": 77,
+  "srcTreeSha256": "f05dab18e03332eb696e4d9ec2ac78382dbe69cf1db807d2f08024508643fc5a",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": null,
+      "status": "not_run_local_preparation",
+      "ciWorkflowRunId": null,
+      "ciWorkflowUrl": null,
+      "note": "Hosted GitHub Actions CI and Release qualification have NOT been run for v1.9.0-preview.3 yet; branch is local only (no push, tag, merge, or npm publication)."
+    },
+    "localQualificationGates": {
+      "passed": true,
+      "typecheck": "npx tsc --noEmit (exit 0)",
+      "fullSuite": "86/86 files, 778/778 tests passed locally on win32-x64 (node v22.14.0, 411.63s)",
+      "memoryBench": "8/8 tests passed (1/1 file, 3.72s)",
+      "retrievalBaseline": "passed=true, recallAt5=1, staleLeaks=0, p50=1.12 ms, p95=1.97 ms, estimatedTokens=276/1500",
+      "packageSmoke": "hypersabmemory@1.9.0-preview.3 (649,709 bytes, 290 files, 0 forbidden/temporary artifacts)",
+      "cleanInstall": "npm ci --no-audit --no-fund --ignore-scripts (exit 0 in isolated temp copy)"
+    },
+    "packagedDashboardVerification": {
+      "passed": true,
+      "standaloneNoWatcher": true,
+      "gitHeadUnchanged": true,
+      "browserVerification": "PASS via headless Chrome CDP against installed tarball (multi-task selection, task-ID preservation across all 3 copyable commands, isFreshCleanActiveClaim active lease vs genuine unclean exit parity, 0 runtime exceptions)",
+      "screenshotsUpdated": [
+        "docs/dashboard.png",
+        "docs/dashboard-tasks.png",
+        "docs/dashboard-continuity.png"
+      ]
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.8.0",
+        "1.9.0-preview.1",
+        "1.9.0-preview.2"
+      ],
+      "note": "Verified locally against all 6 published npm releases including v1.9.0-preview.2."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "note": "Verified locally (2/2 iterations, 81/81 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    }
+  }
+}

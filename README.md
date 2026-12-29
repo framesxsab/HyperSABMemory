@@ -16,7 +16,38 @@ Agents lose project context across chat resets and spend tokens re-reading files
 
 Use a separate workspace for each storage version. See [Windows setup and migration notes](docs/EXPERIMENTAL_INSTALL.md).
 
-## What's new in 1.9.0-preview.2 (local preview candidate)
+## What's new in 1.9.0-preview.3 (local preview candidate)
+
+Brings a redesigned **modular 7-view local dashboard** (`Overview`, `Memories`, `Tasks`, `Continuity`, `History`, `Diagnostics`, `Settings`) to the center of HyperSABMemory's local-first developer workflow — built on top of `v1.9.0-preview.2` with zero telemetry, no mandatory watchers, and no paid APIs.
+
+- **Start here**: [5-minute testing workflow](docs/PREVIEW_TESTER_GUIDE.md) | [90-second demo](docs/DEMO_V190.md) | [Release notes](docs/RELEASE_NOTES_v1.9.0-preview.3.md) | [Feedback template](.github/ISSUE_TEMPLATE/preview_feedback.md)
+
+![HyperSABMemory Overview Dashboard](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard.png)
+
+Launch the standalone dashboard at any time (no watcher activated, strictly bound to `127.0.0.1`):
+
+```bash
+npx -y hypersabmemory@1.9.0-preview.3 dashboard
+```
+
+- **7 focused views**:
+  - **Overview**: Active objective, owner/revision, next action, context budget meter (`1,500`-token ceiling), Needs attention alerts, recent memories, and task activity.
+  - **Memories**: Paginated, searchable, filterable active/superseded memory history with evidence freshness.
+  - **Tasks**: Multi-task ownership, lease state, blockers/open issues/changed-source counts, and one-click `Handoff →` selection.
+  - **Continuity**: Session recovery status, source drift (`[stale]`), recorded decisions, and **task-scoped copyable recovery/handoff commands** that preserve the explicitly selected `--task <id>`.
+  - **History**: Recent Git checkpoints, `HEAD` diff comparison, and a **destructive `Roll back…` operation** (confirmation dialog + loopback/CSRF guards).
+  - **Diagnostics**: Live context header, task token measurements, relay trace timeline (`/api/tasks/traces`), structural graph, and swarm locks/broadcasts.
+  - **Settings**: Browser-local theme (`System`/`Light`/`Dark`) and opt-in 10s auto-refresh (paused when hidden).
+- **Accurate active-claim vs interruption warnings**: Matches CLI `isFreshCleanActiveClaim` semantics — cleanly released and re-claimed tasks show `active lease` (`Active lease held — not yet released.`) instead of a false `unclean exit` alarm, while genuine interruptions, corrupt snapshots, stale sources, and expired leases continue to warn clearly.
+- **Standalone launch without watchers**: `hypersabmemory dashboard` starts only the local HTTP UI (`http://127.0.0.1:4321`) without starting `FileWatcherHook` or periodic auto-checkpoints.
+
+| Tasks view (multi-task selection & drift) | Continuity view (task-scoped handoff & recovery) |
+| --- | --- |
+| ![Tasks view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard-tasks.png) | ![Continuity view](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/main/docs/dashboard-continuity.png) |
+
+> **Safety notice (not strictly read-only):** Dashboard inspection endpoints (`/api/status`, `/api/memories`, `/api/tasks`, `/api/tasks/traces`, `/api/recovery`, `/api/context`, `/api/graph`, `/api/swarm`, `/api/history`, `/api/diff`) are read-only. However, the **History** view exposes a **destructive `Roll back…` action** (`POST /api/rollback`, guarded by loopback `Host`, `application/json`, `x-hypersabmemory`, and a confirmation dialog) that resets Git to the selected commit, discards uncommitted tracked changes, and removes later commits from the current branch.
+
+## What's new in 1.9.0-preview.2
 
 Hardens **session-bound lease ownership**, **supersession precision & mixed-statement preservation**, and **crash-consistent recoverable persistence** on top of `v1.9.0-preview.1` — fully local-first and offline-capable (no mandatory cloud/paid APIs).
 
@@ -184,14 +215,20 @@ Requires **Node 20+**. **Python 3** is optional (used solely for isolated stdlib
      Note: `recover` reports `git_only` (or `empty`) until a task is created with `task start` (or MCP `task_create`) or a watcher snapshot exists. Releasing a task records a clean handoff; checking `recover` while a lease is still active shows an active-lease note rather than hiding the unreleased state.
    - MCP: Agent A calls `hypersabmemory_scope_sources` -> `hypersabmemory_task_create` -> `hypersabmemory_task_checkpoint`; Agent B restores state in one call with `hypersabmemory_task_context({ compact: true })`.
 
-4. **Generate a cross-agent handoff brief (CLI)**:
+4. **Inspect everything in the local dashboard** (standalone — no watcher or auto-commits started):
+   ```bash
+   npx hypersabmemory dashboard               # opens http://127.0.0.1:4321 (loopback only)
+   ```
+   Check **Overview** for the active objective and context budget, **Tasks** to switch between multiple tasks via `Handoff →`, and **Continuity** to copy task-scoped `recover` / `handoff --surgical` commands and review `[stale]` drift warnings.
+
+5. **Generate a cross-agent handoff brief (CLI)**:
    ```bash
    npx hypersabmemory handoff          # paste-ready <= 600-token brief (active focus, tasks, facts, next steps, checkpoints)
    npx hypersabmemory handoff --story  # deterministic captain's-log retrospective
    ```
    To teach agents to check `hypersabmemory_task_context` automatically on resume, copy the snippet in [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md).
 
-5. **Clean uninstall**:
+6. **Clean uninstall**:
    ```bash
    npx hypersabmemory remove
    ```

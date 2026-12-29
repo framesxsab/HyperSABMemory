@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0-preview.3] - 2026-12-29
+
+Modular **7-view local dashboard redesign**, recovery/handoff task-ID fidelity, CLI active-claim warning parity, and onboarding/documentation updates on top of `v1.9.0-preview.2`.
+
+### Added
+
+- **Modular 7-view local dashboard (`src/server/dashboardPage.ts`, `dashboardStyles.ts`, `dashboardRenderers.ts`, `dashboardClient.ts`, `dashboardServer.ts`)**: Replaces the single-page legacy UI with `Overview`, `Memories`, `Tasks`, `Continuity`, `History`, `Diagnostics`, and `Settings` views — strictly loopback-bound (`127.0.0.1`), local-only, no telemetry, accessible navigation, light/dark/system theme, and opt-in 10s auto-refresh that pauses when the tab is hidden.
+- **Paginated `/api/memories` and `/api/diff` endpoints**: Supports bounded search, category/state filtering (including `superseded` while excluding forgotten records), secret redaction, and `HEAD` diff preview with loopback `Host` and `GET`-only guards.
+- **Updated dashboard screenshots**: Replaced outdated `docs/dashboard.png` (Overview) and added `docs/dashboard-tasks.png` (Tasks) and `docs/dashboard-continuity.png` (Continuity) captured from realistic sample data (`acme-payments`).
+
+### Fixed
+
+- **Copyable command task-ID preservation (`src/server/dashboardRenderers.ts`, `src/server/dashboardClient.ts`)**: All three copyable recovery/handoff commands (`recover --format handoff --write HANDOFF.md`, `recover`, `handoff --surgical`) now preserve the explicitly selected `--task <id>` validated via `safeTaskId()`, and guard `handoff --surgical` against mismatched recovery payloads.
+- **Recovery warning parity with CLI `isFreshCleanActiveClaim` (`src/server/dashboardRenderers.ts`, `src/server/dashboardClient.ts`)**: Cleanly released and re-claimed tasks display `active lease` (`prov-unknown`) and `Active lease held — not yet released.` instead of false `unclean exit` alarms, while genuine interruptions, corrupt snapshots, stale-source warnings, and expired leases (`lease expired` / `prov-fail`) remain preserved.
+- **Launch & safety documentation (`README.md`, `docs/WORKFLOWS.md`, `docs/DEMO_V190.md`, `docs/PREVIEW_TESTER_GUIDE.md`)**: Corrected launch docs to use standalone `hypersabmemory dashboard` without activating watchers (removing `(or watch -d)` from `docs/WORKFLOWS.md`), and explicitly documented that the **History** view exposes a destructive `Roll back…` operation (`POST /api/rollback`) rather than describing the entire dashboard as read-only.
+
 ## [1.9.0-preview.2] - 2026-12-28
 
 Coordination integrity and reliability hardening release addressing two independent Codex reviews of `v1.9.0-preview.1`.
