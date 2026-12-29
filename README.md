@@ -70,7 +70,7 @@ Try the opt-in developer preview (`--tag preview`) with `npx -y hypersabmemory@1
 - **Compression accounting:** Preserves existing `1,500`-token header and `600`-token handoff defaults while reporting original/used estimates, dropped reads, clipped memory, omitted sections, and protected-section `TOKEN_BUDGET` warnings.
 - **Privacy & performance boundaries:** Outputs only opaque request-local member ordinals, counts, timings, and scores inside a hard 16 KiB JSON cap — no raw prompts, source payloads, secrets, or filesystem paths, and no retrospective cross-process trace archive. Offline vocabulary expansion is **not** shipped.
 
-![Full header inspection showing two delivered facts and the expected member](docs/dashboard-inspector.png)
+![Full header inspection showing two delivered facts and the expected member](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/aea2a126125831b4233cf14e9c7b84e7b7ff8366/docs/dashboard-inspector.png)
 
 See the [5-minute preview guide](docs/PREVIEW_TESTER_GUIDE.md), [release notes](docs/RELEASE_NOTES_v1.10.0-preview.1.md), and [inspector workflow](docs/WORKFLOWS.md).
 
