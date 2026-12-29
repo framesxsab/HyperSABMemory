@@ -37,7 +37,7 @@ npx hypersabmemory remember "Limit retries to three attempts" -c decision
 npx hypersabmemory list --query retries
 ```
 
-Search ranks active memories. When a decision changes, use `supersede` to replace it by ID. The old decision remains available in `memory-history` and may appear as explicitly superseded history in a handoff.
+The list command matches literal substrings. MCP query ranks active memories. When a decision changes, use `supersede` to replace it by ID. The old decision remains available in `memory-history` and may appear as explicitly superseded history in a handoff.
 
 ## Hand off a task
 
@@ -58,6 +58,10 @@ npx hypersabmemory task release --agent reviewer
 In a fresh session in the same workspace, run `npx hypersabmemory recover --format handoff`. If a tracked source changed, re-read it before relying on earlier conclusions. Recorded checks describe past work. Rerun them before shipping.
 
 See the [cross-agent walkthrough](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/DEMO_V190.md) for claiming a task and exporting a handoff.
+
+## Context inspector (unreleased)
+
+In a development checkout after `npm run build`, try `node dist/cli/index.js explain query "retry policy" --json` or open **Diagnostics > Context inspector**. Inspect a fresh read, ranking factors, current evidence and budget decisions locally. Published 1.9.1 does not include this feature. See the [inspector workflow](docs/WORKFLOWS.md) for opt-in MCP and limitations.
 
 ## Data and limits
 

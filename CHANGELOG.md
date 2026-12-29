@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Local current-read explanations through `explain`, opt-in full-profile MCP and Dashboard Diagnostics. Includes ranking, source state and context budget observations. No default trace persistence.
+- Offline vocabulary comparison and published 1.9.1 upgrade fixture.
+
+### Changed
+
+- Corrected list help to describe substring matching.
+
 ## [1.9.1] - 2026-12-29
 
 ### Documentation and release checks

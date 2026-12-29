@@ -1,5 +1,9 @@
 # HyperSABMemory — Product Requirements Document (PRD)
 
+## Context Intelligence (unreleased)
+
+Help a developer diagnose an unexpected context result without retaining a prompt or increasing the default tool list. Success requires correct explanations, output parity and measured overhead.
+
 ## 1. Product Vision & Overview
 **HyperSABMemory** is an open-source, high-efficiency IDE context harness and persistent memory engine designed for AI coding assistants (Cursor, VS Code, Antigravity, Windsurf, Claude Code, etc.). 
 

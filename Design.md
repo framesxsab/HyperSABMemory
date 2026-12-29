@@ -1,5 +1,9 @@
 # HyperSABMemory Design Guidelines
 
+## Context Intelligence (unreleased)
+
+Diagnostics contains a keyboard-accessible current-read form, a chronological list of expandable observations and a rank table. Keep workspace payloads out of the inspector.
+
 ## Grounded multi-source answer shape
 
 Implementation results include the symbol, source span, hash, and observed statements. Related test entries cite the assertion and import and mark execution as unverified.

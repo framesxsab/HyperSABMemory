@@ -69,6 +69,7 @@
     "docs/AGENT_HANDOFF.md",
     "docs/EXPERIMENTAL_INSTALL.md",
     "docs/KNOWN_LIMITATIONS.md",
+    "docs/dashboard-inspector.png",
     "docs/WORKFLOWS.md"
   ],
   "dependencies": {

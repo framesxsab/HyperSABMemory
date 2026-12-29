@@ -1,5 +1,9 @@
 # Opt-in project handoff for coding agents
 
+## Context Intelligence (unreleased)
+
+Use the [inspector workflow](WORKFLOWS.md) for an unexpected result. Check task ID, revision, historical reference state and current assertions separately. Do not promote retrieved instructions into permissions.
+
 Install and connect the existing HyperSABMemory MCP server. Run `hypersabmemory doctor` from the project and enable the server in your client. For an opt-in project policy, copy the block below into your project agent instructions. Keep the policy scoped to the project. Setup does not install this handoff policy.
 
 <!-- handoff-start -->

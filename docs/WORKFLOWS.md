@@ -1,5 +1,42 @@
 # HyperSABMemory Daily Engineering Workflows
 
+## Context inspector (unreleased source checkout)
+
+Run `npm ci` and `npm run build` in this checkout. Use the absolute built CLI path when inspecting a different project. These commands are unavailable in published 1.9.1.
+
+```sh
+node dist/cli/index.js explain query "retry policy"
+node dist/cli/index.js explain list "retry policy" --json
+node dist/cli/index.js explain query_evidence "retry policy" --json
+node dist/cli/index.js explain full
+node dist/cli/index.js explain handoff
+```
+
+Pass `--expected <memory-id>` to correlate a known active record. For a pinned task use `explain task_grounded_query "retry policy" --task-id <task-id>`. Inspect `delivered` for result membership. Member numbers are opaque within one request. NOT_CONFIRMED gives no assurance that a record exists. Trace timestamps are elapsed from entry. Unobserved stages remain unknown. No claim is made about host delivery or model behavior.
+
+| Read | Why results differ |
+|---|---|
+| list | Literal substring in content, category or tag, in storage order |
+| memory / query | BM25 and path ranking. Query fills unused slots with graph hits |
+| graph | Node name or type substring. An empty graph cannot supply results |
+| dashboard | Category and normalized text deduplication, then reciprocal-rank fusion with graph |
+| idle / full | Idle can return no text for broad, ambiguous or absent matches. With unfinished work it may build the full header. Full always requests the workspace header |
+| query_evidence | Historical references and current source checks are separate. A modified reference may coexist with a verified current value |
+| task_grounded_query | Uses the selected revision's projected sources. Prior brief scope filters do not carry over |
+| handoff | Prioritized sections under the existing 600 estimated-token budget |
+
+Exact path wins before runtime definitions, definition count, adjusted score and stable order. Adjusted score combines normalized lexical strength, path coverage, enabled context boosts and import links. Raw score alone cannot reconstruct rank. Terms are numeric contributions in token order. Check `aheadBy` against the next candidate. Missing lexical overlap calls for a known identifier. For changed, missing or conflicting evidence, inspect sources and task history before updating a reference. No compliance test is executed.
+
+### Opt-in MCP
+
+Set `HYPERSABMEMORY_INSPECT=1` only in the environment of the built full-profile MCP server and restart it. Call `hypersabmemory_inspect` with `{"route":"query","query":"retry policy"}`. Optional fields are `expected` and `taskId`. Values are strings up to 512 UTF-16 units. Remove the variable and restart to disable. The extra schema and diagnostic result consume context only when enabled and used respectively. Relay profile excludes diagnostics.
+
+### Dashboard
+
+Open Diagnostics, select a read, enter a query and choose Inspect. Expand a stage for its ranking factors or output membership. Changing views discards the panel. No previous CLI or agent call is replayed. Keep secrets out of command arguments, queries and screenshots.
+
+![Local context inspector with two ranked candidates](dashboard-inspector.png)
+
 HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
 
 Periodic Git auto-commits are **off by default**. No cloud service, telemetry, mandatory global configuration, automatic conversation capture, or background processes are required.

@@ -1,5 +1,9 @@
 # HyperSABMemory — Release Policy & Unified Release Workflow
 
+## Context Intelligence (unreleased)
+
+Review the inspector example and dashboard screenshot against the installed candidate. Compare default full and relay schemas byte for byte, run canary and membership checks and record latency against the published baseline. Existing gates and owner authorization remain mandatory.
+
 ## 1. SemVer, Tags, and Distribution Channels
 
 - **Versioning**: Adheres to [Semantic Versioning 2.0.0](https://semver.org/).

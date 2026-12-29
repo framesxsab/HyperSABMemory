@@ -1,5 +1,9 @@
 # HyperSABMemory Architecture
 
+## Context Intelligence (unreleased)
+
+AsyncLocalStorage binds one RequestObserver to an explicit inspector call. Existing CLI selectors, SDK and fast stdio dispatch, dashboard fusion, evidence checks and compact rendering emit bounded observations. The inspector serializes counts and numeric identities, never raw evidence. Storage and normal tool contracts stay unchanged. See [workflow](docs/WORKFLOWS.md).
+
 ### Task lease transitions
 
 Creation starts at revision 1 and generation 0. Every acquisition increments both, including reacquisition by the same agent. Renewal keeps the generation and increments revision; release clears ownership and increments revision. A checkpoint requires the current unexpired owner, generation and revision, then increments revision. Reported completion also clears ownership and requires evidence and checks. Expiry alone changes no persisted fields; the next acquisition advances the generation. The ledger is distinct from the restored capsule, and unrepresentable capsule state is rejected rather than truncated.
@@ -31,7 +35,7 @@ Test files enter the TypeScript binding step only when a relative named import c
 2. Explicit memories and current store mutations are serialized through the local file lock. `remember()` writes its new record and any duplicate supersedes as one transaction; persistence errors reach the caller.
 3. At request time, the harness combines current workspace/Git state with the compact memory context and compresses to the configured default limit.
 4. MCP memory queries rank active JSON records with BM25. Optional graph results come from the external graph input; context is not cached across workspace changes.
-5. `Memory.md` is a human-readable projection of memory records. The JSON store is authoritative for persisted records.
+5. Authored `Memory.md` is historical. Automatic projection is retired. The JSON store is authoritative for persisted records.
 
 Active-record reads refresh from the JSON store so another process's changes are visible. BM25 reuses bounded, workspace-keyed tokenization derived from exact record text; source evidence is independently re-read and hashed for every grounded query. General grounded queries may assert narrowly verified declarations, exact quotations, unambiguous top-level JSON scalar values, and exact source-recorded decision/rationale lines; lexical similarity alone never verifies a claim.
 
