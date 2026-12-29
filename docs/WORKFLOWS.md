@@ -1,17 +1,17 @@
 # HyperSABMemory Daily Engineering Workflows
 
-## Context inspector (unreleased source checkout)
+## Context inspector (v1.10.0-preview.1 preview)
 
-Use `node dist/cli/index.js explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for task_grounded_query. Clear it on other routes to avoid TASK_SCOPE_UNSUPPORTED.
+Use `explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for `task_grounded_query`. Clear it on other routes to avoid `TASK_SCOPE_UNSUPPORTED`.
 
-Run `npm ci` and `npm run build` in this checkout. Use the absolute built CLI path when inspecting a different project. These commands are unavailable in published 1.9.1.
+Install or run the developer preview via `npx -y hypersabmemory@1.10.0-preview.1` (or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout). These commands are unavailable in published stable `1.9.1`. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [5-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
 
 ```sh
-node dist/cli/index.js explain query "retry policy"
-node dist/cli/index.js explain list "retry policy" --json
-node dist/cli/index.js explain query_evidence "retry policy" --json
-node dist/cli/index.js explain full
-node dist/cli/index.js explain handoff
+hypersabmemory explain query "retry policy"
+hypersabmemory explain list "retry policy" --json
+hypersabmemory explain query_evidence "retry policy" --json
+hypersabmemory explain full
+hypersabmemory explain handoff
 ```
 
 Pass `--expected <memory-id>` to correlate a known active record. For a pinned task use `explain task_grounded_query "retry policy" --task-id <task-id>`. Inspect `delivered` for result membership. Member numbers are opaque within one request. NOT_CONFIRMED gives no assurance that a record exists. Trace timestamps are elapsed from entry. Unobserved stages remain unknown. No claim is made about host delivery or model behavior.

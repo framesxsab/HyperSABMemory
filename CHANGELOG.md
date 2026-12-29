@@ -6,18 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
+## [1.10.0-preview.1] - 2026-12-30
 
-- Report delivered idle, header and projected handoff facts. Reject task selectors on workspace reads instead of silently ignoring them.
+Opt-in developer preview (`--tag preview`) adding **Context Intelligence**: local request-scoped tracing, deterministic ranking explanations, rendered evidence membership, source/decision validity inspection, and compression accounting — with zero default context tokens, zero default MCP schema overhead, and no default trace persistence. Offline vocabulary expansion remains unshipped.
 
 ### Added
 
-- Local current-read explanations through `explain`, opt-in full-profile MCP and Dashboard Diagnostics. Includes ranking, source state and context budget observations. No default trace persistence.
-- Offline vocabulary comparison and published 1.9.1 upgrade fixture.
+- Local current-read explanations through CLI `explain`, opt-in full-profile MCP `hypersabmemory_inspect` (`HYPERSABMEMORY_INSPECT=1`), and **Diagnostics → Context inspector** in the local dashboard.
+- Request-scoped `AsyncLocalStorage` observer (`src/harness/requestTrace.ts`) enforcing opaque request-local ordinals, bounded stages, observer failure isolation, and a hard 16 KiB serialized ceiling.
+- Deterministic comparator explanations (`exact path > runtime definitions > definitions > adjusted score > stable posting order`), per-term BM25 contributions, duplicate tracking, route-specific reason codes, source/task-revision inspection, and token-budget accounting across existing 1,500-token headers and 600-token handoffs.
+- Offline three-domain vocabulary experiment (`scripts/vocabulary-experiment.mjs`, kept strictly outside production due to +84.7% warm p95 latency regression) and published `v1.9.1` upgrade regression fixture.
+- Preview tester guide (`docs/PREVIEW_TESTER_GUIDE.md`), release notes (`docs/RELEASE_NOTES_v1.10.0-preview.1.md`), and packaged dashboard capture (`docs/dashboard-inspector.png`).
+
+### Fixed
+
+- Report delivered `idle`, full context header, and projected `handoff` facts from final rendering/serialization; distinguish clipped, omitted, and unavailable provenance instead of inferring membership from summaries or pre-compression lists.
+- Reject task selectors on workspace-wide routes (including `handoff`) with `INVALID_REQUEST` / `TASK_SCOPE_UNSUPPORTED` instead of silently ignoring them.
 
 ### Changed
 
-- Corrected list help to describe substring matching.
+- Corrected `list`/`recall` CLI help and documentation to describe literal substring matching rather than BM25 ranking.
 
 ## [1.9.1] - 2026-12-29
 

@@ -1,6 +1,6 @@
 # HyperSABMemory — AI Agent Rules & Boundaries
 
-## Context Intelligence (unreleased)
+## Context Intelligence (v1.10.0-preview.1)
 
 Diagnostic events accept only controlled labels, measurements and request-local ordinals. Never record user text, paths, secrets or hidden reasoning. Keep diagnostics off by default.
 

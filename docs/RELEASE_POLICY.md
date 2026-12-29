@@ -1,6 +1,6 @@
 # HyperSABMemory — Release Policy & Unified Release Workflow
 
-## Context Intelligence (unreleased)
+## Context Intelligence (v1.10.0-preview.1)
 
 Review the inspector example and dashboard screenshot against the installed candidate. Compare default full and relay schemas byte for byte, run canary and membership checks and record latency against the published baseline. Existing gates and owner authorization remain mandatory.
 

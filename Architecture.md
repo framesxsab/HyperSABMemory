@@ -1,6 +1,6 @@
 # HyperSABMemory Architecture
 
-## Context Intelligence (unreleased)
+## Context Intelligence (v1.10.0-preview.1)
 
 The idle renderer reports its returned record. Full headers use request-local fact ranges and the retained prefix length. Handoff uses the final selected facts section. Minimal line reassembly has unavailable provenance. Task selectors fail validation before workspace-wide reads.
 

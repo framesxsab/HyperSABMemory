@@ -59,11 +59,20 @@ In a fresh session in the same workspace, run `npx hypersabmemory recover --form
 
 See the [cross-agent walkthrough](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/DEMO_V190.md) for claiming a task and exporting a handoff.
 
-## Context inspector (unreleased)
+## Context inspector (v1.10.0-preview.1)
 
-Use `explain full --expected <memory-id>` to check complete facts. Handoff covers the workspace. Only `task_grounded_query` accepts a task ID.
+Try the opt-in developer preview (`--tag preview`) with `npx -y hypersabmemory@1.10.0-preview.1` — stable `latest` remains `1.9.1`, which does not include this feature.
 
-In a development checkout after `npm run build`, try `node dist/cli/index.js explain query "retry policy" --json` or open **Diagnostics > Context inspector**. Inspect a fresh read, ranking factors, current evidence and budget decisions locally. Published 1.9.1 does not include this feature. See the [inspector workflow](docs/WORKFLOWS.md) for opt-in MCP and limitations.
+- **Context inspector & local tracing:** Run `explain <route> [query] [--expected <id>] [--task-id <id>] [--json]` from the CLI, open **Diagnostics → Context inspector** in the local dashboard, or set `HYPERSABMEMORY_INSPECT=1` on a full-profile MCP server for `hypersabmemory_inspect` (`relay` excludes diagnostics). Requests are traced in-process via `AsyncLocalStorage` with zero default trace files, telemetry, network calls, or default MCP schema overhead.
+- **Ranking explanations:** Shows exact comparator precedence (`exact path > runtime definitions > definitions > adjusted score > stable posting order`), `aheadBy`, per-term BM25 contributions, duplicate drops, and structured reason codes (`NO_LEXICAL_MATCH`, `QUERY_TOO_BROAD`, `AMBIGUOUS_IDLE_MATCH`, `RESULT_LIMIT`, `TOKEN_BUDGET`, `TASK_SCOPE_UNSUPPORTED`).
+- **Delivered evidence membership:** Reports `DELIVERED` vs `NOT_CONFIRMED` from final rendered/serialized outputs across `idle`, `full` headers (`complete_facts_only`), and projected `handoff` facts — never from summary mentions or pre-compression lists.
+- **Freshness & supersession diagnostics:** Separates historical reference state (`modified`, `missing`, `unavailable`) from current independently verified assertions and pinned task revisions. A matching file digest proves byte identity only, not semantic correctness.
+- **Compression accounting:** Preserves existing `1,500`-token header and `600`-token handoff defaults while reporting original/used estimates, dropped reads, clipped memory, omitted sections, and protected-section `TOKEN_BUDGET` warnings.
+- **Privacy & performance boundaries:** Outputs only opaque request-local member ordinals, counts, timings, and scores inside a hard 16 KiB JSON cap — no raw prompts, source payloads, secrets, or filesystem paths, and no retrospective cross-process trace archive. Offline vocabulary expansion is **not** shipped.
+
+![Full header inspection showing two delivered facts and the expected member](docs/dashboard-inspector.png)
+
+See the [5-minute preview guide](docs/PREVIEW_TESTER_GUIDE.md), [release notes](docs/RELEASE_NOTES_v1.10.0-preview.1.md), and [inspector workflow](docs/WORKFLOWS.md).
 
 ## Data and limits
 
