@@ -253,7 +253,8 @@ function collectBriefTaskMemoryAnalysis(
   currentSources: TaskSource[],
   allKnownSources: TaskSource[],
   explicitScope?: NormalizedExplicitScope,
-  inspect?: (sources: TaskSource[]) => TaskSourceInspection[]
+  inspect?: (sources: TaskSource[]) => TaskSourceInspection[],
+  projection: ReturnType<typeof projectTask> = projectTask(task)
 ): {
   unavailableReason?: 'no_memory_store_artifacts' | 'no_task_sources_captured' | 'no_current_task_sources';
   hasStoreArtifacts: boolean;
@@ -306,7 +307,9 @@ function collectBriefTaskMemoryAnalysis(
 
   let unlinkedWorkspaceCount = 0;
   const candidates: Array<{ record: MemoryRecord; matchedSources: string[]; relevanceScore: number; relevant: boolean }> = [];
-  for (const record of active) {
+  for (const rawRecord of active) {
+    const record = projection.projectMemoryRecord(rawRecord);
+    if (!record) continue;
     const artifacts = [
       ...new Set([
         ...(record.artifacts ?? []),
@@ -409,7 +412,8 @@ function collectBriefTaskMemoryAnalysis(
 /** Exact Development R10 task memory collection preserved for compact, full, and adaptive modes. */
 function collectTaskMemories(
   workspaceDir: string,
-  currentSources: TaskSource[]
+  currentSources: TaskSource[],
+  projection?: ReturnType<typeof projectTask>
 ): Array<{
   id: string;
   category: MemoryRecord['category'];
@@ -423,8 +427,10 @@ function collectTaskMemories(
   const currentMap = new Map(currentSources.map(source => [sourceKey(source.path), source.path]));
   if (!currentMap.size) return [];
   const active = new TemporalMemoryEngine(workspaceDir).getActive();
-  const candidates = active.flatMap(record => {
-    if (record.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(record.content)) return [];
+  const candidates = active.flatMap(rawRecord => {
+    if (rawRecord.source === 'auto' || FILE_EVENT_FACT_PATTERN.test(rawRecord.content)) return [];
+    const record = projection ? projection.projectMemoryRecord(rawRecord) : rawRecord;
+    if (!record) return [];
     const matchedSources = [...new Set(
       (record.artifacts ?? [])
         .map(item => currentMap.get(sourceKey(item)))
@@ -527,7 +533,9 @@ function taskAnswerBundle(
     const warning = 'Recorded decisions have no guarantee of current source support; treat them as historical/unverified until sources are re-read.';
     if (!context.unsupportedAssumptions.includes(warning)) context.unsupportedAssumptions.push(warning);
   }
-  const currentTaskSources = [...context.sources, ...context.evidence]
+  const activeContextSources = context.sources.filter(item => item.classification !== 'SUPERSEDED');
+  const activeContextEvidence = context.evidence.filter(item => item.classification !== 'SUPERSEDED');
+  const currentTaskSources = [...activeContextSources, ...activeContextEvidence]
     .filter(item => item.status === 'current')
     .map(item => ({ path: item.path, sha256: item.sha256 }));
 
@@ -538,7 +546,8 @@ function taskAnswerBundle(
       currentTaskSources,
       sources,
       briefOptions?.explicitScope,
-      inspect
+      inspect,
+      projection
     );
     const { scopeSpec } = analysis;
     const candidatePool = [...analysis.validMemories]
@@ -572,7 +581,7 @@ function taskAnswerBundle(
     const returnedRelevantMemoryCount = selectedCandidateMeta.length;
     const missedRelevantMemories = totalRelevantSourceMatched - returnedRelevantMemoryCount;
     const truncated = selectedLinks.length < validLinks.length || selectedCandidateMeta.length < candidatePool.length;
-    const staleSourceItems = [...context.sources, ...context.evidence].filter(item => item.status !== 'current');
+    const staleSourceItems = [...activeContextSources, ...activeContextEvidence].filter(item => item.status !== 'current');
     const relevantReturned = returnedRelevantMemoryCount > 0 || context.decisionEvidence.length > 0 || selectedLinks.length > 0;
     let historicalEvidenceStatus: HistoricalEvidenceStatus = 'none';
     if (selectedCandidateMeta.length > 0) {
@@ -724,8 +733,8 @@ function taskAnswerBundle(
       ...(source.currentSha256 ? { currentSha256: source.currentSha256 } : {}),
       ...(source.detail ? { detail: source.detail } : {})
     }));
-    const currentPaths = context.sources.filter(item => item.status === 'current').map(item => item.path);
-    const currentEvidencePaths = context.evidence.filter(item => item.status === 'current').map(item => item.path);
+    const currentPaths = activeContextSources.filter(item => item.status === 'current').map(item => item.path);
+    const currentEvidencePaths = activeContextEvidence.filter(item => item.status === 'current').map(item => item.path);
     const briefWarnings = [...context.warnings];
     for (const item of selectedCandidateMeta) {
       for (const src of item.evidenceSources ?? []) {
@@ -825,7 +834,7 @@ function taskAnswerBundle(
   }
 
   // Exact Development R10 compact and full path.
-  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources)
+  const validMemories = collectTaskMemories(workspaceDir, currentTaskSources, projection)
     .map(item => ({ ...item, statement: projection.filterStatementLines(item.statement) }))
     .filter(item => Boolean(item.statement));
   const selectedMemories: typeof validMemories = [];
@@ -1336,8 +1345,9 @@ export function executeTaskTool(
       }
       const task = resolveContextTask(ledger, requestedTaskId);
       if (adaptive) {
+        const taskProjection = projectTask(task);
         const view = adaptiveTaskContext(workspaceDir, task, focus ?? '',
-          current => collectTaskMemories(workspaceDir, current), includeExperience === true, undefined,
+          current => collectTaskMemories(workspaceDir, current, taskProjection), includeExperience === true, undefined,
           { selection });
         const { receipt, sources, evidence, quarantines, decisionPins } = restoreTaskContext(workspaceDir, task);
         return { ...result(view, false, true), _meta: { receipt, sources, evidence, quarantines, decisionPins } };
@@ -1353,27 +1363,8 @@ export function executeTaskTool(
     if (name === 'hypersabmemory_task_grounded_query') {
       const projection = projectTask(ledger.get(taskId));
       const task = projection.active;
-      const sanitizeMemoryRecord = (record: MemoryRecord): MemoryRecord | null => {
-        const filteredContent = projection.filterStatementLines(record.content);
-        if (!filteredContent) return null;
-        const filteredIntent = record.intent !== undefined ? projection.filterStatementLines(record.intent) : undefined;
-        const filteredGuidance = record.errorsAndFixes !== undefined ? projection.filterStatementLines(record.errorsAndFixes) : undefined;
-        if (filteredContent === record.content && filteredIntent === record.intent && filteredGuidance === record.errorsAndFixes) {
-          return record;
-        }
-        const cleaned: MemoryRecord = { ...record, content: filteredContent };
-        if (record.intent !== undefined) {
-          if (filteredIntent) cleaned.intent = filteredIntent;
-          else delete cleaned.intent;
-        }
-        if (record.errorsAndFixes !== undefined) {
-          if (filteredGuidance) cleaned.errorsAndFixes = filteredGuidance;
-          else delete cleaned.errorsAndFixes;
-        }
-        return cleaned;
-      };
       const filterMemoryRecords = (items: MemoryRecord[]) =>
-        items.map(sanitizeMemoryRecord).filter((item): item is MemoryRecord => item !== null);
+        items.map(projection.projectMemoryRecord).filter((item): item is MemoryRecord => item !== null);
       const sources = [...task.sourceRefs, ...task.evidenceRefs];
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];

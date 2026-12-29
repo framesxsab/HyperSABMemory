@@ -23,8 +23,11 @@ import { checkContainedWorkspacePath } from '../harness/gitWorktree.js';
 import { TokenCompressor } from '../harness/tokenCompressor.js';
 import { writeAtomicText } from '../memory/fileLock.js';
 import { buildContextBlock } from '../memory/contextBlock.js';
+import type { MemoryRecord } from '../memory/sqliteStore.js';
+import { TaskLedger, type TaskRecord } from '../memory/taskLedger.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
 import { tokenizeSearchQuery } from '../memory/hybridSearch.js';
+import { projectTask } from '../harness/taskProjection.js';
 import { resumeTask, TaskWorkflowError } from './taskWorkflow.js';
 
 export type RecoverFormat = 'text' | 'handoff' | 'markdown' | 'json';
@@ -109,23 +112,42 @@ export const HOST_CAPABILITIES: HostCapability[] = [
 
 const DEFAULT_RECOVER_BUDGET = 600;
 
-function readRelevantMemories(workspaceDir: string, report: SessionRecoveryReport, maxTokens: number): string[] {
+function readRelevantMemories(
+  workspaceDir: string,
+  report: SessionRecoveryReport,
+  maxTokens: number,
+  selectedTask?: TaskRecord
+): string[] {
   // Do not inject unrelated memories when task selection is ambiguous or not found.
   if (report.activeTaskSelection === 'ambiguous' || report.activeTaskSelection === 'not_found') return [];
+  // Fail closed when a task is selected but its authoritative TaskRecord could not be loaded.
+  if (report.activeTaskId && !selectedTask) return [];
   if (!TemporalMemoryEngine.hasStoreArtifacts(workspaceDir) || maxTokens < 40) return [];
   try {
     const active = new TemporalMemoryEngine(workspaceDir).getActive();
     if (active.length === 0) return [];
     const nonSeeded = active.filter((r) => r.source !== 'seed' && !(r.tags ?? []).includes('seeded'));
-    const pool = nonSeeded.length > 0 ? nonSeeded : active;
+    const basePool = nonSeeded.length > 0 ? nonSeeded : active;
+    const projection = selectedTask ? projectTask(selectedTask) : undefined;
+    // Project retired statements (content, intent, nextSteps, errorsAndFixes) and superseded
+    // artifact/evidence paths BEFORE ranking and token-budget selection, without mutating storage.
+    const pool = projection
+      ? basePool
+          .map((r) => projection.projectMemoryRecord(r))
+          .filter((r): r is MemoryRecord => r !== null)
+      : basePool;
+    if (pool.length === 0) return [];
     const taskTerms = tokenizeSearchQuery([
       report.observed.objective ?? '',
       ...report.observed.nextActions,
       ...report.observed.blockers
     ].join(' '));
-    const verifiedPaths = report.observed.relevantFiles.filter((f) => !report.staleSources.includes(f));
+    const activePaths = projection
+      ? report.observed.relevantFiles.filter((f) => projection.eligible(f))
+      : report.observed.relevantFiles;
+    const verifiedPaths = activePaths.filter((f) => !report.staleSources.includes(f));
     const block = buildContextBlock(pool, undefined, {
-      activePaths: report.observed.relevantFiles,
+      activePaths,
       verifiedPaths,
       taskTerms,
       maxTokens: Math.min(240, maxTokens),
@@ -154,10 +176,10 @@ function formatHandoffMarkdown(
   workspaceDir: string,
   report: SessionRecoveryReport,
   budget: number,
-  options: { explain?: boolean; claimedLine?: string }
+  options: { explain?: boolean; claimedLine?: string; selectedTask?: TaskRecord }
 ): string {
   const obs = report.observed;
-  const memoryFacts = readRelevantMemories(workspaceDir, report, budget);
+  const memoryFacts = readRelevantMemories(workspaceDir, report, budget, options.selectedTask);
   const freshActiveClaim = isFreshCleanActiveClaim(report);
 
   const statusSuffix = freshActiveClaim
@@ -247,7 +269,9 @@ function formatHandoffMarkdown(
       heading: '## Next action',
       items: obs.nextActions.length > 0
         ? obs.nextActions.map((n) => `- ${n}`)
-        : ['- (unknown — inspect git diff / files before editing)']
+        : report.candidateTasks.length > 0
+          ? ['- (multiple active tasks — pass --task <shortId> to view task-specific next action)']
+          : ['- (unknown — inspect git diff / files before editing)']
     },
     ...(obs.blockers.length > 0 || obs.openIssues.length > 0
       ? [{
@@ -265,7 +289,7 @@ function formatHandoffMarkdown(
       ? [{
           id: 'decisions',
           priority: 75,
-          heading: '## Decisions (observed)',
+          heading: '## Task decisions (observed/unverified)',
           items: obs.decisions.map((d) => `- ${d}`)
         }]
       : []),
@@ -299,7 +323,9 @@ function formatHandoffMarkdown(
       ? [{
           id: 'memories',
           priority: 55,
-          heading: '## Relevant active memories',
+          heading: report.activeTaskShortId
+            ? `## Relevant workspace memories (unverified history; filtered for ${report.activeTaskShortId})`
+            : '## Relevant workspace memories (workspace-wide; unverified history)',
           items: memoryFacts
         }]
       : []),
@@ -340,6 +366,7 @@ function formatHandoffMarkdown(
           priority: 30,
           heading: '## Retained vs excluded data',
           items: [
+            `- Note: Describes retention policy only, not a complete retrieval or ranking trace.`,
             `- Retained locally: ${report.retainedPolicy.retained.join('; ')}`,
             `- Excluded: ${report.retainedPolicy.excluded.join('; ')}`
           ]
@@ -363,7 +390,7 @@ function formatTextReport(
   workspaceDir: string,
   report: SessionRecoveryReport,
   budget: number,
-  options: { explain?: boolean; claimedLine?: string }
+  options: { explain?: boolean; claimedLine?: string; selectedTask?: TaskRecord }
 ): string {
   const obs = report.observed;
   const freshActiveClaim = isFreshCleanActiveClaim(report);
@@ -449,7 +476,7 @@ function formatTextReport(
       ? [{
           id: 'decisions',
           priority: 65,
-          heading: 'Decisions:',
+          heading: 'Task decisions (observed/unverified):',
           items: obs.decisions.map((d) => `  - ${d}`)
         }]
       : []),
@@ -488,6 +515,7 @@ function formatTextReport(
           priority: 25,
           heading: 'Retained policy:',
           items: [
+            `  Note: Describes retention policy only, not a complete retrieval or ranking trace.`,
             `  Kept: ${report.retainedPolicy.retained.join('; ')}`,
             `  Excluded: ${report.retainedPolicy.excluded.join('; ')}`
           ]
@@ -495,12 +523,14 @@ function formatTextReport(
       : [])
   ];
 
-  const facts = readRelevantMemories(workspaceDir, report, budget);
+  const facts = readRelevantMemories(workspaceDir, report, budget, options.selectedTask);
   if (facts.length > 0) {
     sections.push({
       id: 'mem',
       priority: 40,
-      heading: 'Relevant memory:',
+      heading: report.activeTaskShortId
+        ? `Workspace memory (unverified history; filtered for ${report.activeTaskShortId}):`
+        : 'Workspace memory (workspace-wide; unverified history):',
       items: facts.map((f) => `  ${f}`)
     });
   }
@@ -684,6 +714,14 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
         }
       : captured;
   const ambiguousSelection = report.activeTaskSelection === 'ambiguous';
+  let selectedTask: TaskRecord | undefined;
+  if (report.activeTaskId && (report.activeTaskSelection === 'unique' || report.activeTaskSelection === 'explicit')) {
+    try {
+      selectedTask = new TaskLedger(workspaceDir).get(report.activeTaskId);
+    } catch {
+      selectedTask = undefined;
+    }
+  }
 
   let output: string;
   if (format === 'json') {
@@ -702,16 +740,16 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
       options.budget !== undefined ? budget : undefined
     );
   } else if (format === 'handoff') {
-    output = formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+    output = formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine, selectedTask });
   } else {
-    output = formatTextReport(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+    output = formatTextReport(workspaceDir, report, budget, { explain: options.explain, claimedLine, selectedTask });
   }
 
   let writtenFile: string | undefined;
   if (options.writePath) {
     const handoffText = format === 'handoff'
       ? output
-      : formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine });
+      : formatHandoffMarkdown(workspaceDir, report, budget, { explain: options.explain, claimedLine, selectedTask });
     writtenFile = writeContainedHandoff(workspaceDir, options.writePath, handoffText, options.force === true);
   }
 

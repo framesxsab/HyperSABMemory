@@ -92,15 +92,79 @@ async function countCheckpoints(workspaceDir: string): Promise<number> {
   return Number.isFinite(count) ? count : 0;
 }
 
-function topFacts(records: MemoryRecord[]): MemoryRecord[] {
-  return records
-    .filter(isActive)
+interface ProjectedFactEntry {
+  record: MemoryRecord;
+  retiredBy: string[];
+  retainedBy: string[];
+}
+
+function shortTaskId(id: string): string {
+  return id.length > 13 ? id.slice(0, 13) : id;
+}
+
+function projectFactsForTasks(
+  records: MemoryRecord[],
+  taskEntries: ActiveTaskWithFreshness[]
+): ProjectedFactEntry[] {
+  const active = records.filter(isActive);
+  if (taskEntries.length === 0) {
+    return active.map((record) => ({ record, retiredBy: [], retainedBy: [] }));
+  }
+  const projections = taskEntries.map((entry) => ({
+    shortId: shortTaskId(entry.task.id),
+    projection: projectTask(entry.task)
+  }));
+  const entries: ProjectedFactEntry[] = [];
+  for (const record of active) {
+    if (projections.length === 1) {
+      const projected = projections[0].projection.projectMemoryRecord(record);
+      if (projected) entries.push({ record: projected, retiredBy: [], retainedBy: [] });
+      continue;
+    }
+    const perTask = projections.map((p) => ({
+      shortId: p.shortId,
+      projected: p.projection.projectMemoryRecord(record)
+    }));
+    const retained = perTask.filter((item) => item.projected !== null);
+    if (retained.length === 0) continue;
+    const retiredBy = perTask
+      .filter((item) => item.projected === null || item.projected.content !== record.content)
+      .map((item) => item.shortId);
+    const retainedBy = perTask
+      .filter((item) => item.projected !== null && item.projected.content === record.content)
+      .map((item) => item.shortId);
+    if (retiredBy.length === 0) {
+      entries.push({ record, retiredBy: [], retainedBy: [] });
+    } else if (retainedBy.length === 0) {
+      const distinct = [...new Set(retained.map((item) => item.projected!.content))];
+      const displayContent = distinct.length === 1 ? distinct[0] : record.content;
+      entries.push({
+        record: { ...record, content: displayContent },
+        retiredBy: distinct.length === 1 ? [] : retiredBy,
+        retainedBy: distinct.length === 1 ? [] : retained.map((item) => item.shortId)
+      });
+    } else {
+      entries.push({ record, retiredBy, retainedBy });
+    }
+  }
+  return entries;
+}
+
+function topFacts(entries: ProjectedFactEntry[]): ProjectedFactEntry[] {
+  return [...entries]
     .sort((a, b) => {
-      const rank = CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category];
+      const rank = CATEGORY_RANK[a.record.category] - CATEGORY_RANK[b.record.category];
       if (rank !== 0) return rank;
-      return b.timestamp.localeCompare(a.timestamp);
+      return b.record.timestamp.localeCompare(a.record.timestamp);
     })
     .slice(0, FACT_LIMIT);
+}
+
+function formatFactEntry({ record, retiredBy, retainedBy }: ProjectedFactEntry): string {
+  const scope = retiredBy.length > 0
+    ? `; retired by ${retiredBy.join(', ')}; active in ${retainedBy.join(', ')}`
+    : '';
+  return `- [${record.category}${scope}] ${record.content}`;
 }
 
 function topActiveTasks(tasks: TaskRecord[]): TaskRecord[] {
@@ -133,7 +197,7 @@ function inspectTaskFreshness(task: TaskRecord, context: RestoredTaskContext): T
 
   const stale = new Set<string>();
   for (const item of refs) {
-    if (item.status !== 'current') {
+    if (item.classification !== 'SUPERSEDED' && item.status !== 'current') {
       stale.add(item.path);
     }
   }
@@ -141,28 +205,65 @@ function inspectTaskFreshness(task: TaskRecord, context: RestoredTaskContext): T
 }
 
 function formatTaskLine({ task, freshness }: ActiveTaskWithFreshness): string {
-  const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+  const shortId = shortTaskId(task.id);
   const owner = task.owner ? (freshness.leaseExpired ? ' (lease expired)' : ` (${task.owner})`) : '';
+  const safeSummary = task.summary?.trim()
+    ? projectTask(task).filterStatementLines(task.summary.trim())
+    : '';
   const summary = freshness.staleSources.length > 0
     ? ` — [stale sources: ${freshness.staleSources.slice(0, 3).join(', ')} — re-read before relying]`
-    : (task.summary?.trim() ? ` — ${task.summary.trim()}` : '');
+    : (safeSummary ? ` — ${safeSummary}` : '');
   return `- [${task.state}${owner}] ${shortId}: ${task.goal}${summary}`;
 }
 
 function openNextSteps(records: MemoryRecord[], taskEntries: ActiveTaskWithFreshness[]): string[] {
   const steps = new Set<string>();
+  const projections = taskEntries.map((entry) => ({
+    shortId: shortTaskId(entry.task.id),
+    projection: projectTask(entry.task)
+  }));
   for (const { task, freshness } of taskEntries) {
-    const shortId = task.id.length > 13 ? task.id.slice(0, 13) : task.id;
+    const shortId = shortTaskId(task.id);
     const projectedNext = projectTask(task).active.nextAction.trim();
     const step = freshness.staleSources.length > 0
       ? `Re-verify stale sources for task ${shortId} (${freshness.staleSources.slice(0, 2).join(', ')})`
       : projectedNext;
-    if (step) steps.add(step);
+    if (step) steps.add(`[${shortId}] ${step}`);
     if (steps.size >= NEXT_STEP_LIMIT) return Array.from(steps);
   }
   for (const record of records.filter(isActive)) {
-    const step = record.nextSteps?.trim();
-    if (step) steps.add(step);
+    const rawStep = record.nextSteps?.trim();
+    if (!rawStep) continue;
+    if (projections.length === 0) {
+      steps.add(`[memory] ${rawStep}`);
+    } else if (projections.length === 1) {
+      const projectedRec = projections[0].projection.projectMemoryRecord(record);
+      const step = projectedRec?.nextSteps?.trim();
+      if (step) steps.add(`[memory] ${step}`);
+    } else {
+      const perTask = projections.map((p) => {
+        const projectedRec = p.projection.projectMemoryRecord(record);
+        return {
+          shortId: p.shortId,
+          step: projectedRec ? (projectedRec.nextSteps?.trim() ?? '') : ''
+        };
+      });
+      const activeForStep = perTask.filter((item) => item.step.length > 0);
+      if (activeForStep.length === 0) continue;
+      const retiredForStep = perTask.filter((item) => item.step.length === 0).map((item) => item.shortId);
+      const distinctSteps = [...new Set(activeForStep.map((item) => item.step))];
+      if (retiredForStep.length === 0 && distinctSteps.length === 1) {
+        steps.add(`[memory] ${distinctSteps[0]}`);
+      } else if (distinctSteps.length === 1) {
+        const activeIds = activeForStep.map((item) => item.shortId).join(', ');
+        steps.add(`[memory; retired by ${retiredForStep.join(', ')}; active in ${activeIds}] ${distinctSteps[0]}`);
+      } else {
+        for (const item of activeForStep) {
+          steps.add(`[memory; scope ${item.shortId}] ${item.step}`);
+          if (steps.size >= NEXT_STEP_LIMIT) break;
+        }
+      }
+    }
     if (steps.size >= NEXT_STEP_LIMIT) break;
   }
   return Array.from(steps);
@@ -178,7 +279,8 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
   ]);
-  const facts = topFacts(records);
+  const projectedFacts = projectFactsForTasks(records, activeTasks);
+  const facts = topFacts(projectedFacts);
   const nextSteps = openNextSteps(records, activeTasks);
 
   // Priority-based section selection: protect active focus, tasks, warnings, and next steps
@@ -221,8 +323,8 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
     {
       id: 'facts',
       priority: 60,
-      heading: '## Top active facts',
-      items: facts.length > 0 ? facts.map((r) => `- [${r.category}] ${r.content}`) : [],
+      heading: '## Top active facts (workspace memory, unverified)',
+      items: facts.length > 0 ? facts.map(formatFactEntry) : [],
       emptyLine: '- none recorded'
     },
     {

@@ -1041,8 +1041,8 @@ export function captureSessionRecovery(
                 cleanExit: taskSnap.cleanExit,
                 scope: 'task' as const,
                 ...(taskSnap.agentId ? { agentId: taskSnap.agentId } : {}),
-                ...(taskSnap.activeFile ? { activeFile: taskSnap.activeFile } : {}),
-                modifiedFiles: taskSnap.modifiedFiles,
+                ...(taskSnap.activeFile && projection.eligible(taskSnap.activeFile) ? { activeFile: taskSnap.activeFile } : {}),
+                modifiedFiles: taskSnap.modifiedFiles.filter((f) => projection.eligible(f)),
                 ...(taskSnap.lastEvent ? { lastEvent: taskSnap.lastEvent } : {})
               }
             }

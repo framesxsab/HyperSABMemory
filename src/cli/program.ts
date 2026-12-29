@@ -221,7 +221,7 @@ program
   .option('--budget <tokens>', 'Strict estimated-token budget (default: 600 for text/handoff; unbounded valid JSON unless set)')
   .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace (refuses overwrite unless --force)')
   .option('--force', 'Allow overwriting an existing --write target file atomically', false)
-  .option('--explain', 'Include retained vs excluded data transparency policy', false)
+  .option('--explain', 'Include retained vs excluded data transparency policy (not a complete retrieval trace)', false)
   .action((options: {
     task?: string;
     agent?: string;
@@ -281,7 +281,12 @@ program
         ));
       }
       if (result.writtenFile) {
-        console.log(picocolors.green(`\n✔ Wrote portable handoff to ${result.writtenFile}`));
+        const msg = `\n✔ Wrote portable handoff to ${result.writtenFile}`;
+        if (effectiveFormat === 'json') {
+          console.error(msg.trimStart());
+        } else {
+          console.log(picocolors.green(msg));
+        }
       }
       if (result.ambiguousSelection && effectiveFormat !== 'json') {
         process.exitCode = 2;

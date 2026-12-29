@@ -1,3 +1,4 @@
+import type { MemoryRecord } from '../memory/sqliteStore.js';
 import type { TaskRecord } from '../memory/taskLedger.js';
 import { sourceKey } from '../memory/groundedSearch.js';
 import type { TaskSourceInspection } from './taskSources.js';
@@ -290,6 +291,68 @@ export function projectTask(task: Readonly<TaskRecord>) {
     sourceRefs: task.sourceRefs.filter((ref) => eligible(ref.path)),
     evidenceRefs: task.evidenceRefs.filter((ref) => eligible(ref.path))
   };
+  const projectMemoryRecord = (record: Readonly<MemoryRecord>): MemoryRecord | null => {
+    if (!allowsDecision(record.content)) return null;
+    const filteredContent = retiredList.length ? filterStatementLines(record.content) : record.content;
+    if (!filteredContent.trim()) return null;
+
+    const hadArtifacts = Boolean(record.artifacts?.length);
+    const hadEvidence = Boolean(record.evidence?.length);
+    const filteredArtifacts = record.artifacts && paths.size > 0
+      ? record.artifacts.filter(eligible)
+      : record.artifacts;
+    const filteredEvidence = record.evidence && paths.size > 0
+      ? record.evidence.filter((ref) => eligible(ref.path))
+      : record.evidence;
+    if ((hadArtifacts || hadEvidence) && !(filteredArtifacts?.length || filteredEvidence?.length)) {
+      return null;
+    }
+
+    const filteredIntent = record.intent !== undefined
+      ? (retiredList.length ? filterStatementLines(record.intent) : record.intent)
+      : undefined;
+    const filteredErrors = record.errorsAndFixes !== undefined
+      ? (retiredList.length ? filterStatementLines(record.errorsAndFixes) : record.errorsAndFixes)
+      : undefined;
+    const filteredNext = record.nextSteps !== undefined
+      ? (retiredList.length ? projectNextAction(record.nextSteps) : record.nextSteps)
+      : undefined;
+
+    const contentChanged = filteredContent !== record.content;
+    const artifactsChanged = filteredArtifacts !== undefined && record.artifacts !== undefined && filteredArtifacts.length !== record.artifacts.length;
+    const evidenceChanged = filteredEvidence !== undefined && record.evidence !== undefined && filteredEvidence.length !== record.evidence.length;
+    const intentChanged = record.intent !== undefined && filteredIntent !== record.intent;
+    const errorsChanged = record.errorsAndFixes !== undefined && filteredErrors !== record.errorsAndFixes;
+    const nextChanged = record.nextSteps !== undefined && filteredNext !== record.nextSteps;
+
+    if (!contentChanged && !artifactsChanged && !evidenceChanged && !intentChanged && !errorsChanged && !nextChanged) {
+      return record;
+    }
+
+    const cleaned: MemoryRecord = { ...record, content: filteredContent };
+    if (artifactsChanged) {
+      if (filteredArtifacts!.length > 0) cleaned.artifacts = filteredArtifacts;
+      else delete cleaned.artifacts;
+    }
+    if (evidenceChanged) {
+      if (filteredEvidence!.length > 0) cleaned.evidence = filteredEvidence;
+      else delete cleaned.evidence;
+    }
+    if (intentChanged) {
+      if (filteredIntent?.trim()) cleaned.intent = filteredIntent;
+      else delete cleaned.intent;
+    }
+    if (errorsChanged) {
+      if (filteredErrors?.trim()) cleaned.errorsAndFixes = filteredErrors;
+      else delete cleaned.errorsAndFixes;
+    }
+    if (nextChanged) {
+      if (filteredNext?.trim()) cleaned.nextSteps = filteredNext;
+      else delete cleaned.nextSteps;
+    }
+    return cleaned;
+  };
+
   return {
     active,
     supersededDecisions: task.decisions.filter((d) => retired.has(d)),
@@ -298,6 +361,7 @@ export function projectTask(task: Readonly<TaskRecord>) {
     allowsStatement,
     filterStatementLines,
     projectNextAction,
+    projectMemoryRecord,
     classify
   };
 }

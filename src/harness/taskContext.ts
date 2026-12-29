@@ -300,10 +300,11 @@ export function restoreTaskContext(workspaceDir: string, task: TaskRecord,
       return { decision, classification: 'SUPERSEDED' as const, paths: pins.map(p => p.path) };
     }
     // Contradictory/conflicting decisions MUST NEVER be classified VERIFIED even when source bytes match.
-    if (conflicts.length > 0 || !pins.length || pins.some(p => p.classification === 'DRIFTED')) {
-      return { decision, classification: 'DRIFTED' as const, paths: pins.map(p => p.path) };
+    const activePins = pins.filter(p => p.classification !== 'SUPERSEDED');
+    if (conflicts.length > 0 || !activePins.length || activePins.some(p => p.classification === 'DRIFTED')) {
+      return { decision, classification: 'DRIFTED' as const, paths: activePins.map(p => p.path) };
     }
-    return { decision, classification: 'VERIFIED' as const, paths: pins.map(p => p.path) };
+    return { decision, classification: 'VERIFIED' as const, paths: activePins.map(p => p.path) };
   });
   const changed = inspections.filter(pin => pin.classification === 'DRIFTED');
   const warnings = changed.map(({ path, status, detail }) =>
