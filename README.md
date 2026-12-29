@@ -237,9 +237,9 @@ npx hypersabmemory remember "fact"         # save a memory from the terminal
 npx hypersabmemory list -q "search"        # list / recall active memories
 npx hypersabmemory forget <id>              # invalidate a memory by id
 npx hypersabmemory handoff                 # paste-ready forward brief (--story for retrospective)
+npx hypersabmemory dashboard               # dashboard only — http://127.0.0.1:4321 (no watcher)
 npx hypersabmemory watch --interval 3      # opt-in file watcher + periodic local git checkpoints
-npx hypersabmemory watch --dashboard       # watcher + live dashboard in one process
-npx hypersabmemory dashboard               # dashboard only — http://127.0.0.1:4321 (localhost only)
+npx hypersabmemory watch --dashboard       # opt-in watcher + periodic checkpoints + live dashboard
 npx hypersabmemory checkpoint "reason"     # manual local git snapshot
 npx hypersabmemory history -n 10           # list recent checkpoints
 npx hypersabmemory diff <hash>             # preview what a rollback would change (read-only)

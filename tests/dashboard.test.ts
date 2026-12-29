@@ -11,7 +11,8 @@ import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { SwarmMeshEngine } from '../src/memory/swarmMesh.js';
 import { TaskLedger } from '../src/memory/taskLedger.js';
 import { appendPersistedTaskTrace, buildProofReceipt } from '../src/harness/relay.js';
-import { startTask, checkpointTask } from '../src/cli/taskWorkflow.js';
+import { startTask, checkpointTask, releaseTask } from '../src/cli/taskWorkflow.js';
+import { runRecover } from '../src/cli/recoverCommand.js';
 
 describe('HyperSABMemory — Dashboard Server API', () => {
   let server: DashboardServer;
@@ -606,7 +607,7 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       const scriptSrc = scriptMatch![1];
       const escStart = scriptSrc.indexOf('function esc(s)');
       const escEnd = scriptSrc.indexOf('async function loadData()');
-      const cardStart = scriptSrc.indexOf('function renderRecoveryCard(r)');
+      const cardStart = scriptSrc.indexOf('function renderRecoveryCard(');
       const cardEnd = scriptSrc.indexOf('async function loadRecovery()');
       const ctx = vm.createContext({});
       vm.runInContext(`${scriptSrc.slice(escStart, escEnd)}\n${scriptSrc.slice(cardStart, cardEnd)}`, ctx);
@@ -720,4 +721,189 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('preserves explicitly selected task IDs across all copyable recovery and handoff commands', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-multitask-cmd-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'src', 'b.ts'), 'export const b = 2;\n', 'utf8');
+    const taskA = startTask(dir, { goal: 'First active task', sourcePaths: ['src/a.ts'], agent: 'agent-a', nextAction: 'Edit a.ts' });
+    const taskB = startTask(dir, { goal: 'Second active task', sourcePaths: ['src/b.ts'], agent: 'agent-b', nextAction: 'Edit b.ts' });
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const scriptSrc = scriptMatch![1];
+
+      const escStart = scriptSrc.indexOf('function esc(s)');
+      const escEnd = scriptSrc.indexOf('async function loadData()');
+      const cardStart = scriptSrc.indexOf('function renderRecoveryCard(r, selectedTaskId)');
+      const cardEnd = scriptSrc.indexOf('async function loadRecovery()');
+      const contStart = scriptSrc.indexOf('function continuity()');
+      const contEnd = scriptSrc.indexOf('function historyView()');
+      expect(cardStart).toBeGreaterThan(0);
+      expect(contStart).toBeGreaterThan(0);
+
+      const recB = await (await fetch(`http://127.0.0.1:${port}/api/recovery?taskId=${encodeURIComponent(taskB.shortId)}`)).json() as Record<string, unknown>;
+      const recA = await (await fetch(`http://127.0.0.1:${port}/api/recovery?taskId=${encodeURIComponent(taskA.shortId)}`)).json() as Record<string, unknown>;
+      const recAmbiguous = await (await fetch(`http://127.0.0.1:${port}/api/recovery`)).json() as Record<string, unknown>;
+
+      const ctx = vm.createContext({
+        data: { recovery: recB, tasks: { tasks: [] } },
+        selected: taskB.shortId,
+        icon: () => '',
+        link: () => '',
+        panel: (_t: string, h: string) => h,
+        empty: (s: string) => s,
+        facts: () => '',
+        files: () => '',
+        code: (s: string) => `<code>${s}</code>`,
+        cmd: (s: string) => `<div class="command"><code>${ctx.esc(s)}</code><button data-copy="${ctx.esc(s)}">Copy</button></div>`
+      });
+      vm.runInContext(
+        `${scriptSrc.slice(escStart, escEnd)}\n${scriptSrc.slice(cardStart, cardEnd)}\n${scriptSrc.slice(contStart, contEnd)}`,
+        ctx
+      );
+      const continuity = ctx.continuity as () => string;
+      const renderRecoveryCard = ctx.renderRecoveryCard as (r: unknown, selectedTaskId?: string) => string;
+
+      // Explicit selection of Task B propagates to ALL 3 copyable commands.
+      const htmlB = continuity();
+      expect(htmlB).toContain(`data-copy="hypersabmemory recover --format handoff --write HANDOFF.md --task ${taskB.shortId}"`);
+      expect(htmlB).toContain(`data-copy="hypersabmemory recover --task ${taskB.shortId}"`);
+      expect(htmlB).toContain(`data-copy="hypersabmemory handoff --surgical --task ${taskB.task.id}"`);
+      expect(htmlB).not.toContain(taskA.shortId);
+
+      // Switching explicit selection to Task A switches ALL 3 commands.
+      ctx.data.recovery = recA;
+      ctx.selected = taskA.shortId;
+      const htmlA = continuity();
+      expect(htmlA).toContain(`data-copy="hypersabmemory recover --format handoff --write HANDOFF.md --task ${taskA.shortId}"`);
+      expect(htmlA).toContain(`data-copy="hypersabmemory recover --task ${taskA.shortId}"`);
+      expect(htmlA).toContain(`data-copy="hypersabmemory handoff --surgical --task ${taskA.task.id}"`);
+      expect(htmlA).not.toContain(taskB.shortId);
+
+      // Mismatched recovery payload MUST NOT emit handoff --surgical for the wrong task.
+      ctx.data.recovery = recA;
+      ctx.selected = taskB.shortId;
+      const htmlMismatch = continuity();
+      expect(htmlMismatch).toContain(`data-copy="hypersabmemory recover --task ${taskB.shortId}"`);
+      expect(htmlMismatch).not.toContain(`handoff --surgical --task ${taskA.task.id}`);
+
+      // Ambiguous unselected state omits --task and handoff --surgical.
+      ctx.data.recovery = recAmbiguous;
+      ctx.selected = '';
+      const htmlAmb = continuity();
+      expect(htmlAmb).toContain('data-copy="hypersabmemory recover --format handoff --write HANDOFF.md"');
+      expect(htmlAmb).toContain('data-copy="hypersabmemory recover"');
+      expect(htmlAmb).not.toContain('handoff --surgical');
+
+      // Unsafe/injection selector is dropped rather than interpolated into shell commands.
+      const unsafeHtml = renderRecoveryCard(recB, 'task_1234; rm -rf /');
+      expect(unsafeHtml).not.toContain('rm -rf');
+      expect(unsafeHtml).toContain('data-copy="hypersabmemory recover --format handoff --write HANDOFF.md"');
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('reconciles dashboard recovery warnings with CLI isFreshCleanActiveClaim while preserving genuine interruptions and expired leases', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-claim-parity-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    execFileSync('git', ['add', '.'], { cwd: dir });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'init'], { cwd: dir });
+
+    // Task 1: clean release followed by recover --claim -> fresh clean active claim
+    const cleanTask = startTask(dir, { goal: 'Clean release parity', sourcePaths: ['src/app.ts'], agent: 'claude-code', nextAction: 'Hand off' });
+    checkpointTask(dir, cleanTask.shortId, { agent: 'claude-code', sessionId: cleanTask.sessionId, summary: 'Ready', nextAction: 'Continue' });
+    releaseTask(dir, cleanTask.shortId, { agent: 'claude-code', sessionId: cleanTask.sessionId, nextAction: 'Continue' });
+    runRecover(dir, { taskId: cleanTask.shortId, agent: 'codex', claim: true, format: 'text' });
+
+    // Task 2: NOT released before recover --claim -> genuine interruption (after_unclean)
+    const crashTask = startTask(dir, { goal: 'Interrupted parity', sourcePaths: ['src/app.ts'], agent: 'claude-code', nextAction: 'Fix crash' });
+    checkpointTask(dir, crashTask.shortId, { agent: 'claude-code', sessionId: crashTask.sessionId, summary: 'Stopped mid-edit', nextAction: 'Inspect diff' });
+    runRecover(dir, { taskId: crashTask.shortId, agent: 'claude-code', sessionId: crashTask.sessionId, claim: true, format: 'handoff' });
+
+    const server = new DashboardServer(0, dir);
+    const port = await server.start();
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const scriptSrc = scriptMatch![1];
+      const escStart = scriptSrc.indexOf('function esc(s)');
+      const escEnd = scriptSrc.indexOf('async function loadData()');
+      const cardStart = scriptSrc.indexOf('function renderRecoveryCard(r, selectedTaskId)');
+      const cardEnd = scriptSrc.indexOf('async function loadRecovery()');
+      const ctx = vm.createContext({});
+      vm.runInContext(`${scriptSrc.slice(escStart, escEnd)}\n${scriptSrc.slice(cardStart, cardEnd)}`, ctx);
+      const renderRecoveryCard = ctx.renderRecoveryCard as (r: unknown, selectedTaskId?: string) => string;
+      const isFreshCleanActiveClaim = ctx.isFreshCleanActiveClaim as (r: unknown) => boolean;
+
+      // 1. Fresh clean active claim matches CLI semantics
+      const cleanRec = await (await fetch(`http://127.0.0.1:${port}/api/recovery?taskId=${encodeURIComponent(cleanTask.shortId)}`)).json() as Record<string, unknown>;
+      expect(cleanRec.uncleanTerminationDetected).toBe(true);
+      expect(isFreshCleanActiveClaim(cleanRec)).toBe(true);
+      const cleanHtml = renderRecoveryCard(cleanRec, cleanTask.shortId);
+      expect(cleanHtml).toContain('· active lease');
+      expect(cleanHtml).toContain('prov-unknown');
+      expect(cleanHtml).not.toContain('prov-fail');
+      expect(cleanHtml).not.toContain('unclean exit');
+      expect(cleanHtml).not.toMatch(/without a clean exit/i);
+      expect(cleanHtml).toContain('acquired via recover --claim');
+      expect(html).toContain('Active lease held — not yet released.');
+
+      // 2. Fresh clean active claim STILL surfaces non-exit warnings (e.g. corrupt snapshot or stale sources)
+      const cleanWithCorrupt = renderRecoveryCard({
+        ...cleanRec,
+        snapshotStatus: 'corrupt',
+        warnings: [
+          'Previous session ended without a clean exit — review changed files and stale evidence before continuing.',
+          'Outdated evidence detected: src/app.ts changed since last hash pin.'
+        ]
+      }, cleanTask.shortId);
+      expect(cleanWithCorrupt).toContain('prov-fail');
+      expect(cleanWithCorrupt).toContain('corrupt snapshot');
+      expect(cleanWithCorrupt).toContain('Outdated evidence detected: src/app.ts');
+      expect(cleanWithCorrupt).not.toMatch(/without a clean exit/i);
+
+      // 3. Genuine interruption after unclean claim MUST keep unclean-exit warning and prov-fail
+      const crashRec = await (await fetch(`http://127.0.0.1:${port}/api/recovery?taskId=${encodeURIComponent(crashTask.shortId)}`)).json() as Record<string, unknown>;
+      expect(crashRec.uncleanTerminationDetected).toBe(true);
+      expect(isFreshCleanActiveClaim(crashRec)).toBe(false);
+      const crashHtml = renderRecoveryCard(crashRec, crashTask.shortId);
+      expect(crashHtml).toContain('prov-fail');
+      expect(crashHtml).toContain('· unclean exit');
+      expect(crashHtml).toMatch(/without a clean exit/i);
+
+      // 4. Expired lease MUST NOT be treated as a fresh clean active claim
+      const expiredReport = {
+        ...cleanRec,
+        observed: { ...(cleanRec.observed as Record<string, unknown>), leaseStatus: 'expired' },
+        warnings: ['Previous session ended without a clean exit — review changed files and stale evidence before continuing.']
+      };
+      expect(isFreshCleanActiveClaim(expiredReport)).toBe(false);
+      const expiredHtml = renderRecoveryCard(expiredReport, cleanTask.shortId);
+      expect(expiredHtml).toContain('prov-fail');
+      expect(expiredHtml).toContain('· lease expired');
+      expect(expiredHtml).toContain('· unclean exit');
+      expect(expiredHtml).toMatch(/without a clean exit/i);
+    } finally {
+      server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('documents standalone hypersabmemory dashboard launch without activating watchers', () => {
+    const workflows = fs.readFileSync(path.join(process.cwd(), 'docs', 'WORKFLOWS.md'), 'utf8');
+    expect(workflows).toContain('`hypersabmemory dashboard`');
+    expect(workflows).not.toContain('watch -d');
+    const readme = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
+    expect(readme).toMatch(/npx hypersabmemory dashboard\s+# dashboard only.*no watcher/i);
+  });
 });

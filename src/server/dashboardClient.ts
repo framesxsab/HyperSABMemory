@@ -159,10 +159,13 @@ function continuity(){
  const r=data.recovery;
  if(!r)return empty('Recovery snapshot unavailable.');
  const o=r.observed||{};
+ const safeSelected=safeTaskId(selected);
+ const activeId=safeTaskId(r.activeTaskId);
  const task=data.tasks?.tasks.find(t=>t.shortId===r.activeTaskShortId);
- const commands=cmd('hypersabmemory recover'+(selected?' --task '+selected:''))+
- (r.activeTaskId&&/^task_[a-f0-9-]+$/i.test(r.activeTaskId)?cmd('hypersabmemory handoff --surgical --task '+r.activeTaskId):'');
- return '<div class="stack" id="recovery-card"><section class="panel pad"><div class="between"><h2>Session recovery</h2>'+link('Tasks','Choose task')+'</div>'+renderRecoveryCard(r)+'</section>'+
+ const matchesSelected=!safeSelected||(activeId&&activeId.toLowerCase().startsWith(safeSelected.toLowerCase()));
+ const commands=cmd('hypersabmemory recover'+(safeSelected?' --task '+safeSelected:''))+
+ (activeId&&matchesSelected?cmd('hypersabmemory handoff --surgical --task '+activeId):'');
+ return '<div class="stack" id="recovery-card"><section class="panel pad"><div class="between"><h2>Session recovery</h2>'+link('Tasks','Choose task')+'</div>'+renderRecoveryCard(r,safeSelected)+'</section>'+
  panel('Handoff commands','<div class="details">'+commands+'</div>')+
  panel('Source checks','<div class="details">'+(task?files(task):facts(r.staleSources)||'Select a task to see its source checks.')+'</div>')+
  panel('Recorded decisions and work','<div class="details">'+(facts([...(o.decisions||[]),...(o.completedWork||[])])||'Nothing recorded yet.')+'</div>')+'</div>';
@@ -189,8 +192,8 @@ function render(){
  const opened=new Set(Array.from(area.querySelectorAll('details[open]'),e=>e.dataset.key));
  const focused=active.closest('details')?.dataset.key;
  const cursor=active.id==='query'?active.selectionStart:null;
- const r=data.recovery;
- $('sub').textContent=({Overview:r?.uncleanTerminationDetected?'Last session interrupted · Review the handoff before continuing.':'Your latest objective, source checks and workspace activity.',Memories:'Search recorded knowledge and inspect its supporting files.',Tasks:'Review ownership, next actions and checkpoint revisions.',Continuity:'Inspect the last session before resuming work.',History:'Compare recent commits or restore a tracked checkpoint.',Diagnostics:'Inspect context, execution evidence and agent coordination.',Settings:'Preferences are stored in this browser.'})[tab];
+ const r=data.recovery,freshActiveClaim=isFreshCleanActiveClaim(r);
+ $('sub').textContent=({Overview:freshActiveClaim?'Active lease held — not yet released.':r?.uncleanTerminationDetected?'Last session interrupted · Review the handoff before continuing.':'Your latest objective, source checks and workspace activity.',Memories:'Search recorded knowledge and inspect its supporting files.',Tasks:'Review ownership, next actions and checkpoint revisions.',Continuity:'Inspect the last session before resuming work.',History:'Compare recent commits or restore a tracked checkpoint.',Diagnostics:'Inspect context, execution evidence and agent coordination.',Settings:'Preferences are stored in this browser.'})[tab];
  $('error').hidden=!errors.length;
  $('error').textContent=errors.length?'Unable to update '+errors.join(', ')+'. Use Refresh to retry.':'';
  $('branch').textContent=r?.observed?.git?.branch||'';

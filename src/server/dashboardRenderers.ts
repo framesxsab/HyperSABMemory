@@ -83,14 +83,31 @@ export const renderers = `
       latestTraces=await response.json();
       return latestTraces;
     }
-    function renderRecoveryCard(r) {
+    function renderRecoveryCard(r, selectedTaskId) {
       if (!r || !r.observed) return '<p class="empty">Recovery status unavailable.</p>';
       var obs = r.observed;
-      var statusBadge = '<span class="prov-pill ' + (r.uncleanTerminationDetected || r.snapshotStatus === 'corrupt' ? 'prov-fail' : (r.recoveryStatus === 'complete' ? 'prov-pass' : 'prov-unknown')) + '">' +
-        esc(r.recoveryStatus) + (r.uncleanTerminationDetected ? ' · unclean exit' : '') + (r.snapshotStatus === 'corrupt' ? ' · corrupt snapshot' : '') + '</span>';
-      var warnHtml = (r.warnings && r.warnings.length)
-        ? '<p class="rec-warn">' + r.warnings.map(function (w) { return '! ' + esc(w); }).join('<br>') + '</p>'
-        : '';
+      var freshActiveClaim = isFreshCleanActiveClaim(r);
+      var leaseExpired = obs.leaseStatus === 'expired';
+      var badgeClass = r.snapshotStatus === 'corrupt'
+        ? 'prov-fail'
+        : (freshActiveClaim ? 'prov-unknown' : ((r.uncleanTerminationDetected || leaseExpired) ? 'prov-fail' : (r.recoveryStatus === 'complete' ? 'prov-pass' : 'prov-unknown')));
+      var statusBadge = '<span class="prov-pill ' + badgeClass + '">' +
+        esc(r.recoveryStatus) +
+        (freshActiveClaim ? ' · active lease' : (r.uncleanTerminationDetected ? ' · unclean exit' : '')) +
+        (leaseExpired ? ' · lease expired' : '') +
+        (r.snapshotStatus === 'corrupt' ? ' · corrupt snapshot' : '') + '</span>';
+      var rawWarnings = Array.isArray(r.warnings) ? r.warnings : [];
+      var visibleWarnings = freshActiveClaim
+        ? rawWarnings.filter(function (w) { return !/clean exit/i.test(String(w)); })
+        : rawWarnings;
+      var infoNote = freshActiveClaim
+        ? 'Lease is actively held by ' + (obs.owner || 'current agent') + ' (acquired via recover --claim; run \`hypersabmemory task release\` when finished).'
+        : ((r.uncleanTerminationDetected && obs.leaseStatus === 'active')
+          ? 'Note: lease is still active (not yet released). Run \`hypersabmemory task release\` for a clean handoff, or review changed files if the prior agent crashed.'
+          : '');
+      var warnHtml = (visibleWarnings.length
+        ? '<p class="rec-warn">' + visibleWarnings.map(function (w) { return '! ' + esc(w); }).join('<br>') + '</p>'
+        : '') + (infoNote ? '<p class="rec-meta">' + esc(infoNote) + '</p>' : '');
       var objText = obs.objective ? esc(obs.objective) : '<span class="empty">unknown (not recorded)</span>';
       var nextHtml = (obs.nextActions && obs.nextActions.length)
         ? '<ul>' + obs.nextActions.map(function (n) { return '<li>→ ' + esc(n) + '</li>'; }).join('') + '</ul>'
@@ -109,9 +126,12 @@ export const renderers = `
       var policyNote = r.retainedPolicy && r.retainedPolicy.excluded
         ? 'Never stored: ' + esc(r.retainedPolicy.excluded.join(' · '))
         : '';
+      var explicitTask = safeTaskId(selectedTaskId);
+      var handoffCmd = 'hypersabmemory recover --format handoff --write HANDOFF.md' + (explicitTask ? ' --task ' + explicitTask : '');
       return '<div class="trace-meta">' + statusBadge +
         (r.activeTaskShortId ? ' <code>' + esc(r.activeTaskShortId) + '</code>' : '') +
         (obs.owner ? ' <span>owner: ' + esc(obs.owner) + '</span>' : '') +
+        (obs.leaseStatus ? ' <span>lease: ' + esc(obs.leaseStatus) + '</span>' : '') +
         '</div>' + warnHtml +
         '<div class="rec-grid">' +
         '<div class="rec-box"><h4>Active objective</h4><p>' + objText + '</p></div>' +
@@ -119,8 +139,22 @@ export const renderers = `
         '<div class="rec-box"><h4>Blockers &amp; issues</h4>' + blockerHtml + '</div>' +
         '<div class="rec-box"><h4>Relevant files</h4>' + fileHtml + '</div>' +
         '</div>' +
-        '<div class="command"><code>hypersabmemory recover --format handoff --write HANDOFF.md</code><button data-copy="hypersabmemory recover --format handoff --write HANDOFF.md">Copy</button></div>' +
+        '<div class="command"><code>' + esc(handoffCmd) + '</code><button data-copy="' + esc(handoffCmd) + '">Copy</button></div>' +
         '<p class="rec-meta">' + unknownNote + (policyNote ? '<br>' + policyNote : '') + '</p>';
+    }
+    function safeTaskId(id) {
+      return (typeof id === 'string' && /^task_[a-f0-9-]+$/i.test(id)) ? id : '';
+    }
+    function isFreshCleanActiveClaim(r) {
+      var ev = r && r.observed && r.observed.lastSessionActivity && r.observed.lastSessionActivity.lastEvent;
+      return Boolean(
+        r &&
+        r.uncleanTerminationDetected &&
+        r.observed.leaseStatus === 'active' &&
+        ev &&
+        ev.kind === 'recover_claim' &&
+        String(ev.outcome || '').indexOf('after_unclean') === -1
+      );
     }
     async function loadRecovery(){
       const res=selected?await fetch('/api/recovery?taskId='+encodeURIComponent(selected)):await fetch('/api/recovery');
