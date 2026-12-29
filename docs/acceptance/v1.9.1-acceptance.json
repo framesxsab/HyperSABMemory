@@ -3,15 +3,15 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.9.1",
-  "evaluatedAt": "2026-12-29T15:11:21.462Z",
-  "candidateCommit": "a56c86c1ab850872d5c6c52329f09916e0cdde85",
-  "artifactId": "sha256:6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86",
-  "tarballSha256": "6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86",
-  "tarballIntegrity": "sha512-89R6XsVWXJ8twLptJYNNntNWM5bcfPX5w1NH/YTpCUD+RG9TJdeblnsC7hyVYvLccVfKpwg9BAnx6t/WTiU3zg==",
-  "contentManifestSha256": "8897857faba6ed27e213746ed619c3bfe4ec11b74a555a52220ad108a93f8853",
+  "evaluatedAt": "2026-12-29T15:26:24.376Z",
+  "candidateCommit": "5a596884558903b1fd5620a6d6a517594eb67634",
+  "artifactId": "sha256:0dc6d7361e7d2ff4b64d7fc8828fdee6a926c0634dd52e1a1e80a6922ed9df67",
+  "tarballSha256": "0dc6d7361e7d2ff4b64d7fc8828fdee6a926c0634dd52e1a1e80a6922ed9df67",
+  "tarballIntegrity": "sha512-sAa/sWtVJZ8Sws6dVd/F5enLrxIx+8C1r56O0RB32KTC+pkMCnEDTDf7J2Fqd1XEv64S9oMGNzVDeLWYmyglmQ==",
+  "contentManifestSha256": "59da16d4b10ffa208bca0bf9f0786fdd13d39d637013921c646e88a10a47efa1",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "Local Windows x64, Node 22.14.0",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 77,
   "srcTreeSha256": "fe81e6e1b8670e80b8f59a960174d0744c6e84e8fc7ff96dfe7df8520245795e",
   "previewBaseline": {
@@ -32,7 +32,7 @@
   },
   "readmeReview": {
     "reviewer": "Codex",
-    "commit": "a56c86c1ab850872d5c6c52329f09916e0cdde85",
+    "commit": "5a596884558903b1fd5620a6d6a517594eb67634",
     "outcome": "README identical to reviewed PR #9. Setup, doctor, recovery and dashboard verified on installed 1.9.1. Pinned screenshots match local files, GitHub links resolved. npm webpage returned HTTP 403, rendered npm layout unverified."
   },
   "stableCandidateVerification": {
@@ -86,7 +86,7 @@
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Local Windows x64, Node 22.14.0 installed tarball 6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86 passed CLI version, setup, doctor, session fencing, cross-agent claim and JSON export, supersession, source drift, separate-process MCP (18 tools), seven dashboard endpoints HTTP 200, unchanged HEAD and clean exit."
+      "evidence": "Local Windows x64, Node 22.14.0 installed tarball 6a0d5ce25364721c8122d5d0ef713b6694970f6785d2fd083093951f2edadf86 passed CLI version, setup, doctor, session fencing, cross-agent claim and JSON export, supersession, source drift, separate-process MCP (18 tools), seven dashboard endpoints HTTP 200, unchanged HEAD and clean exit. Repeated successfully on the canonical Linux package from run 52550626159, 648270 bytes, 290 files, matching SHA-256, SHA-512 and manifest. Only line endings differed across 14 files compared to the Windows pack. Release gates 3/3 and CI 9/9 passed."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
@@ -96,5 +96,8 @@
       "allPassed": true,
       "note": "Historical evidence retained for unchanged runtime. No new live benchmarks for 1.9.1. Reused v1.8.0 Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (multihop-payroll-py ABC/CBA, crosspkg-ledger-py BCA/ACB, largerepo-telemetry-py CAB/BAC; gpt-6.3-astra, 18/18 strict acceptance, zero retries, subscription-only): C vs B 38.73% (289,429 vs 472,389 tok), C vs A 40.80% (488,865 tok). Earlier shiftgrid-python mixed (1G.3 n=2 C-B +262 tok 0W/0T/2L; 1G.6 n=4 C-B -2,143 tok 2W/0T/2L; combined n=6 C-B -1,341.33 tok across 7,533 s gap). Reused v1.7.0 ParcelDesk Wave 1 Part A (16/16) & Part B v2 (6/6, oracleModified: false). Zero new live AI or paid-API benchmarks were run for v1.9.0."
     }
-  }
+  },
+  "qualifiedArtifactRunId": "52550626159",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52550626159",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52550624083"
 }
