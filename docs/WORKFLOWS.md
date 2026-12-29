@@ -2,6 +2,8 @@
 
 ## Context inspector (unreleased source checkout)
 
+Use `node dist/cli/index.js explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for task_grounded_query. Clear it on other routes to avoid TASK_SCOPE_UNSUPPORTED.
+
 Run `npm ci` and `npm run build` in this checkout. Use the absolute built CLI path when inspecting a different project. These commands are unavailable in published 1.9.1.
 
 ```sh
@@ -35,7 +37,7 @@ Set `HYPERSABMEMORY_INSPECT=1` only in the environment of the built full-profile
 
 Open Diagnostics, select a read, enter a query and choose Inspect. Expand a stage for its ranking factors or output membership. Changing views discards the panel. No previous CLI or agent call is replayed. Keep secrets out of command arguments, queries and screenshots.
 
-![Local context inspector with two ranked candidates](dashboard-inspector.png)
+![Full header inspection showing two delivered facts and the expected member](dashboard-inspector.png)
 
 HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
 

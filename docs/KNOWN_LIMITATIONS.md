@@ -2,6 +2,8 @@
 
 ## Context Intelligence (unreleased)
 
+Delivery means inclusion in the harness response. Membership excludes incidental mentions in summaries, receipts and next steps. Handoff members identify surviving projected facts, which can omit retired statements. A minimal header without reliable boundaries reports unavailable provenance. No host consumption is inferred.
+
 Inspector reads run against current local state. No historical trace store. The 16 KiB diagnostic cap can omit detail. Only the first five ranking rows and eight term contributions per row are shown. Missing and renamed references cannot always be distinguished. A restored digest means matching bytes only. Result estimates exclude host formatting. Normal store initialization and integrity recovery still apply.
 
 1. **Deterministic Verification vs. Open-Ended Prose Q&A**: `searchGrounded` verifies exact symbols, scoped JSON scalars, quoted substrings, explicit `Decision:`/`Decision-Source:` links, and direct TypeChecker test links. It intentionally abstains (`answerVerified: false`) rather than synthesizing speculative answers to conceptual architecture questions (which causes frozen `repository-task-eval.mjs` `supportedAnswerCoverage` to remain `0` on open-ended prompts).

@@ -61,6 +61,8 @@ See the [cross-agent walkthrough](https://github.com/framesxsab/HyperSABMemory/b
 
 ## Context inspector (unreleased)
 
+Use `explain full --expected <memory-id>` to check complete facts. Handoff covers the workspace. Only `task_grounded_query` accepts a task ID.
+
 In a development checkout after `npm run build`, try `node dist/cli/index.js explain query "retry policy" --json` or open **Diagnostics > Context inspector**. Inspect a fresh read, ranking factors, current evidence and budget decisions locally. Published 1.9.1 does not include this feature. See the [inspector workflow](docs/WORKFLOWS.md) for opt-in MCP and limitations.
 
 ## Data and limits

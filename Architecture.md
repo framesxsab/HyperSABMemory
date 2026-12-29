@@ -2,6 +2,8 @@
 
 ## Context Intelligence (unreleased)
 
+The idle renderer reports its returned record. Full headers use request-local fact ranges and the retained prefix length. Handoff uses the final selected facts section. Minimal line reassembly has unavailable provenance. Task selectors fail validation before workspace-wide reads.
+
 AsyncLocalStorage binds one RequestObserver to an explicit inspector call. Existing CLI selectors, SDK and fast stdio dispatch, dashboard fusion, evidence checks and compact rendering emit bounded observations. The inspector serializes counts and numeric identities, never raw evidence. Storage and normal tool contracts stay unchanged. See [workflow](docs/WORKFLOWS.md).
 
 ### Task lease transitions

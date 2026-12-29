@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Report delivered idle, header and projected handoff facts. Reject task selectors on workspace reads instead of silently ignoring them.
+
 ### Added
 
 - Local current-read explanations through `explain`, opt-in full-profile MCP and Dashboard Diagnostics. Includes ranking, source state and context budget observations. No default trace persistence.
