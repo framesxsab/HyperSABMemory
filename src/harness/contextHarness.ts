@@ -101,10 +101,17 @@ export class ContextHarness {
     // Priority-based assembly: shed optional read excerpt and diff detail before touching
     // protected objective, constraints, ghost paths, or state delimiters.
     const full = buildRaw(compactDiff, summarizedFocus, true, memorySection);
-    const finish = (text: string, mode: string) => {
-      observe('header', t => ({ mode, members: t.facts?.filter(f => text.includes(memorySection.slice(f.start, f.end))).map(f => f.member), budget: this.tokenCeiling, original: TokenCompressor.estimateTokens(full),
+    const finish = (text: string, mode: string, memoryLength = memorySection.length) => {
+      observe('header', t => {
+        // Minimal rendering reorders individual lines and loses fact boundaries.
+        const ranges = mode === 'minimal' ? undefined : t.facts;
+        t.rendered = ranges?.filter(f => f.end <= memoryLength).map(f => f.member);
+        return { mode, members: t.rendered,
+          clipped: ranges?.filter(f => f.start < memoryLength && f.end > memoryLength).map(f => f.member),
+          omitted: ranges?.filter(f => f.start >= memoryLength).map(f => f.member), budget: this.tokenCeiling, original: TokenCompressor.estimateTokens(full),
         used: TokenCompressor.estimateTokens(text), droppedRead: !!summarizedFocus && mode !== 'full',
-        clippedMemory: !text.includes(memorySection), shortenedDiff: !text.includes(compactDiff), omittedStructure: mode === 'slimmed' || mode === 'minimal' }));
+        clippedMemory: mode === 'minimal' || memoryLength < memorySection.length, shortenedDiff: mode !== 'full' && mode !== 'noRead', omittedStructure: mode === 'slimmed' || mode === 'minimal' };
+      });
       return text;
     };
     if (TokenCompressor.estimateTokens(full) <= this.tokenCeiling) {
@@ -122,9 +129,11 @@ export class ContextHarness {
       return finish(trimmedDiff, 'trimmedDiff');
     }
 
+    let retainedLength = memorySection.length;
     const compressedMemory = TokenCompressor.compressText(
       memorySection,
-      Math.max(40, Math.floor(this.tokenCeiling * 0.35))
+      Math.max(40, Math.floor(this.tokenCeiling * 0.35)),
+      length => { retainedLength = length; }
     );
     const slimmed = buildRaw(
       state.recentDiff ? '[diff omitted to preserve state delimiters]' : 'No uncommitted changes',
@@ -133,7 +142,7 @@ export class ContextHarness {
       compressedMemory
     );
     if (TokenCompressor.estimateTokens(slimmed) <= this.tokenCeiling) {
-      return finish(slimmed, 'slimmed');
+      return finish(slimmed, 'slimmed', retainedLength);
     }
 
     // Ultra-tiny ceiling fallback: keep structural identity + ghost warning + hard ceiling.

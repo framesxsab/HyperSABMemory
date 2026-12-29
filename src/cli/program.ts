@@ -755,7 +755,7 @@ registerMemoryCommands(program);
 program.command('explain <route> [query]')
   .description('Inspect a current query, memory, graph, idle, full, query_evidence, task_grounded_query, list, dashboard or handoff read')
   .option('--expected <id>', 'Check an active memory ID')
-  .option('--task-id <id>', 'Task for task_grounded_query')
+  .option('--task-id <id>', 'Only for task_grounded_query (handoff is workspace-wide)')
   .option('--json', 'Print only diagnostic JSON')
   .action(async (route, query, { json, ...options }) => {
     const { inspectRequest } = await import('../harness/inspectRequest.js');

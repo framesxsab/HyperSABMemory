@@ -75,7 +75,7 @@ export class TokenCompressor {
    * Safely truncates text so `estimateTokens(result) <= maxTokens` ALWAYS holds,
    * including tiny budgets (0-24) and strings containing astral Unicode characters.
    */
-  public static compressText(text: string, maxTokens: number = 1500): string {
+  public static compressText(text: string, maxTokens: number = 1500, onClip?: (retainedLength: number) => void): string {
     if (!text) return '';
     const budget = Number.isFinite(maxTokens) ? Math.floor(maxTokens) : 0;
     if (budget <= 0) return '';
@@ -102,6 +102,7 @@ export class TokenCompressor {
         if (truncated.length > 0) {
           const out = `${truncated}${marker}`;
           if (this.estimateTokens(out) <= budget) {
+            onClip?.(truncated.length);
             return out;
           }
         }
@@ -109,7 +110,9 @@ export class TokenCompressor {
     }
 
     // Ultra-tiny budget (e.g. 1-24 tokens): prioritize actual content over metadata marker.
-    return sliceUtf16Safe(text, maxChars);
+    const prefix = sliceUtf16Safe(text, maxChars);
+    onClip?.(prefix.length);
+    return prefix;
   }
 
   /**
@@ -173,7 +176,12 @@ export class TokenCompressor {
 
     const finalText = render();
     if (this.estimateTokens(finalText) <= budget) {
-      observe('sections', () => ({
+      observe('sections', t => {
+        // Optional facts stop at the first overflow. Preserve their original ordinals.
+        if (t.handoffFacts && selected.has('facts')) {
+          t.rendered = [...new Set(t.handoffFacts.slice(0, selected.get('facts')!.length))];
+        }
+        return {
         original: this.estimateTokens(sections.map(s => [s.heading, ...(s.items.length ? s.items : [s.emptyLine]), s.footer]
           .filter(Boolean).join('\n')).filter(Boolean).join(sep)),
         budget, used: this.estimateTokens(finalText),
@@ -190,7 +198,8 @@ export class TokenCompressor {
               return [i];
             }).slice(0, 24) };
         })
-      }));
+        };
+      });
       return finalText;
     }
 

@@ -434,9 +434,12 @@ export class HyperSABMemoryMcpServer {
             const phrase = query.toLowerCase();
             const matches = specific ? records.filter(record => record.content.toLowerCase().includes(phrase)) : [];
             const text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
-            observe('idle', t => ({ matches: matches.length, reason: !specific ? 'QUERY_TOO_BROAD' :
+            observe('idle', t => {
+              t.rendered = text ? [t.member(matches[0].id)] : [];
+              return { matches: matches.length, reason: !specific ? 'QUERY_TOO_BROAD' :
               matches.length > 1 ? 'AMBIGUOUS_IDLE_MATCH' : !matches.length ? 'NO_LEXICAL_MATCH' : !text ? 'CONTENT_LIMIT' : 'SELECTED',
-              member: text ? t.member(matches[0].id) : undefined }));
+              member: t.rendered[0] };
+            });
             return { content: [{ type: 'text', text }] };
           }
 

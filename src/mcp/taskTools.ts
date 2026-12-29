@@ -1374,7 +1374,7 @@ export function executeTaskTool(
       const query = stringArg(args, 'query', true)!;
       const conflicts = listArg(args, 'conflictingPaths') ?? [];
       observe('task projection', () => ({ revision: task.revision, references: sources.length,
-        retiredStatements: original.supersededDecisions?.length ?? 0, conflicts: conflicts.length }));
+        retiredStatements: original.supersededDecisions?.length ?? 0, quarantines: original.quarantines?.length ?? 0, conflicts: conflicts.length }));
       const crossFile = crossFileAnswer(workspaceDir, task, sources, query, conflicts);
       observe('task strategy', () => ({ strategy: crossFile ? 'cross-file' : isExplicitGroundedQuery(query) ? 'explicit' : 'excerpts',
         retiredPaths: original.supersededPaths?.length ?? 0, activeDecisions: task.decisions.length }));

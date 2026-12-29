@@ -4,6 +4,7 @@
  * captain's-log retrospective rendered purely from local ledgers (no LLM/network).
  */
 
+import { observe } from '../harness/requestTrace.js';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { readActiveTasks, readStoreRecords } from './cliUtils.js';
@@ -444,6 +445,10 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
   ]);
   const projectedFacts = projectFactsForTasks(records, projections);
   const facts = topFacts(projectedFacts);
+  observe('projected facts', t => {
+    t.handoffFacts = facts.map(f => t.member(f.record.id));
+    return { candidates: projectedFacts.length, selected: t.handoffFacts };
+  });
   const nextSteps = openNextSteps(records, activeTasks, projections);
 
   // Priority-based section selection: protect active focus, tasks, warnings, and next steps

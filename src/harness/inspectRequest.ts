@@ -17,12 +17,16 @@ export async function inspectRequest(root: string, input: unknown, backend?: Hyp
   const { route, query = '', expected, taskId } = args as Record<string, string>;
   if (!routes.includes(route) || (!query.trim() && !['idle', 'full', 'handoff'].includes(route)) ||
       (route === 'task_grounded_query' && !taskId?.trim())) return invalid();
+  if ('taskId' in args && route !== 'task_grounded_query') {
+    return new RequestTrace().finish(route, 'INVALID_REQUEST', { reason: 'TASK_SCOPE_UNSUPPORTED',
+      next: 'Remove taskId or choose task_grounded_query.' });
+  }
   const trace = new RequestTrace(expected);
   return requests.run(trace, async () => {
     try {
       if (route === 'idle' && !existsSync(join(root, '.hypersabmemory'))) {
         trace.event('idle', { reason: 'NO_STORE' });
-        return trace.finish(route, 'EMPTY', { estimatedTokens: 0, next: 'Initialize workspace memory first.' });
+        return trace.finish(route, 'EMPTY', { estimatedTokens: 0, members: [], provenance: 'no_store', next: 'Initialize workspace memory first.' });
       }
       let text: string;
       let members: string[] = [];
@@ -71,11 +75,16 @@ export async function inspectRequest(root: string, input: unknown, backend?: Hyp
         outcome = ['full','idle','handoff','graph','dashboard'].includes(route) ? 'EMPTY' : 'NO_LEXICAL_MATCH';
       }
 
+      const rendered = ['idle','full','handoff'].includes(route);
+      const delivered = rendered ? trace.rendered : members.map(id => trace.member(id));
+      const target = expected && trace.member(expected);
+      const provenance = !delivered ? 'unavailable' : route === 'handoff' ? 'projected_facts_only' :
+        rendered ? 'complete_facts_only' : 'record_ids';
       return trace.finish(route, outcome, {
         estimatedTokens: TokenCompressor.estimateTokens(text), bytes: Buffer.byteLength(text),
         representation: route === 'list' ? 'selected records JSON' : 'result body',
-        members: members.slice(0, 10).map(id => trace.member(id)), omittedMembers: Math.max(0, members.length - 10),
-        target: expected ? (members.includes(expected) ? 'DELIVERED' : 'NOT_CONFIRMED') : undefined,
+        provenance, members: delivered?.slice(0, 10) ?? [], omittedMembers: Math.max(0, (delivered?.length ?? 0) - 10),
+        target: expected ? (target && delivered?.includes(target) ? 'DELIVERED' : 'NOT_CONFIRMED') : undefined,
         next: metadataChanged ? 'Review changed historical references separately from current assertions.' :
           outcome === 'STALE_EVIDENCE' || outcome === 'CONFLICT' ? 'Review current sources and task revision.' :
           outcome === 'SELECTED' || outcome === 'VERIFIED_ASSERTION' ? 'Check applicability before acting.' : 'Check the task and try an exact identifier.'

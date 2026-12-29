@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 type Fields = Record<string, unknown>;
 export interface RequestObserver {
   expected?: string;
+  rendered?: number[];
+  handoffFacts?: number[];
   facts?: Array<{ member: number; start: number; end: number }>;
   event(stage: string, fields: Fields): void;
   member(id: string): number;
@@ -20,6 +22,8 @@ export function observe(stage: string, collect: (observer: RequestObserver) => F
 export class RequestTrace implements RequestObserver {
   readonly traceId = randomUUID();
   readonly timestamp = new Date().toISOString();
+  rendered?: number[];
+  handoffFacts?: number[];
   facts?: Array<{ member: number; start: number; end: number }>;
   private start = performance.now();
   private previous = this.start;

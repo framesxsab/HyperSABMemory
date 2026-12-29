@@ -188,7 +188,7 @@ $('body').addEventListener('submit',async e=>{
   const body=Object.fromEntries(Array.from(new FormData(e.target)).filter(pair=>pair[1]));
   const response=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json','x-hypersabmemory':'dashboard'},body:JSON.stringify(body)});
   const r=await response.json();
-  if(!response.ok){out.textContent='Check the query and task ID for this read.';return}
+  if(!response.ok){out.textContent=r.delivered?.next||'Check the query and task ID for this read.';return}
   if(r.outcome==='READ_FAILED'){out.textContent='Read unavailable. Check workspace health and task ID.';return}
   const d=r.delivered;
   out.innerHTML='<div class="between"><strong>'+esc(r.outcome)+'</strong><small>'+r.durationMs.toFixed(2)+' ms &middot; '+d.estimatedTokens+' estimated tokens</small></div><p>'+esc(d.next)+'</p>'+
