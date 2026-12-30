@@ -100,6 +100,15 @@ npx hypersabmemory remember "Limit retries to three attempts" -c decision
 npx hypersabmemory list --query retries
 ```
 
+To track both implementation and policy files, pass repeatable `--artifact` flags with `--pin-evidence` to capture immutable `SHA-256` byte hashes at save time:
+
+```sh
+npx hypersabmemory remember "Limit each batch to four units" -c decision \
+  --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
+```
+
+Relative paths passed to `--artifact` are a deliberate disclosure choice because they may appear in local workspace reads and MCP hosts. Matching hashes prove byte identity only — never that the decision still applies — and workspace memory decisions are separate from task checkpoint decisions. See the [selective code + policy pinning walkthrough](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/WORKFLOWS.md).
+
 `list` matches literal substrings. MCP `query` ranks active memories with BM25 + path matching. When a decision changes, replace it by ID with `supersede` — the old decision stays excluded from active retrieval and remains inspectable in `memory-history`.
 
 ## Hand off a task

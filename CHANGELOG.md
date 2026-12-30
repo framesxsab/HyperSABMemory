@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Additive optional `fileChecks` and `checksTruncated` fields on loopback `GET /api/memories` (`buildMemoryFileChecks` in `src/server/dashboardServer.ts`), reusing the single `evaluateMemoryEvidence` result per returned row with zero extra filesystem reads, a 16-reference cap (`MAX_DASHBOARD_FILE_CHECKS`), and omission on ambiguous redaction-label collisions or conflicting statuses while preserving aggregate `freshness` over all references.
+- Expanded **Memories** per-file evidence view (`src/server/dashboardClient.ts`, `src/server/dashboardStyles.ts`) displaying `Decision` / `Record`, `Supporting evidence` rows (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted` for unmapped indices when `checksTruncated` is true, `No captured digest`), `(bytes only)` summary qualifier, partial-coverage notices, honest `Decision applicability` / `Evidence review` text (incorporating aggregate `freshness` when `!checks.length || x.checksTruncated`), legacy server fallback when `fileChecks` is absent, and screenshot `docs/dashboard-memories-evidence.png`.
+
+### Changed
+
+- Qualified task relay and capsule rendering (`formatPinLine`, `formatDecisionPinLine`, `formatRelay`, `renderTaskCapsule` in `src/harness/taskContext.ts`) so `VERIFIED` lines state matching file bytes only (`VERIFIED (bytes match) · <path>`, `decision unassessed`), `DRIFTED` lines report the specific conflict/missing/unavailable/changed reason (`DRIFTED (bytes changed|missing|unavailable) · <path>`), receipt counts report `pins match`, and `SUPERSEDED · <path>` / `SUPERSEDED · decision pins for <decision>` keep compact exact prefixes for the 600-token handoff ceiling.
+- Clarified separate task vs. workspace decision scopes in `buildForwardBrief` (`## Active tasks (task-scoped)` in `src/cli/handoffCommand.ts`), `task show` decisions status output (`src/cli/taskCommands.ts`), and `--pin-evidence` CLI help text for `remember` and `supersede` (`src/cli/memoryCommands.ts`).
+- Updated documentation (`README.md`, `CHANGELOG.md`, `docs/WORKFLOWS.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/AGENT_HANDOFF.md`, `Architecture.md`, `Design.md`) with the 8-step selective code+policy pinning walkthrough, updated `agent relay` wording, evidence-transparency limitations, `buildMemoryFileChecks` contract, and current light/dark editorial dashboard design tokens.
+
 ## [1.10.0-preview.1] - 2026-12-30
 
 Opt-in developer preview (`--tag preview`) adding **Context Intelligence**: local request-scoped tracing, deterministic ranking explanations, rendered evidence membership, source/decision validity inspection, and compression accounting — with zero default context tokens, zero default MCP schema overhead, and no default trace persistence. Offline vocabulary expansion remains unshipped.
