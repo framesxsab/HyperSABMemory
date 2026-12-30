@@ -1,10 +1,10 @@
 # HyperSABMemory Daily Engineering Workflows
 
-## Context inspector (v1.10.0-preview.1 preview)
+## Context inspector & evidence transparency (`v1.10.0-preview.2` preview)
 
 Use `explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for `task_grounded_query`. Clear it on other routes to avoid `TASK_SCOPE_UNSUPPORTED`.
 
-Install or run the developer preview via `npx -y hypersabmemory@1.10.0-preview.1` (or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout). These commands are unavailable in published stable `1.9.1`. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [5-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
+Install or run the developer preview via `npx -y hypersabmemory@1.10.0-preview.2` once published (or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout). These commands are unavailable in published stable `1.9.1`. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [6-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
 
 ```sh
 hypersabmemory explain query "retry policy"

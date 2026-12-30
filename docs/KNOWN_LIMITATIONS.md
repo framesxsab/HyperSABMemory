@@ -1,6 +1,6 @@
 # HyperSABMemory — Known Limitations
 
-## Context Intelligence (v1.10.0-preview.1)
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
 
 Delivery means inclusion in the harness response. Membership excludes incidental mentions in summaries, receipts and next steps. Handoff members identify surviving projected facts, which can omit retired statements. A minimal header without reliable boundaries reports unavailable provenance. No host consumption is inferred.
 

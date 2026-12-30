@@ -1,6 +1,6 @@
 # HyperSABMemory Design Guidelines
 
-## Context Intelligence (v1.10.0-preview.1)
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
 
 Diagnostics contains a keyboard-accessible current-read form, a chronological list of expandable observations and a rank table. Keep workspace payloads out of the inspector.
 

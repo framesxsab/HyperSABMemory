@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.10.0-preview.2] - 2026-12-30
+
+Opt-in developer preview (`--tag preview`) delivering **Evidence Transparency & Trustworthy Handoffs** on top of `v1.10.0-preview.1` — clarifying that matching file hashes prove byte identity only, separating task-scoped decisions from workspace memory in handoffs, and adding per-file evidence status inside the local dashboard **Memories** view with zero schema changes, zero extra disk reads, and unchanged token budgets.
+
 ### Added
 
 - Additive optional `fileChecks` and `checksTruncated` fields on loopback `GET /api/memories` (`buildMemoryFileChecks` in `src/server/dashboardServer.ts`), reusing the single `evaluateMemoryEvidence` result per returned row with zero extra filesystem reads, a 16-reference cap (`MAX_DASHBOARD_FILE_CHECKS`), and omission on ambiguous redaction-label collisions or conflicting statuses while preserving aggregate `freshness` over all references.

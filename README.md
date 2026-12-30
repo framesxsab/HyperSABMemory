@@ -6,7 +6,7 @@ Coding agents lose context when you switch editors, restart a session, or hand w
 
 HyperSABMemory keeps durable decisions, active task ownership, and pinned `SHA-256` source references inside `.hypersabmemory/` in your Git workspace. It packs context within strict token ceilings (`<= 1,500`-token header, `<= 600`-token handoff capsule), **blocks assertions when sources drift**, **fences concurrent agent leases**, and **abstains instead of hallucinating**. Everything runs locally with zero telemetry, no cloud service, and no paid inference APIs.
 
-[Stable series 1.9.x](https://www.npmjs.com/package/hypersabmemory) · [Latest stable (`1.9.1`)](https://github.com/framesxsab/HyperSABMemory/releases/latest) · [Developer preview (`1.10.0-preview.1`)](https://github.com/framesxsab/HyperSABMemory/releases/tag/v1.10.0-preview.1) · [Changelog](https://github.com/framesxsab/HyperSABMemory/blob/main/CHANGELOG.md)
+[Stable series 1.9.x](https://www.npmjs.com/package/hypersabmemory) · [Latest stable (`1.9.1`)](https://github.com/framesxsab/HyperSABMemory/releases/latest) · [Developer preview (`1.10.0-preview.2`)](docs/RELEASE_NOTES_v1.10.0-preview.2.md) · [Changelog](CHANGELOG.md)
 
 ![Overview showing the active task, context budget and recent decisions](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/8b4e1aa3e760966758145b99b686fe41530f694c/docs/dashboard.png)
 
@@ -25,7 +25,8 @@ This is not a general-purpose note app or a vector memory wrapper. It targets co
 | **Two sessions racing on one task** | Session-bound lease credentials (`agentId`, `sessionId`, hashed 256-bit `leaseToken` in `tasks-coordinator.sqlite`) reject same-agent takeovers and stale revision overwrites. |
 | **Retiring outdated decisions cleanly** | `supersede` replaces a decision by ID and filters retired statements out of active context, `task_grounded_query`, and handoffs (with `retiredBy` attribution on mixed records) while preserving history separately. |
 | **Verifying code & config claims deterministically** | `query_evidence` / `task_grounded_query` verify exact symbols, top-level JSON scalars, exact quotes, `Decision:`/`Decision-Source:` links, and static TypeChecker test links (`execution: "unverified"`). When evidence is missing or conflicting, they abstain. |
-| **Debugging why an agent got or missed context** *(preview `1.10.0-preview.1`)* | `explain`, **Diagnostics → Context inspector**, and opt-in `hypersabmemory_inspect` show ranking precedence, missing-memory reason codes, source drift, compression clipping, and final `DELIVERED` vs `NOT_CONFIRMED` membership. |
+| **Debugging why an agent got or missed context** *(preview `1.10.0-preview.1`+)* | `explain`, **Diagnostics → Context inspector**, and opt-in `hypersabmemory_inspect` show ranking precedence, missing-memory reason codes, source drift, compression clipping, and final `DELIVERED` vs `NOT_CONFIRMED` membership. |
+| **Seeing which pinned file changed & honest handoff scope** *(preview `1.10.0-preview.2`)* | Expanded **Memories** rows show per-file `Current` / `Modified` / `Missing` / `Unavailable` / `No captured digest` / `Status omitted` states (zero extra disk reads); handoffs label `VERIFIED` pins as byte matches with `decision unassessed` and separate task scope from workspace memory. |
 
 **Skip HyperSABMemory if:** you only need single-turn edits (`git diff` is enough), semantic vector search over free-form prose (retrieval is deterministic BM25 + exact checks only), or cloud-synced team memory (state stays local per workspace).
 
@@ -126,9 +127,14 @@ In a fresh session in the same workspace, run `npx hypersabmemory recover --form
 
 See the [cross-agent walkthrough](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/DEMO_V190.md) for claiming a task and exporting a handoff.
 
-## Context inspector (`v1.10.0-preview.1`, `--tag preview`)
+## Evidence transparency & Context inspector (`v1.10.0-preview.2`, `--tag preview`)
 
-Available in the opt-in developer preview (`npx -y hypersabmemory@1.10.0-preview.1` or `npx -y hypersabmemory@preview`). Stable `latest` (`1.9.1`) does not include this feature.
+Available in the opt-in developer preview (`npx -y hypersabmemory@1.10.0-preview.2` once published; current published preview tag stays `1.10.0-preview.1` until release). Stable `latest` (`1.9.1`) does not include `1.10.0-preview.*` features.
+
+- **Per-file evidence status in Memories (`v1.10.0-preview.2`):** Expanded **Memories → Memory history** items display **Decision**, **Supporting evidence** (`Current`, `Modified`, `Missing`, `Unavailable`, `No captured digest`, `Status omitted` when truncated/ambiguous), and **Decision applicability** (never claiming semantic correctness). `GET /api/memories` reuses its single `evaluateMemoryEvidence()` call (zero extra filesystem reads) and emits additive optional `fileChecks` (capped at `16`) and `checksTruncated`.
+- **Qualified handoff scope labels (`v1.10.0-preview.2`):** Handoffs and `task show` / `checkpoint` / `resume` qualify `VERIFIED` decision pin lines as matching file bytes only (`decision unassessed`), report exact `DRIFTED` causes (`changed`/`missing`/`unavailable`/`conflict`/`no active task pins`), keep `SUPERSEDED` markers compact, and separate `## Active tasks (task-scoped)` from `## Top active facts (workspace memory, unverified)`.
+
+![Expanded Memories detail view showing Current, Modified, and No captured digest](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/40dd36b24dfacce90e8ef37364664c5717d0ac55/docs/dashboard-memories-evidence.png)
 
 - **Inspect any current read locally:** CLI `explain <route> [query] [--expected <id>] [--task-id <id>] [--json]`, Dashboard **Diagnostics → Context inspector**, or opt-in full-profile MCP `hypersabmemory_inspect` (`HYPERSABMEMORY_INSPECT=1`; excluded from `relay`). Uses `AsyncLocalStorage` in-process with zero default trace files, telemetry, network calls, or default MCP schema overhead.
 - **Ranking & miss diagnostics:** Shows exact comparator precedence (`exact path > runtime definitions > definitions > adjusted score > stable posting order`), `aheadBy`, per-term BM25 scores, duplicate drops, and structured reason codes (`NO_LEXICAL_MATCH`, `QUERY_TOO_BROAD`, `AMBIGUOUS_IDLE_MATCH`, `RESULT_LIMIT`, `TOKEN_BUDGET`, `STALE_EVIDENCE`, `CONFLICT`, `TASK_SCOPE_UNSUPPORTED`).
@@ -138,7 +144,7 @@ Available in the opt-in developer preview (`npx -y hypersabmemory@1.10.0-preview
 
 ![Full header inspection showing two delivered facts and the expected member](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/aea2a126125831b4233cf14e9c7b84e7b7ff8366/docs/dashboard-inspector.png)
 
-Try it in 5 minutes with the [preview tester guide](https://github.com/framesxsab/HyperSABMemory/blob/v1.10.0-preview.1/docs/PREVIEW_TESTER_GUIDE.md), [release notes](https://github.com/framesxsab/HyperSABMemory/blob/v1.10.0-preview.1/docs/RELEASE_NOTES_v1.10.0-preview.1.md), and [inspector workflow](https://github.com/framesxsab/HyperSABMemory/blob/v1.10.0-preview.1/docs/WORKFLOWS.md).
+Try it with the [preview tester guide](docs/PREVIEW_TESTER_GUIDE.md), [v1.10.0-preview.2 release notes](docs/RELEASE_NOTES_v1.10.0-preview.2.md), [v1.10.0-preview.1 release notes](docs/RELEASE_NOTES_v1.10.0-preview.1.md), and [workflows](docs/WORKFLOWS.md).
 
 ## Data, privacy, and limits
 

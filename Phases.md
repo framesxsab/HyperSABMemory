@@ -1,6 +1,6 @@
 # HyperSABMemory — Roadmap & Project Phases
 
-## Context Intelligence (v1.10.0-preview.1)
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
 
 Context Intelligence is in local development. The vocabulary experiment stays outside the production engine. Qualification and publication remain separate decisions.
 
