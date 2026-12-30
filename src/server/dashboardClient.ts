@@ -136,11 +136,53 @@ function select(id,label,items,current){
 function pager(start,len,total,size){
  return '<div class="between pad"><small>'+ (len? (start+1)+'–'+(start+len)+' of ':'')+total+' results</small><div class="actions">'+(start?'<button data-page="'+Math.max(0,start-size)+'">Previous</button>':'')+(start+len<total?'<button data-page="'+(start+size)+'">Next</button>':'')+'</div></div>';
 }
+function evidenceStatusText(s){
+ return s==='current'?'Current':s==='modified'?'Modified':s==='missing'?'Missing':s==='unavailable'?'Unavailable':s==='omitted'?'Status omitted':'No captured digest';
+}
+function evidenceStatusClass(s){
+ return s==='current'?'ev-current':s==='modified'||s==='missing'?'ev-alert':'ev-muted';
+}
+function applicabilityNote(x){
+ if(x.freshness==='unknown')return 'No captured evidence. Decision applicability has not been assessed.';
+ if(x.freshness==='current')return 'Supporting evidence bytes match. Decision applicability has not been assessed.';
+ const checks=Array.isArray(x.fileChecks)?x.fileChecks:[];
+ const reasons=[];
+ if(checks.some(c=>c.status==='modified')||((!checks.length||x.checksTruncated)&&x.freshness==='modified'))reasons.push('changed');
+ if(checks.some(c=>c.status==='missing')||((!checks.length||x.checksTruncated)&&x.freshness==='missing'))reasons.push('is missing');
+ if(checks.some(c=>c.status==='unavailable')||((!checks.length||x.checksTruncated)&&x.freshness==='unavailable'))reasons.push('is unavailable');
+ if(!reasons.length)return 'Requires review because supporting evidence changed or is unavailable.';
+ const summary=reasons.length===1?reasons[0]:reasons.length===2?reasons[0]+' or '+reasons[1]:reasons.slice(0,-1).join(', ')+', or '+reasons[reasons.length-1];
+ return 'Requires review because supporting evidence '+summary+'.';
+}
+function memoryEvidence(x){
+ const paths=Array.isArray(x.paths)?x.paths:[];
+ const checks=Array.isArray(x.fileChecks)?x.fileChecks:null;
+ const isDecision=x.tag==='decision';
+ let evidenceHtml='';
+ if(checks&&checks.length){
+  const byIdx=new Map(checks.map(c=>[c.pathIndex,c.status]));
+  const rows=paths.map((p,i)=>{
+   const st=byIdx.has(i)?byIdx.get(i):(x.checksTruncated?'omitted':'unpinned');
+   return '<li class="ev-row"><code>'+esc(p)+'</code><span class="ev-state '+evidenceStatusClass(st)+'">'+esc(evidenceStatusText(st))+'</span></li>';
+  });
+  evidenceHtml='<ul class="ev-list" aria-label="Supporting evidence">'+rows.join('')+'</ul>';
+  if(x.checksTruncated)evidenceHtml+='<p class="ev-note">Partial per-file coverage: some evidence references could not be shown unambiguously. Aggregate state covers all references.</p>';
+ }else if(x.checksTruncated){
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">Per-file coverage incomplete: evidence references could not be mapped unambiguously. Aggregate state: '+esc(evidenceStatusText(x.freshness))+'.</p>';
+ }else if(x.freshness==='unknown'){
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">No captured evidence.</p>';
+ }else{
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">Per-file status unavailable from this response (aggregate: '+esc(evidenceStatusText(x.freshness))+').</p>';
+ }
+ return '<h3>'+(isDecision?'Decision':'Record')+'</h3><p>'+esc(x.text)+'</p>'+
+  '<h3>Supporting evidence</h3>'+evidenceHtml+
+  '<h3>'+(isDecision?'Decision applicability':'Evidence review')+'</h3><p class="ev-note">'+esc(applicabilityNote(x))+'</p>';
+}
 function memories(){
  const m=data.memories;
  if(!m)return empty('Memory history unavailable.');
  return '<div class="filters"><input type="search" id="query" placeholder="Search memories and paths" aria-label="Search memories" value="'+esc(query)+'">'+select('category','Category',[['','All categories'],...m.categories.map(c=>[c,c])],category)+select('state','Memory state',[['','All states'],['active','Active'],['superseded','Superseded']],state)+'</div>'+
- panel('Memory history',m.records.map(x=>'<details data-key="'+esc(x.id)+'"><summary>'+icon(x.tag)+'<div style="flex:1"><div class="between">'+tag(x.tag)+time(x.timestamp)+'</div><p>'+esc(x.text)+'</p><small>'+esc(cap(x.state))+' · Evidence '+esc(x.freshness)+'</small></div></summary><div class="details">'+code(x.id)+facts(x.paths)+facts(x.tags)+'</div></details>').join('')||empty(query||category||state?'No matches. Try another search or filter.':'No saved memories yet. Use hypersabmemory remember --help to get started.'),'')+pager(offset,m.records.length,m.total,24);
+ panel('Memory history',m.records.map(x=>'<details data-key="'+esc(x.id)+'"><summary>'+icon(x.tag)+'<div style="flex:1"><div class="between">'+tag(x.tag)+time(x.timestamp)+'</div><p>'+esc(x.text)+'</p><small>'+esc(cap(x.state))+' · Evidence '+esc(x.freshness)+(x.freshness==='unknown'?'':' (bytes only)')+'</small></div></summary><div class="details">'+memoryEvidence(x)+'<h3>Metadata</h3><p>'+code(x.id)+'</p>'+facts(x.tags)+'</div></details>').join('')||empty(query||category||state?'No matches. Try another search or filter.':'No saved memories yet. Use hypersabmemory remember --help to get started.'),'')+pager(offset,m.records.length,m.total,24);
 }
 function files(t){
  return (t.alerts||[]).map(a=>'<p>'+tag(a.status==='DRIFTED'?'Changed':a.status)+' '+code(a.path)+'</p>').join('')||'<p>No captured sources.</p>';

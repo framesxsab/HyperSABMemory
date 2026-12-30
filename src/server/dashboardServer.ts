@@ -27,7 +27,76 @@ import { TokenCompressor } from '../harness/tokenCompressor.js';
 
 const TOKEN_CEILING = 1500;
 const MAX_DASHBOARD_TASKS = 8;
+const MAX_DASHBOARD_FILE_CHECKS = 16;
 const TASK_SNAPSHOT_TTL_MS = 2500;
+
+export interface DashboardFileCheck {
+  pathIndex: number;
+  status: 'current' | 'modified' | 'missing' | 'unavailable';
+}
+
+function buildMemoryFileChecks(
+  rawPaths: string[],
+  displayPaths: string[],
+  evidenceRefs: ReadonlyArray<{ path: string }> | undefined,
+  evidenceSources: ReadonlyArray<{ path: string; status: 'current' | 'modified' | 'missing' | 'unavailable' }> | undefined
+): { fileChecks?: DashboardFileCheck[]; checksTruncated?: boolean } {
+  if (!evidenceSources || evidenceSources.length === 0) return {};
+  const redactedCounts = new Map<string, number>();
+  for (const dp of displayPaths) {
+    redactedCounts.set(dp, (redactedCounts.get(dp) ?? 0) + 1);
+  }
+  const rawIndex = new Map<string, number>();
+  for (let i = 0; i < rawPaths.length; i += 1) {
+    if (!rawIndex.has(rawPaths[i])) rawIndex.set(rawPaths[i], i);
+  }
+  const indexStatus = new Map<number, DashboardFileCheck['status']>();
+  const ambiguousIndices = new Set<number>();
+  let checksTruncated = false;
+
+  for (let i = 0; i < evidenceSources.length; i += 1) {
+    const src = evidenceSources[i];
+    const refPath = evidenceRefs?.[i]?.path;
+    const idx = (refPath !== undefined ? rawIndex.get(refPath) : undefined) ?? rawIndex.get(src.path);
+    if (idx === undefined) {
+      checksTruncated = true;
+      continue;
+    }
+    const label = displayPaths[idx];
+    if (label === undefined || (redactedCounts.get(label) ?? 0) !== 1) {
+      // Never equate two distinct files whose redacted display labels collide.
+      ambiguousIndices.add(idx);
+      checksTruncated = true;
+      continue;
+    }
+    if (ambiguousIndices.has(idx)) {
+      checksTruncated = true;
+      continue;
+    }
+    if (indexStatus.has(idx)) {
+      if (indexStatus.get(idx) !== src.status) {
+        indexStatus.delete(idx);
+        ambiguousIndices.add(idx);
+      }
+      checksTruncated = true;
+      continue;
+    }
+    if (indexStatus.size >= MAX_DASHBOARD_FILE_CHECKS) {
+      checksTruncated = true;
+      continue;
+    }
+    indexStatus.set(idx, src.status);
+  }
+
+  const fileChecks: DashboardFileCheck[] = Array.from(
+    indexStatus.entries(),
+    ([pathIndex, status]) => ({ pathIndex, status })
+  );
+  return {
+    fileChecks,
+    ...(checksTruncated ? { checksTruncated: true } : {})
+  };
+}
 
 export interface DashboardTaskEntry {
   relay: import('../harness/relay.js').RelayEvent[];
@@ -296,13 +365,20 @@ export class DashboardServer {
             const matching = all.filter(r => (!category || r.category === category) &&
               (!state || (r.status ?? 'active') === state) &&
               (!query || [r.content, ...r.artifacts ?? [], ...r.tags ?? []].some(v => v.toLowerCase().includes(query))));
-            const records = matching.reverse().slice(offset, offset + 24).map(r => ({
-              id: r.id, tag: r.category, timestamp: r.timestamp, state: r.status ?? 'active',
-              text: redactSessionText(r.content, 4000),
-              paths: [...new Set([...(r.artifacts ?? []), ...(r.evidence ?? []).map(e => e.path)])].map(p => redactSessionText(p, 500)),
-              tags: (r.tags ?? []).map(t => redactSessionText(t, 100)),
-              freshness: evaluateMemoryEvidence(this.workspaceDir, r).evidenceState
-            }));
+            const records = matching.reverse().slice(offset, offset + 24).map(r => {
+              const rawPaths = [...new Set([...(r.artifacts ?? []), ...(r.evidence ?? []).map(e => e.path)])];
+              const paths = rawPaths.map(p => redactSessionText(p, 500));
+              const assessment = evaluateMemoryEvidence(this.workspaceDir, r);
+              const detail = buildMemoryFileChecks(rawPaths, paths, r.evidence, assessment.evidenceSources);
+              return {
+                id: r.id, tag: r.category, timestamp: r.timestamp, state: r.status ?? 'active',
+                text: redactSessionText(r.content, 4000),
+                paths,
+                tags: (r.tags ?? []).map(t => redactSessionText(t, 100)),
+                freshness: assessment.evidenceState,
+                ...detail
+              };
+            });
             return res.end(JSON.stringify({ records, total: matching.length, categories: [...new Set(all.map(r => r.category))].sort() }));
           }
 

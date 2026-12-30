@@ -131,4 +131,13 @@ dialog p{margin:14px 0 22px}
 #inspect button{background:var(--accent);color:var(--paper);height:38px;padding:0 18px}
 #inspection{font-size:13px;color:var(--muted);overflow:auto}#inspection details{border-top:1px solid var(--line)}#inspection summary{padding:10px 0;cursor:pointer;color:var(--ink)}#inspection pre{max-height:220px;overflow:auto}#inspection table{width:100%;text-align:left;font-variant-numeric:tabular-nums}
 @media(max-width:900px){#inspect{grid-template-columns:1fr 1fr}#inspect button{grid-column:1/-1}}
+.ev-list{list-style:none;padding:0;margin:8px 0 6px}
+.ev-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.ev-row:last-child{border-bottom:0}
+.ev-row code{min-width:0;overflow-wrap:anywhere}
+.ev-state{font-size:12px;font-weight:600;white-space:nowrap}
+.ev-current{color:var(--accent)}
+.ev-alert{color:var(--danger)}
+.ev-muted{color:var(--muted)}
+.ev-note{font-size:13px;color:var(--muted);margin:6px 0}
 `;

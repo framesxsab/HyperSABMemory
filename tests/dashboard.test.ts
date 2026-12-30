@@ -906,4 +906,190 @@ describe('HyperSABMemory — Dashboard Engineering Workflows (/api/tasks)', () =
     const readme = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
     expect(readme).toMatch(/npx hypersabmemory dashboard\s+# dashboard only.*no watcher/i);
   });
+
+  it('exposes bounded per-file evidence status on /api/memories without leaking extra metadata or colliding redacted paths', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-dashboard-evidence-'));
+    const crypto = await import('node:crypto');
+    const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+    const capturedAt = '2025-01-01T00:00:00.000Z';
+    try {
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+      const webhookBody = 'export const deliver = (id: string) => id;\n';
+      const policyBody = 'Reuse the same delivery ID on every webhook retry.\n';
+      const goneBody = 'temporary note\n';
+      fs.writeFileSync(path.join(dir, 'src', 'webhook.ts'), webhookBody, 'utf8');
+      fs.writeFileSync(path.join(dir, 'docs', 'retry-policy.md'), policyBody, 'utf8');
+      fs.writeFileSync(path.join(dir, 'docs', 'removed.md'), goneBody, 'utf8');
+
+      const mem = new TemporalMemoryEngine(dir);
+      const mixed = mem.remember('decision', 'Reuse the same delivery ID on every webhook retry.', ['webhook'], {
+        artifacts: ['src/webhook.ts', 'docs/retry-policy.md', 'docs/removed.md', 'README.md'],
+        evidence: [
+          { path: 'src/webhook.ts', sha256: sha(webhookBody), capturedAt, sourceKind: 'workspace_capture' },
+          { path: 'docs/retry-policy.md', sha256: sha(policyBody), capturedAt, sourceKind: 'workspace_capture' },
+          { path: 'docs/removed.md', sha256: sha(goneBody), capturedAt, sourceKind: 'workspace_capture' },
+          { path: 'src/no-hash.ts', sha256: '', capturedAt, sourceKind: 'workspace_capture' }
+        ]
+      });
+
+      // Change policy doc, delete removed.md -> src/webhook.ts stays current, policy modified, removed missing, no-hash unavailable.
+      fs.writeFileSync(path.join(dir, 'docs', 'retry-policy.md'), 'Generate a new ID on every webhook retry.\n', 'utf8');
+      fs.rmSync(path.join(dir, 'docs', 'removed.md'));
+
+      // >16 pinned refs must cap fileChecks at 16 and flag checksTruncated=true while aggregate covers all refs.
+      const manyEvidence = [];
+      for (let i = 0; i < 18; i += 1) {
+        const rel = `src/f${i}.ts`;
+        const content = `export const v${i} = ${i};\n`;
+        fs.writeFileSync(path.join(dir, rel), content, 'utf8');
+        manyEvidence.push({ path: rel, sha256: sha(content), capturedAt, sourceKind: 'workspace_capture' as const });
+      }
+      const capped = mem.remember('decision', 'Many pinned files cap check', [], { evidence: manyEvidence });
+      fs.writeFileSync(path.join(dir, 'src', 'f17.ts'), 'export const v17 = 999;\n', 'utf8');
+
+      // Two distinct files whose redacted labels collide must NOT be equated; omit ambiguous entries & mark checksTruncated.
+      const tokA = 'docs/api_key=sk_1234567890abcdef1234.md';
+      const tokB = 'docs/api_key=sk_fedcba09876543214321.md';
+      fs.writeFileSync(path.join(dir, tokA), 'alpha\n', 'utf8');
+      fs.writeFileSync(path.join(dir, tokB), 'beta\n', 'utf8');
+      const collided = mem.remember('decision', 'Collided redacted paths check', [], {
+        evidence: [
+          { path: tokA, sha256: sha('alpha\n'), capturedAt, sourceKind: 'workspace_capture' },
+          { path: tokB, sha256: sha('different\n'), capturedAt, sourceKind: 'workspace_capture' }
+        ]
+      });
+
+      const unpinned = mem.remember('general', 'No captured evidence note', []);
+      const forgotten = mem.remember('decision', 'ForgottenCanarySecretRecord', [], {
+        evidence: [{ path: 'src/webhook.ts', sha256: sha(webhookBody), capturedAt, sourceKind: 'workspace_capture' }]
+      });
+      mem.forget(forgotten.id);
+
+      const server = new DashboardServer(0, dir);
+      const port = await server.start();
+      try {
+        const data = await (await fetch(`http://127.0.0.1:${port}/api/memories`)).json() as {
+          records: Array<{
+            id: string;
+            tag: string;
+            paths: string[];
+            freshness: string;
+            fileChecks?: Array<{ pathIndex: number; status: string }>;
+            checksTruncated?: boolean;
+          }>;
+        };
+
+        // Forgotten record stays excluded.
+        expect(data.records.some((r) => r.id === forgotten.id)).toBe(false);
+        expect(JSON.stringify(data)).not.toContain('ForgottenCanarySecretRecord');
+
+        // Mixed record exposes only {pathIndex, status} per pinned ref — no hashes or absolute workspace path.
+        const mixedRow = data.records.find((r) => r.id === mixed.id)!;
+        expect(mixedRow.freshness).toBe('unavailable');
+        expect(mixedRow.checksTruncated).toBeUndefined();
+        expect(mixedRow.fileChecks).toHaveLength(4);
+        const byPath = new Map(mixedRow.fileChecks!.map((fc) => [mixedRow.paths[fc.pathIndex], fc.status]));
+        expect(byPath.get('src/webhook.ts')).toBe('current');
+        expect(byPath.get('docs/retry-policy.md')).toBe('modified');
+        expect(byPath.get('docs/removed.md')).toBe('missing');
+        expect(byPath.get('src/no-hash.ts')).toBe('unavailable');
+        expect(byPath.has('README.md')).toBe(false);
+        for (const fc of mixedRow.fileChecks!) {
+          expect(Object.keys(fc).sort()).toEqual(['pathIndex', 'status']);
+        }
+        expect(JSON.stringify(mixedRow)).not.toContain(sha(webhookBody));
+        expect(JSON.stringify(mixedRow)).not.toContain(dir);
+
+        // >16 refs truncates to 16 with checksTruncated=true while aggregate freshness catches f17.ts change.
+        const cappedRow = data.records.find((r) => r.id === capped.id)!;
+        expect(cappedRow.fileChecks).toHaveLength(16);
+        expect(cappedRow.checksTruncated).toBe(true);
+        expect(cappedRow.freshness).toBe('modified');
+
+        // Redaction collision omits colliding indices and marks partial coverage.
+        const collidedRow = data.records.find((r) => r.id === collided.id)!;
+        expect(collidedRow.fileChecks).toEqual([]);
+        expect(collidedRow.checksTruncated).toBe(true);
+        expect(collidedRow.freshness).toBe('modified');
+
+        // Unpinned record omits optional fileChecks and checksTruncated.
+        const unpinnedRow = data.records.find((r) => r.id === unpinned.id)!;
+        expect(unpinnedRow.freshness).toBe('unknown');
+        expect(unpinnedRow.fileChecks).toBeUndefined();
+        expect(unpinnedRow.checksTruncated).toBeUndefined();
+
+        // Inspector rejects unsupported includeProvenance and stays ordinal-only.
+        const inspectRes = await fetch(`http://127.0.0.1:${port}/api/inspect`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-hypersabmemory': 'dashboard' },
+          body: JSON.stringify({ route: 'query_evidence', query: 'webhook', includeProvenance: true })
+        });
+        expect(inspectRes.status).toBe(400);
+        const inspectOk = await (await fetch(`http://127.0.0.1:${port}/api/inspect`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-hypersabmemory': 'dashboard' },
+          body: JSON.stringify({ route: 'query_evidence', query: 'webhook' })
+        })).text();
+        expect(inspectOk).not.toContain('docs/retry-policy.md');
+        expect(inspectOk).not.toContain('src/webhook.ts');
+        expect(inspectOk).not.toContain('ForgottenCanarySecretRecord');
+
+        // Verify client rendering in VM for current, modified, missing, unavailable, unpinned, legacy fallback, and XSS escape.
+        const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+        const scriptSrc = html.match(/<script>([\s\S]*?)<\/script>/)![1];
+        const escStart = scriptSrc.indexOf('function esc(s)');
+        const escEnd = scriptSrc.indexOf('async function loadData()');
+        const memStart = scriptSrc.indexOf('function evidenceStatusText(s)');
+        const memEnd = scriptSrc.indexOf('function files(t)');
+        const ctx = vm.createContext({
+          data: { memories: data },
+          query: '', category: '', state: '', offset: 0,
+          icon: () => '', tag: (s: string) => s, time: (s: string) => s, cap: (s: string) => s,
+          code: (s: string) => `<code>${ctx.esc(s)}</code>`,
+          facts: (a: string[]) => a.map((v) => `<p>${ctx.esc(v)}</p>`).join(''),
+          select: () => '', panel: (_t: string, h: string) => h, empty: (s: string) => s, pager: () => ''
+        });
+        vm.runInContext(`${scriptSrc.slice(escStart, escEnd)}\n${scriptSrc.slice(memStart, memEnd)}`, ctx);
+        const rendered = (ctx.memories as () => string)();
+        expect(rendered).toContain('Current');
+        expect(rendered).toContain('Modified');
+        expect(rendered).toContain('Missing');
+        expect(rendered).toContain('Unavailable');
+        expect(rendered).toContain('No captured digest');
+        expect(rendered).toContain('Status omitted');
+        expect(rendered).toContain('Partial per-file coverage');
+        expect(rendered).toContain('No captured evidence.');
+        expect(rendered).toContain('Requires review because supporting evidence changed');
+        // Truncated row where visible entries are current but aggregate is missing names the aggregate reason accurately.
+        const truncHtml = (ctx.memoryEvidence as (x: unknown) => string)({
+          id: 'mem_trunc', tag: 'decision', text: 'Truncated aggregate check',
+          paths: ['src/a.ts', 'src/b.ts'], freshness: 'missing',
+          fileChecks: [{ pathIndex: 0, status: 'current' }], checksTruncated: true
+        });
+        expect(truncHtml).toContain('Status omitted');
+        expect(truncHtml).not.toContain('No captured digest');
+        expect(truncHtml).toContain('Requires review because supporting evidence is missing.');
+        // Legacy server row without fileChecks still renders safely and escapes HTML.
+        const legacyHtml = (ctx.memoryEvidence as (x: unknown) => string)({
+          id: 'mem_legacy', tag: 'decision', text: '<script>alert(1)</script>',
+          paths: ['src/<bad>.ts'], freshness: 'modified'
+        });
+        expect(legacyHtml).not.toContain('<script>');
+        expect(legacyHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+        expect(legacyHtml).toContain('Per-file status unavailable from this response');
+        // All-current row explicitly says applicability has not been assessed.
+        const currentHtml = (ctx.memoryEvidence as (x: unknown) => string)({
+          id: 'mem_cur', tag: 'decision', text: 'Keep limit 4',
+          paths: ['src/batch.ts'], freshness: 'current',
+          fileChecks: [{ pathIndex: 0, status: 'current' }]
+        });
+        expect(currentHtml).toContain('Supporting evidence bytes match. Decision applicability has not been assessed.');
+      } finally {
+        server.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
