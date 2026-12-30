@@ -477,7 +477,7 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
           id: 'tasks',
           protect: true,
           priority: 90,
-          heading: '## Active tasks',
+          heading: '## Active tasks (task-scoped)',
           items: taskItems
         }]
       : []),

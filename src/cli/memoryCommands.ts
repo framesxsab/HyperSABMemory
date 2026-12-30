@@ -39,7 +39,7 @@ export function registerMemoryCommands(program: Command): void {
     .option('--tags <csv>', 'Comma-separated searchable tags (alias for --tag)')
     .option('--intent <text>', 'Why the work/decision happened')
     .option('--artifact <path>', 'File/module involved (repeatable)', collectArtifacts, [])
-    .option('--pin-evidence', 'Capture current workspace SHA-256 hashes for --artifact files onto immutable memory evidence', false)
+    .option('--pin-evidence', 'Capture SHA-256 byte hashes for each --artifact (e.g. code and policy docs) onto immutable memory evidence', false)
     .option('--supersede <ids...>', 'Explicit prior active memory ID(s) replaced by this memory')
     .option('--reason <text>', 'Reason recorded in invalidation history for replaced IDs')
     .option('--fixes <text>', 'What broke and how it was fixed')
@@ -96,7 +96,7 @@ export function registerMemoryCommands(program: Command): void {
     .option('--reason <text>', 'Why the older decision(s) were replaced')
     .option('--intent <text>', 'Rationale for the replacement')
     .option('--artifact <path>', 'File/module involved (repeatable)', collectArtifacts, [])
-    .option('--pin-evidence', 'Capture current workspace SHA-256 hashes for --artifact files', false)
+    .option('--pin-evidence', 'Capture SHA-256 byte hashes for each --artifact (e.g. code and policy docs) onto immutable memory evidence', false)
     .option('--fixes <text>', 'Rejected approach / remediation details')
     .option('--next <text>', 'What remains open')
     .action((targetIds: string, replacement: string, options: {

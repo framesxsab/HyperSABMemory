@@ -390,7 +390,7 @@ export function registerTaskCommands(program: Command): void {
         console.log(picocolors.cyan(`\n${result.shortId} (${t.id})  r${t.revision}  [${t.state}]`));
         console.log(`  Goal: ${t.goal}`);
         console.log(`  Lease: ${c.lease.status}${c.lease.recordedOwner ? ` owner=${c.lease.recordedOwner}` : ''} gen=${c.lease.generation}${c.lease.expiresAt ? ` expires=${c.lease.expiresAt}` : ''}`);
-        console.log(`  Capsule tokens: ${c.estimatedTokens}/600 | Decisions status: ${c.decisionsStatus}`);
+        console.log(`  Capsule tokens: ${c.estimatedTokens}/600 | Decisions status: ${c.decisionsStatus} (task-scoped; separate from workspace memory)`);
         if (t.summary) console.log(`  Summary: ${t.summary}`);
         if (t.decisions.length) console.log(`  Decisions: ${t.decisions.join('; ')}`);
         if (t.completedWork.length) console.log(`  Done: ${t.completedWork.join('; ')}`);
