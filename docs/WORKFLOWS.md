@@ -1,6 +1,6 @@
 # HyperSABMemory Daily Engineering Workflows
 
-## Cooperative file claims (unreleased)
+## Cooperative file claims (v1.10.0)
 
 Use the full MCP profile. File claims coordinate participating clients only. Task leases use the separate `hypersabmemory_task_claim` tool.
 
@@ -11,16 +11,16 @@ Use the full MCP profile. File claims coordinate participating clients only. Tas
 
 For compatibility an uninterrupted owner may omit the generation, but only explicit generations distinguish delayed requests after reacquisition. A restarted owner must supply both original values for an existing lock. Use compatible versions across all writers.
 
-### Rollback recovery (unreleased)
+### Rollback recovery (v1.10.0)
 
 Stop other editors and back up work first. Inspect `git status`, the target diff and ignored paths. Resolve Git operations separately. After a refusal, inspect HEAD and the index before retrying because a safety commit may already exist. Inspect `git show refs/hypersabmemory/last-pre-rollback` for a saved dirty workspace and `git show refs/hypersabmemory/last-pre-rollback-index` for a separately saved mixed index. Confirm the refs belong to this attempt before recovering files in a disposable copy. They can refer to an earlier rollback and can be replaced by later operations.
 
 
-## Context inspector & evidence transparency (`v1.10.0-preview.2` preview)
+## Context inspector & evidence transparency (`v1.10.0`)
 
 Use `explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for `task_grounded_query`. Clear it on other routes to avoid `TASK_SCOPE_UNSUPPORTED`.
 
-Install or run the developer preview via `npx -y hypersabmemory@1.10.0-preview.2` once published (or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout). These commands are unavailable in published stable `1.9.1`. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [6-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
+Run directly via `npx hypersabmemory` (stable `1.10.0`) or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [v1.10.0 release notes](RELEASE_NOTES_v1.10.0.md) and historical [6-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
 
 ```sh
 hypersabmemory explain query "retry policy"

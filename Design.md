@@ -1,11 +1,11 @@
 # HyperSABMemory Design Guidelines
 
-## Reliability feedback (unreleased)
+## Reliability feedback (v1.10.0)
 
 Diagnostics shows swarm coordination as unavailable when the snapshot cannot be read. History displays the server's rollback refusal in the existing status region. Keep the control disabled during the request and preserve keyboard confirmation. The ordinary dashboard layout is unchanged.
 
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Context Intelligence & Evidence Transparency (v1.10.0)
 
 Diagnostics contains a keyboard-accessible current-read form, a chronological list of expandable observations and a rank table. Keep workspace payloads out of the inspector.
 

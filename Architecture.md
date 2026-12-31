@@ -1,13 +1,13 @@
 # HyperSABMemory Architecture
 
-## Reliability changes (unreleased)
+## Reliability changes (v1.10.0)
 
 Ordinary JSON writes flush an intent before touching the temporary payload. A marked temporary file is excluded from fallback. Existing unmarked legacy files retain their recovery behavior. Process interruption tests do not establish physical power-loss guarantees.
 
 Swarm mutations reload state under the file lock. A bound acquisition can only renew a live matching session and generation. New generations are allocated only for fresh acquisitions. The instance remembers ownership after persistence succeeds. Both MCP transports expose `generation` as the wire field for the engine's `expectedGeneration`. This cooperative protocol is separate from SQLite task leases.
 
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Context Intelligence & Evidence Transparency (v1.10.0)
 
 The idle renderer reports its returned record. Full headers use request-local fact ranges and the retained prefix length. Handoff uses the final selected facts section. Minimal line reassembly has unavailable provenance. Task selectors fail validation before workspace-wide reads.
 

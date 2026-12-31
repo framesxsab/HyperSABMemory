@@ -6,10 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-31
+
+Stable release promoting `v1.10.0-preview.1` (**Context Intelligence**) and `v1.10.0-preview.2` (**Evidence Transparency**) together with comprehensive **reliability, durability, rollback protection, and multi-agent coordination** hardening on top of `v1.9.1`. Fully local-first and offline-capable with zero telemetry, no cloud service, and no paid inference APIs.
+
+### Added (Cumulative Since `v1.9.1`)
+
+- **Context Inspector & Request Tracing (`preview.1`)**: Local current-read explanations via CLI `explain`, **Diagnostics → Context inspector**, and opt-in full-profile MCP `hypersabmemory_inspect` (`HYPERSABMEMORY_INSPECT=1`). Uses in-process `AsyncLocalStorage` (`src/harness/requestTrace.ts`) with opaque request-local ordinals, a hard 16 KiB serialized ceiling, comparator precedence explanations, per-term BM25 contributions, route-specific reason codes, and rendered `DELIVERED` / `NOT_CONFIRMED` membership.
+- **Evidence Transparency (`preview.2`)**: Additive optional `fileChecks` (capped at `16`) and `checksTruncated` on loopback `GET /api/memories` (`buildMemoryFileChecks`, zero extra filesystem reads), expanded **Memories** per-file byte status rows (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted`, `No captured digest`), `(bytes only)` summaries, qualified `VERIFIED (bytes match)` / `decision unassessed` relay/capsule lines, and separate task-vs-workspace handoff scopes.
+- **Authoritative Task Ledger Health API (`src/cli/cliUtils.ts`)**: `readTaskLedgerState()` distinguishes `EMPTY`, `HEALTHY`, `RECOVERABLE`, `CORRUPT`, and `UNCERTAIN` across CLI, handoff, and recovery surfaces.
+
 ### Fixed
 
-- Swarm renewals carrying a generation now require a matching live lock, including after restart. Both MCP transports validate the generation and return ownership details. Sync uses the same default session as claims.
-- Dashboard diagnostics reports unreadable swarm state as unavailable and History displays rollback refusal guidance.
+- Swarm renewals carrying a generation now require a matching live lock, including after restart. Both MCP transports expose and validate `generation` and return ownership details. `sync_swarm` uses the same default session ID as claims.
+- Dashboard Diagnostics reports unreadable swarm state as HTTP `503` (unavailable) and History displays actionable rollback refusal guidance.
 
 - **Rollback safety (`src/hooks/autoCommit.ts`, `src/server/dashboardServer.ts`)**: Hold `hypersabmemory-checkpoint.lock` continuously across validation, safety checkpoint creation, checkpoint verification, and `git reset --hard`. Use NUL-delimited (`-z`) collision detection covering exact paths, file-vs-directory ancestor/descendant collisions (e.g. `cache` vs `cache/local.txt`), ignored directories/symlinks, unusual filenames, and platform-appropriate casing. Refuse rollback if the safety checkpoint throws, returns a non-clean/failed/invalid hash, does not match `HEAD`, workspace changes occur after checkpointing, or any unresolved Git operation (`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`) is active. Preserve GC-safe refs `refs/hypersabmemory/last-pre-rollback` (and `refs/hypersabmemory/last-pre-rollback-index` for mixed staged+unstaged changes). Return actionable error text from `POST /api/rollback` on rejection.
 - **Swarm ownership & persistence (`src/memory/swarmMesh.ts`, `src/mcp/server.ts`)**: Use stable instance-level session identity, stop swallowing `saveState()` write failures, strictly validate full persisted swarm state structure and entries (throwing `SWARM_STATE_CORRUPT` on malformed shapes, dates, duplicates, or invalid generations), add monotonic generation fencing (`stale-generation` / `generation-required` rejection on cross-instance or post-restart generation-less release and renewal), track instance-owned lock generations so same-instance callers remain compatible, and forward optional `sessionId`/`generation` through MCP handlers.

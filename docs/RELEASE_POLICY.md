@@ -1,6 +1,6 @@
 # HyperSABMemory — Release Policy & Unified Release Workflow
 
-## Reliability candidate checks (unreleased)
+## Reliability candidate checks (v1.10.0)
 
 Record the intentional full-profile changes to file claims, broadcast and swarm sync. Verify every other default schema and the entire relay profile against published preview.2. Test expired and delayed renewal on both transports, repeat installed-package failure cases and report paired latency, memory and storage comparisons. Keep existing thresholds, approval requirements and historical ledgers intact.
 
