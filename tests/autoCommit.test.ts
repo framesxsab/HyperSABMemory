@@ -183,6 +183,65 @@ describe('HyperSABMemory — Safe Rollback + History + Diff (P11)', () => {
     expect(shortHead(dir)).toBe(before);
   });
 
+  it('holds checkpoint lock through rollback verification, preserves staged index ref, and rejects ignored collisions', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'a.txt', 'v1', 'first');
+    const target = shortHead(dir);
+
+    // Mixed staged + unstaged change on a.txt.
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'staged-v2', 'utf-8');
+    runGit(dir, ['add', 'a.txt']);
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'unstaged-v3', 'utf-8');
+
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    let lockPresentDuringCheckpoint = false;
+    const origCreate = engine.createCheckpoint.bind(engine);
+    vi.spyOn(engine, 'createCheckpoint').mockImplementation(async (reason) => {
+      lockPresentDuringCheckpoint = fs.existsSync(path.join(dir, '.git', 'hypersabmemory-checkpoint.lock'));
+      return origCreate(reason);
+    });
+
+    expect(await engine.rollback(target)).toBe(true);
+    expect(lockPresentDuringCheckpoint).toBe(true);
+    expect(fs.existsSync(path.join(dir, '.git', 'hypersabmemory-checkpoint.lock'))).toBe(false);
+    expect(shortHead(dir)).toBe(target);
+    expect(runGit(dir, ['show', 'refs/hypersabmemory/last-pre-rollback:a.txt'])).toBe('unstaged-v3');
+    expect(runGit(dir, ['show', 'refs/hypersabmemory/last-pre-rollback-index:a.txt'])).toBe('staged-v2');
+
+    // Ignored file collision check: create a commit with secret.env, roll back past it, put ignored secret.env on disk.
+    commitFile(dir, 'secret.env', 'tracked-v1', 'add secret');
+    const withSecret = shortHead(dir);
+    runGit(dir, ['rm', 'secret.env']);
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'secret.env\n', 'utf-8');
+    runGit(dir, ['add', '.gitignore']);
+    runGit(dir, ['commit', '-m', 'ignore secret']);
+    fs.writeFileSync(path.join(dir, 'secret.env'), 'local-untracked-secret', 'utf-8');
+    const headBeforeRefused = shortHead(dir);
+    expect(await engine.rollback(withSecret)).toBe(false);
+    expect(shortHead(dir)).toBe(headBeforeRefused);
+    expect(fs.readFileSync(path.join(dir, 'secret.env'), 'utf-8')).toBe('local-untracked-secret');
+  }, 30_000);
+
+  it('refuses rollback when safety checkpoint hash does not match HEAD', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'a.txt', 'v1', 'first');
+    const target = shortHead(dir);
+    commitFile(dir, 'a.txt', 'v2', 'second');
+    const before = shortHead(dir);
+
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    // Returned hash is a real commit (target), NOT HEAD (before).
+    vi.spyOn(engine, 'createCheckpoint').mockResolvedValueOnce({
+      committed: true,
+      status: 'committed',
+      hash: target
+    });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+  });
+
   it('lists checkpoint history with hash, message and date', async () => {
     const dir = initRepo();
     dirs.push(dir);
