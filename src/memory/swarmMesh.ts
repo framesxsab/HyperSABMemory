@@ -59,6 +59,7 @@ export class SwarmMeshEngine {
   private lockTtlMs: number;
   private now: () => Date;
   private defaultSessionId: string;
+  private ownedLockGenerations = new Map<string, number>();
 
   constructor(workspaceDir: string, options: SwarmMeshOptions = {}) {
     this.swarmStatePath = path.join(workspaceDir, '.hypersabmemory', 'swarm_state.json');
@@ -257,7 +258,11 @@ export class SwarmMeshEngine {
     return gen;
   }
 
-  public claimFile(sessionId: string | undefined, filePath: string, ttlMs?: number): ClaimResult {
+  private ownershipKey(sessionId: string, canonicalPath: string): string {
+    return `${sessionId}\0${canonicalPath}`;
+  }
+
+  public claimFile(sessionId: string | undefined, filePath: string, ttlMs?: number, expectedGeneration?: number): ClaimResult {
     return this.mutate(() => {
       this.pruneExpired();
       const id = this.getOrCreateSessionId(sessionId);
@@ -265,15 +270,26 @@ export class SwarmMeshEngine {
       const nowMs = this.now().getTime();
       const expiresAt = this.toIso(nowMs + (ttlMs ?? this.lockTtlMs));
       const normalized = this.canonicalKey(filePath);
+      const key = this.ownershipKey(id, normalized);
 
       const existing = this.state.fileLocks.find((l) => l.filePath === normalized);
       if (existing) {
         if (existing.sessionId === id) {
+          const requiredGen = expectedGeneration ?? this.ownedLockGenerations.get(key);
+          if (requiredGen === undefined) {
+            this.saveState();
+            return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'locked' };
+          }
+          if (existing.generation !== requiredGen) {
+            this.saveState();
+            return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'stale-generation' };
+          }
           existing.acquiredAt = new Date(nowMs).toISOString();
           existing.expiresAt = expiresAt;
           if (!existing.generation || existing.generation < 1) {
             existing.generation = this.allocateGeneration();
           }
+          this.ownedLockGenerations.set(key, existing.generation);
           this.saveState();
           return { ok: true, lock: existing };
         }
@@ -292,6 +308,7 @@ export class SwarmMeshEngine {
         generation: this.allocateGeneration()
       };
       this.state.fileLocks.push(lock);
+      this.ownedLockGenerations.set(key, lock.generation!);
       this.saveState();
       return { ok: true, lock };
     });
@@ -303,8 +320,10 @@ export class SwarmMeshEngine {
       const id = this.getOrCreateSessionId(sessionId);
       this.registerSession(id);
       const normalized = this.canonicalKey(filePath);
+      const key = this.ownershipKey(id, normalized);
       const existing = this.state.fileLocks.find((l) => l.filePath === normalized);
       if (!existing) {
+        this.ownedLockGenerations.delete(key);
         this.saveState();
         return { ok: true, reason: 'not-locked' };
       }
@@ -312,11 +331,17 @@ export class SwarmMeshEngine {
         this.saveState();
         return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'not-owner' };
       }
-      if (expectedGeneration !== undefined && existing.generation !== expectedGeneration) {
+      const requiredGen = expectedGeneration ?? this.ownedLockGenerations.get(key);
+      if (requiredGen === undefined) {
+        this.saveState();
+        return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'generation-required' };
+      }
+      if (existing.generation !== requiredGen) {
         this.saveState();
         return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'stale-generation' };
       }
       this.state.fileLocks = this.state.fileLocks.filter((l) => l.filePath !== normalized);
+      this.ownedLockGenerations.delete(key);
       this.saveState();
       return { ok: true };
     });

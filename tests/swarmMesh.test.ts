@@ -223,4 +223,46 @@ describe('HyperSABMemory — Swarm Shared Memory Mesh', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('prevents generation-less release and renewal from adopting newer ownership across instances (exact Codex repro)', () => {
+    const dir = makeDir();
+    try {
+      const a = new SwarmMeshEngine(dir, { lockTtlMs: 10_000, now: () => new Date(1_000) });
+      const b = new SwarmMeshEngine(dir, { lockTtlMs: 10_000, now: () => new Date(2_000) });
+
+      const c1 = a.claimFile('alice', 'demo.ts');
+      expect(c1.ok).toBe(true);
+      expect(c1.lock?.generation).toBe(1);
+
+      const r1 = a.releaseFile('alice', 'demo.ts', 1);
+      expect(r1.ok).toBe(true);
+
+      const c2 = b.claimFile('alice', 'demo.ts');
+      expect(c2.ok).toBe(true);
+      expect(c2.lock?.generation).toBe(2);
+
+      // Instance A releasing with gen 1 is rejected.
+      const staleGen = a.releaseFile('alice', 'demo.ts', 1);
+      expect(staleGen.ok).toBe(false);
+      expect(staleGen.reason).toBe('stale-generation');
+
+      // Instance A releasing WITHOUT generation is rejected (cannot adopt gen 2).
+      const genLess = a.releaseFile('alice', 'demo.ts');
+      expect(genLess.ok).toBe(false);
+      expect(genLess.reason).toBe('generation-required');
+
+      // Instance A trying to renew gen 2 WITHOUT owning it is also rejected.
+      const silentRenew = a.claimFile('alice', 'demo.ts');
+      expect(silentRenew.ok).toBe(false);
+      expect(silentRenew.reason).toBe('locked');
+
+      // Instance B (the actual owner of gen 2) can still renew and release without passing generation explicitly.
+      const bRenew = b.claimFile('alice', 'demo.ts');
+      expect(bRenew.ok).toBe(true);
+      const bRelease = b.releaseFile('alice', 'demo.ts');
+      expect(bRelease.ok).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
