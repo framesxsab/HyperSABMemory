@@ -581,19 +581,13 @@ export class TaskLedger {
     }
   }
 
-  /**
-   * Deterministically reconciles any prepared intent left behind by a crashed or interrupted writer.
-   * Serialized under SQLite BEGIN IMMEDIATE on tasks-coordinator.sqlite (kernel-released on crash).
-   */
-  private recoverPending(): void {
-    if (!fs.existsSync(this.journal)) return;
-    this.safeStorage(false);
+  private readPendingJournalRows(): TaskJournalRow[] {
+    if (!fs.existsSync(this.journal)) return [];
     let jdb: Database.Database | undefined;
-    let pending: TaskJournalRow[];
     try {
       jdb = new Database(this.journal, { readonly: true, timeout: 4000 });
-      if (!tableExists(jdb, 'task_journal')) return;
-      pending = jdb.prepare("SELECT * FROM task_journal WHERE status = 'prepared' ORDER BY created_at ASC").all() as TaskJournalRow[];
+      if (!tableExists(jdb, 'task_journal')) return [];
+      return jdb.prepare("SELECT * FROM task_journal WHERE status = 'prepared' ORDER BY created_at ASC").all() as TaskJournalRow[];
     } catch (error) {
       throw new TaskError(
         'TASK_COMMIT_UNCERTAIN',
@@ -603,7 +597,79 @@ export class TaskLedger {
     } finally {
       try { jdb?.close(); } catch { /* ignore */ }
     }
+  }
+
+  /**
+   * Reconciles any prepared journal rows while the caller already holds an exclusive
+   * SQLite write transaction on tasks-coordinator.sqlite. Throws TASK_COMMIT_UNCERTAIN
+   * if any row cannot be safely matched and removed so a new mutation can never advance
+   * past an unresolved journal entry.
+   */
+  private reconcilePendingUnderLock(coord: Database.Database): void {
+    const pending = this.readPendingJournalRows();
     if (pending.length === 0) return;
+    ensureCoordinatorSchema(coord);
+    for (const entry of pending) {
+      const currentSha = this.readRawLedgerSha256();
+      if (currentSha === entry.next_ledger_sha256) {
+        if (entry.lease_op === 'upsert') {
+          writeLeaseRow(coord, parseLeaseRowJson(entry.lease_row_json));
+        } else if (entry.lease_op === 'delete') {
+          coord.prepare('DELETE FROM task_leases WHERE task_id = ?').run(entry.task_id);
+          coord.prepare('DELETE FROM task_legacy_claims WHERE task_id = ?').run(entry.task_id);
+        }
+        try {
+          this.deleteJournalEntry(entry.tx_id);
+        } catch (error) {
+          throw new TaskError(
+            'TASK_COMMIT_UNCERTAIN',
+            'Pending task journal entry could not be cleared; refusing to start a new mutation on top of unresolved recovery state.',
+            {
+              taskId: entry.task_id,
+              revision: entry.expected_revision,
+              txId: entry.tx_id,
+              pendingRecovery: true,
+              cause: error instanceof Error ? error.message : String(error)
+            }
+          );
+        }
+        this.cleanupMatchingTmp(entry.next_ledger_sha256);
+      } else if (currentSha === entry.prev_ledger_sha256) {
+        try {
+          this.deleteJournalEntry(entry.tx_id);
+        } catch (error) {
+          throw new TaskError(
+            'TASK_COMMIT_UNCERTAIN',
+            'Uncommitted task journal entry could not be cleared; refusing to start a new mutation on top of unresolved recovery state.',
+            {
+              taskId: entry.task_id,
+              revision: entry.expected_revision,
+              txId: entry.tx_id,
+              pendingRecovery: true,
+              cause: error instanceof Error ? error.message : String(error)
+            }
+          );
+        }
+        this.cleanupMatchingTmp(entry.next_ledger_sha256);
+      } else {
+        throw new TaskError(
+          'TASK_COMMIT_UNCERTAIN',
+          'Pending task journal entry does not match current tasks.json; refusing to overwrite or downgrade lease ownership.',
+          { taskId: entry.task_id, revision: entry.expected_revision, txId: entry.tx_id, pendingRecovery: true }
+        );
+      }
+    }
+  }
+
+  /**
+   * Deterministically reconciles any prepared intent left behind by a crashed or interrupted writer.
+   * Serialized under SQLite BEGIN IMMEDIATE on tasks-coordinator.sqlite (kernel-released on crash).
+   */
+  private recoverPending(): void {
+    if (!fs.existsSync(this.journal)) return;
+    this.safeStorage(false);
+    // Fast-path check before taking a write lock on the coordinator DB.
+    if (this.readPendingJournalRows().length === 0) return;
 
     let coord: Database.Database | undefined;
     try {
@@ -611,6 +677,8 @@ export class TaskLedger {
       coord.pragma('synchronous = FULL');
       coord.exec('BEGIN IMMEDIATE');
       ensureCoordinatorSchema(coord);
+      // Re-read pending entries AFTER acquiring the exclusive lock so we never act on a stale snapshot.
+      const pending = this.readPendingJournalRows();
       for (const entry of pending) {
         const currentSha = this.readRawLedgerSha256();
         if (currentSha === entry.next_ledger_sha256) {
@@ -720,6 +788,9 @@ export class TaskLedger {
       ensureCoordinatorSchema(db, legacyBaseline);
       const transaction = db.transaction(() => {
         db!.prepare('UPDATE task_writer SET generation = generation WHERE id = 1').run();
+        // Recheck pending journal entries AFTER acquiring exclusive write ownership so
+        // no mutation can ever advance tasks.json past an unresolved transaction.
+        this.reconcilePendingUnderLock(db!);
         const prevSha = this.readRawLedgerSha256();
         const state = this.load();
         const leaseBox: { op: PendingLeaseOp } = { op: { op: 'none' } };
