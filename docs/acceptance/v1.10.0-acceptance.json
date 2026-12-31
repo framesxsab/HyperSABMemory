@@ -3,15 +3,15 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.10.0",
-  "evaluatedAt": "2026-12-31T16:30:00.000Z",
+  "evaluatedAt": "2026-12-31T16:40:30.000Z",
   "candidateCommit": "d7a16195a35cbb4e80fdfb19c80a685f6228f64e",
-  "artifactId": "sha256:1453d409ab1c00c9fe439bad8c66ce3751d308d4c591f94f6db5a573e4623bfd",
-  "tarballSha256": "1453d409ab1c00c9fe439bad8c66ce3751d308d4c591f94f6db5a573e4623bfd",
-  "tarballIntegrity": "sha512-k9uc0zieXjER3r6UUIyvli8yV2Uzu7qgvWja2Gdzc0oEztPaGUaZXL0IIiCyWJg3QCzeh6WSRX++rOpq5r2qLw==",
-  "contentManifestSha256": "cc3c1d270ba0a48b8302cfc97857931595be4941f66d7558c66658e1c97414cc",
+  "artifactId": "sha256:de61f01a3f09b884388b1f3346b700c9245c13b8dc9ea65e250b373ed2a19a25",
+  "tarballSha256": "de61f01a3f09b884388b1f3346b700c9245c13b8dc9ea65e250b373ed2a19a25",
+  "tarballIntegrity": "sha512-jvepc7pJaIcYuEvQYY+TUdn0gMRd7hrjtoW73ilAGDKwlv4wOdjgd2bxaYPOaIDptPSCZv1k69lqYiqqyqiblw==",
+  "contentManifestSha256": "d418e3f435cf99fa5e68e1fa2c6d70ae2ffb07ed9642be324a6876d012c3437e",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "windows-x64 / node-22.14.0 (pre-hosted-qualification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 79,
   "srcTreeSha256": "de4e4e8065245190d7827bad58f360a61b22ef504467e3185cdb5656e64f2f2c",
   "previewBaseline": {
@@ -98,7 +98,7 @@
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Local Windows x64, Node 22.14.0 verified installed tarball on combined EIO+ENOSPC write durability, 6/6 SIGKILL recovery (first/append/forget before/after rename), competing SDK and fast stdio MCP claims/renewals/releases, dashboard HTTP 503 on corrupt swarm state, real cache vs cache/local.txt rollback refusal preserving HEAD/index/bytes at 1280px and 390px, and Inspector privacy/scope checks."
+      "evidence": "Local Windows x64, Node 22.14.0 verified installed tarball on combined EIO+ENOSPC write durability, 6/6 SIGKILL recovery (first/append/forget before/after rename), competing SDK and fast stdio MCP claims/renewals/releases, dashboard HTTP 503 on corrupt swarm state, real cache vs cache/local.txt rollback refusal preserving HEAD/index/bytes at 1280px and 390px, and Inspector privacy/scope checks. Canonical Linux x64 / Node 24 tarball downloaded from release qualification run 53000106995 (802,517 bytes, 300 entries) matched pack.json SHA-256, SHA-512, and content manifest digest byte-for-byte and passed package:smoke. Hosted 3/3 release gates (run 53000106995) and 9/9 CI matrix (run 53000108639) passed on first try."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
@@ -108,5 +108,8 @@
       "allPassed": true,
       "note": "Historical evidence retained for unchanged surgical slice workflow. No new live AI or paid-API benchmarks were run for v1.10.0. Reused v1.8.0 Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (18/18 strict acceptance, zero retries, gpt-6.3-astra subscription-only: C vs B 38.73%, C vs A 40.80%). Paired non-AI scaling benchmark (12 pairs/size) vs published v1.10.0-preview.2 passed both official thresholds (500 cold +2.94 ms / +8.14%, limit 10%; 10k warm p95 -0.19 ms / -2.10%, limit 5%) with measured write-ahead intent overhead (+11.46 ms at 100, +7.91 ms at 1k, +11.59 ms at 10k, +18.02 ms CI [-13.58, +40.57] at 50k)."
     }
-  }
+  },
+  "qualifiedArtifactRunId": "53000106995",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53000106995",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53000108639"
 }
