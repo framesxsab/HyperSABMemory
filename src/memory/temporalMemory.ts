@@ -626,7 +626,9 @@ export class TemporalMemoryEngine {
     if (existing.category !== incoming.category) return false;
     if ((existing.tags ?? []).includes(SEED_TAG)) return false;
 
-    const normField = (value?: string) => (value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+    // Preserve case and exact internal whitespace so code-sensitive identifiers,
+    // case-sensitive paths, and quoted literals are never silently merged.
+    const normField = (value?: string) => (value ?? '').trim();
     // Automatic supersession is restricted to genuine normalized duplicates with equivalent
     // structured metadata. Materially different facts (including shared prefixes, embedded
     // shorter statements, or differing tags/evidence/guidance) require explicit supersession
