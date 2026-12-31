@@ -11,7 +11,10 @@ import {
 } from '../src/memory/fileLock.js';
 import { removeTestDirs } from './testUtils.js';
 
-const faultState = vi.hoisted(() => ({ queue: [] as Error[] }));
+const faultState = vi.hoisted(() => ({
+  queue: [] as Error[],
+  openErrorFor: undefined as ((p: string) => Error | undefined) | undefined
+}));
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
@@ -21,6 +24,11 @@ vi.mock('fs', async (importOriginal) => {
       const nextErr = faultState.queue.shift();
       if (nextErr) throw nextErr;
       return actual.renameSync(oldPath, newPath);
+    }),
+    openSync: vi.fn((filePath: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+      const err = faultState.openErrorFor?.(String(filePath));
+      if (err) throw err;
+      return actual.openSync(filePath, flags, mode ?? undefined);
     })
   };
 });
@@ -44,6 +52,7 @@ function queueRenameErrors(code: string, count: number, message?: string): void 
 
 afterEach(() => {
   faultState.queue.length = 0;
+  faultState.openErrorFor = undefined;
   vi.clearAllMocks();
   vi.restoreAllMocks();
   removeTestDirs(dirs);
@@ -184,6 +193,47 @@ it('never resurrects a definitely rejected first write in a fresh reader or subs
   const verifiedReader = new SqliteStore(memoryDir);
   expect(verifiedReader.get('rejected_first')).toBeUndefined();
   expect(verifiedReader.getActive().map((r) => r.id)).toEqual(['committed_second']);
+});
+
+it('never resurrects a rejected first write even when writing rejected-tmp.json fails with ENOSPC', () => {
+  const memoryDir = makeDir();
+  const writer = new SqliteStore(memoryDir);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  queueRenameErrors('EIO', 1, 'primary rename EIO');
+  faultState.openErrorFor = (p) =>
+    p.endsWith('memory_store.json.rejected-tmp.json')
+      ? Object.assign(new Error('disk full'), { code: 'ENOSPC', syscall: 'open' })
+      : undefined;
+
+  expect(() => writer.set({ id: 'rejected_enospc', category: 'decision', content: 'must never resurrect' })).toThrow('primary rename EIO');
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.write-intent.json'))).toBe(true);
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.rejected-tmp.json'))).toBe(false);
+
+  faultState.openErrorFor = undefined;
+  const freshReader = new SqliteStore(memoryDir);
+  expect(freshReader.get('rejected_enospc')).toBeUndefined();
+  expect(freshReader.getActive()).toEqual([]);
+
+  freshReader.set({ id: 'valid_after_enospc', category: 'decision', content: 'persisted cleanly' });
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.write-intent.json'))).toBe(false);
+
+  const finalReader = new SqliteStore(memoryDir);
+  expect(finalReader.get('rejected_enospc')).toBeUndefined();
+  expect(finalReader.getActive().map((r) => r.id)).toEqual(['valid_after_enospc']);
+});
+
+it('aborts cleanly before writing .tmp when persisting write-intent.json fails with ENOSPC', () => {
+  const memoryDir = makeDir();
+  const writer = new SqliteStore(memoryDir);
+  faultState.openErrorFor = (p) =>
+    p.endsWith('memory_store.json.write-intent.json')
+      ? Object.assign(new Error('disk full on intent'), { code: 'ENOSPC', syscall: 'open' })
+      : undefined;
+
+  expect(() => writer.set({ id: 'blocked_intent', category: 'decision', content: 'never staged' })).toThrow('disk full on intent');
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.tmp'))).toBe(false);
+  expect(new SqliteStore(memoryDir).getActive()).toEqual([]);
 });
 
 it('uses bounded [20, 40, 80, 160] ms backoff and keeps temporary file contents intact across retries', () => {

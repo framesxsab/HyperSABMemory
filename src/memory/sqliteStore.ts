@@ -324,6 +324,7 @@ const MEMORY_STORE_ARTIFACT_FILENAMES = [
   'memory_store.json.bak',
   'memory_store.json.tmp',
   'memory_store.json.pending.json',
+  'memory_store.json.write-intent.json',
   'memory_store.json.rejected-tmp.json',
   'memory_store.json.tombstones.ndjson',
   'memory_store.json.lock'
@@ -382,6 +383,52 @@ export class SqliteStore {
 
   private get rejectedTmpPath(): string {
     return `${this.storagePath}.rejected-tmp.json`;
+  }
+
+  private get writeIntentPath(): string {
+    return `${this.storagePath}.write-intent.json`;
+  }
+
+  private writeDirectDurable(filePath: string, payload: string): void {
+    const buf = Buffer.from(payload, 'utf-8');
+    const fd = fs.openSync(filePath, 'w');
+    try {
+      writeBufferCompletely(fd, buf);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private persistWriteIntent(payload: string): void {
+    const intent = {
+      version: 1,
+      state: 'preparing' as const,
+      sha256: sha256Hex(Buffer.from(payload, 'utf-8')),
+      startedAt: new Date().toISOString()
+    };
+    // Write-ahead marker persisted BEFORE creating or renaming `.tmp`.
+    // Correctness never depends on writing another file after EIO/ENOSPC occurs.
+    this.writeDirectDurable(this.writeIntentPath, JSON.stringify(intent));
+  }
+
+  private clearWriteIntent(): void {
+    try {
+      if (fs.existsSync(this.writeIntentPath)) {
+        fs.rmSync(this.writeIntentPath, { force: true });
+      }
+    } catch {
+      // Primary is already committed; leftover intent marker still blocks stale `.tmp` adoption.
+    }
+  }
+
+  private hasWriteIntentMarker(): boolean {
+    try {
+      fs.lstatSync(this.writeIntentPath);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+    }
   }
 
   private readRejectedTmpHashes(): Set<string> {
@@ -547,8 +594,9 @@ export class SqliteStore {
 
     if (
       isTempCandidate &&
-      ((this.failedTemporaryContents !== undefined &&
-        rawBuf.toString('utf-8') === this.failedTemporaryContents) ||
+      (this.hasWriteIntentMarker() ||
+        (this.failedTemporaryContents !== undefined &&
+          rawBuf.toString('utf-8') === this.failedTemporaryContents) ||
         this.readRejectedTmpHashes().has(sha256Hex(rawBuf)))
     ) {
       return { status: 'ignored_failed_tmp' };
@@ -1508,12 +1556,18 @@ export class SqliteStore {
   }
 
   private writePrimaryPayload(payload: string): void {
+    // Step 1: persist write-ahead intent BEFORE writing or renaming `.tmp`.
+    // If this fails (e.g. ENOSPC), abort before touching `.tmp` so nothing can resurrect.
+    this.persistWriteIntent(payload);
     try {
       writeAtomicText(this.storagePath, payload);
       this.failedTemporaryContents = undefined;
+      this.clearWriteIntent();
       this.clearRejectedTmp();
       this.invalidateCache();
     } catch (err) {
+      // Keep `.write-intent.json` on disk so even if recording `.rejected-tmp.json`
+      // fails with ENOSPC, no fresh reader can ever adopt the uncommitted `.tmp` file.
       this.failedTemporaryContents = payload;
       this.recordRejectedTmp(payload, err);
       if (!requests.getStore()) console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
