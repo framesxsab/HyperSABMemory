@@ -125,18 +125,62 @@ describe('HyperSABMemory — Safe Rollback + History + Diff (P11)', () => {
     expect(runGit(dir, ['rev-list', '--count', 'HEAD']).trim()).toBe('2');
   });
 
-  it('still rolls back when the safety checkpoint itself fails', async () => {
+  it('refuses rollback when the safety checkpoint throws', async () => {
     const dir = initRepo();
     dirs.push(dir);
     commitFile(dir, 'a.txt', 'v1', 'first');
     const target = shortHead(dir);
     commitFile(dir, 'a.txt', 'v2', 'second');
+    const before = shortHead(dir);
 
     const engine = new AutoCommitEngine({ workspaceDir: dir });
     vi.spyOn(engine, 'createCheckpoint').mockRejectedValue(new Error('safety boom'));
 
-    expect(await engine.rollback(target)).toBe(true);
-    expect(shortHead(dir)).toBe(target);
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+    expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf-8')).toBe('v2');
+  });
+
+  it('refuses rollback when the safety checkpoint returns a non-throwing failure or invalid result', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'a.txt', 'v1', 'first');
+    const target = shortHead(dir);
+    commitFile(dir, 'a.txt', 'v2', 'second');
+    const before = shortHead(dir);
+
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    vi.spyOn(engine, 'createCheckpoint').mockResolvedValueOnce({ committed: false, status: 'failed' });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+
+    vi.spyOn(engine, 'createCheckpoint').mockResolvedValueOnce({ committed: true, status: 'committed' });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+
+    vi.spyOn(engine, 'createCheckpoint').mockResolvedValueOnce({ committed: false, status: 'operation-in-progress' });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+  });
+
+  it('refuses rollback during an active merge or cherry-pick', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'a.txt', 'v1', 'first');
+    const target = shortHead(dir);
+    commitFile(dir, 'a.txt', 'v2', 'second');
+    const before = shortHead(dir);
+
+    const gitDir = path.join(dir, '.git');
+    fs.writeFileSync(path.join(gitDir, 'CHERRY_PICK_HEAD'), target, 'utf-8');
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
+    fs.unlinkSync(path.join(gitDir, 'CHERRY_PICK_HEAD'));
+
+    fs.writeFileSync(path.join(gitDir, 'MERGE_HEAD'), target, 'utf-8');
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(before);
   });
 
   it('lists checkpoint history with hash, message and date', async () => {
