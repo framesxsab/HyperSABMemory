@@ -775,15 +775,18 @@ export class HyperSABMemoryMcpServer {
           }
           const action = (args?.action as string) || 'acquire';
           const sessionId = (args?.sessionId as string) || undefined;
+          const expectedGeneration = Number.isInteger(args?.generation) && (args?.generation as number) >= 1
+            ? (args?.generation as number)
+            : undefined;
           const ttlMs = Number.isFinite(args?.ttlMinutes) ? (args?.ttlMinutes as number) * 60_000 : undefined;
           const result = action === 'release'
-            ? this.swarm.releaseFile(sessionId, filePath)
+            ? this.swarm.releaseFile(sessionId, filePath, expectedGeneration)
             : this.swarm.claimFile(sessionId, filePath, ttlMs);
           return {
             content: [{
               type: 'text',
               text: result.ok
-                ? `Lock ${action === 'release' ? 'released' : 'acquired'} on ${filePath}`
+                ? `Lock ${action === 'release' ? 'released' : 'acquired'} on ${filePath}${result.lock?.generation ? ` (gen=${result.lock.generation})` : ''}`
                 : `Lock denied on ${filePath}: ${result.reason}${result.heldBy ? ` (held by ${result.heldBy})` : ''}`
             }]
           };

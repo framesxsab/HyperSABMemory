@@ -22,12 +22,14 @@ export interface SwarmFileLock {
   sessionId: string;
   acquiredAt: string;
   expiresAt: string;
+  generation?: number;
 }
 
 export interface SwarmState {
   broadcasts: SwarmBroadcast[];
   fileLocks: SwarmFileLock[];
   sessions: string[];
+  nextGeneration?: number;
 }
 
 export interface SwarmMeshOptions {
@@ -75,7 +77,7 @@ export class SwarmMeshEngine {
 
   private loadState(): SwarmState {
     if (!fs.existsSync(this.swarmStatePath)) {
-      return { broadcasts: [], fileLocks: [], sessions: [] };
+      return { broadcasts: [], fileLocks: [], sessions: [], nextGeneration: 1 };
     }
     const raw = fs.readFileSync(this.swarmStatePath, 'utf-8');
     let parsed: unknown;
@@ -87,12 +89,90 @@ export class SwarmMeshEngine {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error(`SWARM_STATE_CORRUPT: Invalid swarm state shape in ${this.swarmStatePath}`);
     }
-    const obj = parsed as Partial<SwarmState>;
-    return {
-      broadcasts: Array.isArray(obj.broadcasts) ? obj.broadcasts : [],
-      fileLocks: Array.isArray(obj.fileLocks) ? obj.fileLocks : [],
-      sessions: Array.isArray(obj.sessions) ? obj.sessions : []
-    };
+    const obj = parsed as Record<string, unknown>;
+    if (!Array.isArray(obj.broadcasts) || !Array.isArray(obj.fileLocks) || !Array.isArray(obj.sessions)) {
+      throw new Error(`SWARM_STATE_CORRUPT: broadcasts, fileLocks, and sessions must all be arrays in ${this.swarmStatePath}`);
+    }
+    const isValidDateString = (v: unknown): v is string =>
+      typeof v === 'string' && v.trim().length > 0 && Number.isFinite(Date.parse(v));
+
+    const broadcasts: SwarmBroadcast[] = [];
+    for (let i = 0; i < obj.broadcasts.length; i++) {
+      const b = obj.broadcasts[i];
+      if (!b || typeof b !== 'object' || Array.isArray(b)) {
+        throw new Error(`SWARM_STATE_CORRUPT: Invalid broadcast entry at index ${i}`);
+      }
+      const entry = b as Record<string, unknown>;
+      if (
+        typeof entry.id !== 'string' || !entry.id.trim() ||
+        typeof entry.sessionId !== 'string' || !entry.sessionId.trim() ||
+        typeof entry.message !== 'string' ||
+        !isValidDateString(entry.createdAt) ||
+        !isValidDateString(entry.expiresAt) ||
+        (entry.category !== undefined && typeof entry.category !== 'string')
+      ) {
+        throw new Error(`SWARM_STATE_CORRUPT: Malformed broadcast fields at index ${i}`);
+      }
+      broadcasts.push(entry as unknown as SwarmBroadcast);
+    }
+
+    const fileLocks: SwarmFileLock[] = [];
+    const seenLockPaths = new Set<string>();
+    let maxGen = 0;
+    for (let i = 0; i < obj.fileLocks.length; i++) {
+      const l = obj.fileLocks[i];
+      if (!l || typeof l !== 'object' || Array.isArray(l)) {
+        throw new Error(`SWARM_STATE_CORRUPT: Invalid fileLock entry at index ${i}`);
+      }
+      const entry = l as Record<string, unknown>;
+      if (
+        typeof entry.filePath !== 'string' || !entry.filePath.trim() ||
+        typeof entry.sessionId !== 'string' || !entry.sessionId.trim() ||
+        !isValidDateString(entry.acquiredAt) ||
+        !isValidDateString(entry.expiresAt)
+      ) {
+        throw new Error(`SWARM_STATE_CORRUPT: Malformed fileLock fields at index ${i}`);
+      }
+      if (
+        entry.generation !== undefined &&
+        (typeof entry.generation !== 'number' || !Number.isInteger(entry.generation) || entry.generation < 1)
+      ) {
+        throw new Error(`SWARM_STATE_CORRUPT: Invalid fileLock generation at index ${i}`);
+      }
+      const canonical = this.canonicalKey(entry.filePath);
+      if (seenLockPaths.has(canonical)) {
+        throw new Error(`SWARM_STATE_CORRUPT: Duplicate fileLock entry for ${canonical}`);
+      }
+      seenLockPaths.add(canonical);
+      const gen = typeof entry.generation === 'number' ? entry.generation : 1;
+      if (gen > maxGen) maxGen = gen;
+      fileLocks.push({
+        filePath: canonical,
+        sessionId: entry.sessionId,
+        acquiredAt: entry.acquiredAt,
+        expiresAt: entry.expiresAt,
+        generation: gen
+      });
+    }
+
+    const sessions: string[] = [];
+    for (let i = 0; i < obj.sessions.length; i++) {
+      const s = obj.sessions[i];
+      if (typeof s !== 'string' || !s.trim()) {
+        throw new Error(`SWARM_STATE_CORRUPT: Invalid session entry at index ${i}`);
+      }
+      sessions.push(s);
+    }
+
+    let nextGeneration = maxGen + 1;
+    if (obj.nextGeneration !== undefined) {
+      if (typeof obj.nextGeneration !== 'number' || !Number.isInteger(obj.nextGeneration) || obj.nextGeneration < 1) {
+        throw new Error(`SWARM_STATE_CORRUPT: Invalid nextGeneration in ${this.swarmStatePath}`);
+      }
+      if (obj.nextGeneration > nextGeneration) nextGeneration = obj.nextGeneration;
+    }
+
+    return { broadcasts, fileLocks, sessions, nextGeneration };
   }
 
   private get lockPath(): string {
@@ -171,6 +251,12 @@ export class SwarmMeshEngine {
     });
   }
 
+  private allocateGeneration(): number {
+    const gen = this.state.nextGeneration && this.state.nextGeneration >= 1 ? this.state.nextGeneration : 1;
+    this.state.nextGeneration = gen + 1;
+    return gen;
+  }
+
   public claimFile(sessionId: string | undefined, filePath: string, ttlMs?: number): ClaimResult {
     return this.mutate(() => {
       this.pruneExpired();
@@ -185,6 +271,9 @@ export class SwarmMeshEngine {
         if (existing.sessionId === id) {
           existing.acquiredAt = new Date(nowMs).toISOString();
           existing.expiresAt = expiresAt;
+          if (!existing.generation || existing.generation < 1) {
+            existing.generation = this.allocateGeneration();
+          }
           this.saveState();
           return { ok: true, lock: existing };
         }
@@ -199,7 +288,8 @@ export class SwarmMeshEngine {
         filePath: normalized,
         sessionId: id,
         acquiredAt: new Date(nowMs).toISOString(),
-        expiresAt
+        expiresAt,
+        generation: this.allocateGeneration()
       };
       this.state.fileLocks.push(lock);
       this.saveState();
@@ -207,7 +297,7 @@ export class SwarmMeshEngine {
     });
   }
 
-  public releaseFile(sessionId: string | undefined, filePath: string): ClaimResult {
+  public releaseFile(sessionId: string | undefined, filePath: string, expectedGeneration?: number): ClaimResult {
     return this.mutate(() => {
       this.pruneExpired();
       const id = this.getOrCreateSessionId(sessionId);
@@ -220,7 +310,11 @@ export class SwarmMeshEngine {
       }
       if (existing.sessionId !== id) {
         this.saveState();
-        return { ok: false, heldBy: existing.sessionId, reason: 'not-owner' };
+        return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'not-owner' };
+      }
+      if (expectedGeneration !== undefined && existing.generation !== expectedGeneration) {
+        this.saveState();
+        return { ok: false, lock: existing, heldBy: existing.sessionId, reason: 'stale-generation' };
       }
       this.state.fileLocks = this.state.fileLocks.filter((l) => l.filePath !== normalized);
       this.saveState();
