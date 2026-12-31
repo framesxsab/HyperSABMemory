@@ -56,31 +56,43 @@ export class SwarmMeshEngine {
   private broadcastTtlMs: number;
   private lockTtlMs: number;
   private now: () => Date;
+  private defaultSessionId: string;
 
   constructor(workspaceDir: string, options: SwarmMeshOptions = {}) {
     this.swarmStatePath = path.join(workspaceDir, '.hypersabmemory', 'swarm_state.json');
     this.broadcastTtlMs = options.broadcastTtlMs ?? DEFAULT_BROADCAST_TTL_MS;
     this.lockTtlMs = options.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
     this.now = options.now ?? (() => new Date());
+    this.defaultSessionId = randomId('swarm');
     fs.mkdirSync(path.dirname(this.swarmStatePath), { recursive: true });
-    this.state = this.loadState();
+    try {
+      this.state = this.loadState();
+    } catch {
+      // Defer corrupt-state errors to explicit swarm operations so server startup is not blocked.
+      this.state = { broadcasts: [], fileLocks: [], sessions: [] };
+    }
   }
 
   private loadState(): SwarmState {
-    try {
-      if (fs.existsSync(this.swarmStatePath)) {
-        const raw = fs.readFileSync(this.swarmStatePath, 'utf-8');
-        const parsed = JSON.parse(raw) as Partial<SwarmState>;
-        return {
-          broadcasts: Array.isArray(parsed.broadcasts) ? parsed.broadcasts : [],
-          fileLocks: Array.isArray(parsed.fileLocks) ? parsed.fileLocks : [],
-          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : []
-        };
-      }
-    } catch {
-      // Fallback on clean state on parse error
+    if (!fs.existsSync(this.swarmStatePath)) {
+      return { broadcasts: [], fileLocks: [], sessions: [] };
     }
-    return { broadcasts: [], fileLocks: [], sessions: [] };
+    const raw = fs.readFileSync(this.swarmStatePath, 'utf-8');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`SWARM_STATE_CORRUPT: Failed to parse ${this.swarmStatePath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`SWARM_STATE_CORRUPT: Invalid swarm state shape in ${this.swarmStatePath}`);
+    }
+    const obj = parsed as Partial<SwarmState>;
+    return {
+      broadcasts: Array.isArray(obj.broadcasts) ? obj.broadcasts : [],
+      fileLocks: Array.isArray(obj.fileLocks) ? obj.fileLocks : [],
+      sessions: Array.isArray(obj.sessions) ? obj.sessions : []
+    };
   }
 
   private get lockPath(): string {
@@ -100,12 +112,8 @@ export class SwarmMeshEngine {
   }
 
   private saveState(): void {
-    try {
-      const payload = JSON.stringify(this.state, null, 2);
-      writeAtomicText(this.swarmStatePath, payload);
-    } catch (err) {
-      console.error('[HyperSABMemory :: SwarmMesh] Failed to write swarm state:', err);
-    }
+    const payload = JSON.stringify(this.state, null, 2);
+    writeAtomicText(this.swarmStatePath, payload);
   }
 
   private pruneExpired(): void {
@@ -129,7 +137,7 @@ export class SwarmMeshEngine {
   }
 
   public getOrCreateSessionId(sessionId?: string): string {
-    return sessionId?.trim() || randomId('swarm');
+    return sessionId?.trim() || this.defaultSessionId;
   }
 
   public broadcast(sessionId: string | undefined, message: string, category?: string): SwarmBroadcast {

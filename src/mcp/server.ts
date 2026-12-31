@@ -743,7 +743,8 @@ export class HyperSABMemoryMcpServer {
           if (!message.trim()) {
             return { content: [{ type: 'text', text: 'Error: message is required' }], isError: true };
           }
-          const broadcast = this.swarm.broadcast(undefined, message, (args?.category as string) || undefined);
+          const sessionId = (args?.sessionId as string) || undefined;
+          const broadcast = this.swarm.broadcast(sessionId, message, (args?.category as string) || undefined);
           return {
             content: [{
               type: 'text',
@@ -758,10 +759,11 @@ export class HyperSABMemoryMcpServer {
             return { content: [{ type: 'text', text: 'Error: filePath is required' }], isError: true };
           }
           const action = (args?.action as string) || 'acquire';
+          const sessionId = (args?.sessionId as string) || undefined;
           const ttlMs = Number.isFinite(args?.ttlMinutes) ? (args?.ttlMinutes as number) * 60_000 : undefined;
           const result = action === 'release'
-            ? this.swarm.releaseFile(undefined, filePath)
-            : this.swarm.claimFile(undefined, filePath, ttlMs);
+            ? this.swarm.releaseFile(sessionId, filePath)
+            : this.swarm.claimFile(sessionId, filePath, ttlMs);
           return {
             content: [{
               type: 'text',
