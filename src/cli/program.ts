@@ -354,7 +354,7 @@ program
 // Command: rollback
 program
   .command('rollback')
-  .description('Rollback workspace to a previous checkpoint commit (creates a safety checkpoint first)')
+  .description('Reset to a commit after safety checks. Dirty work requires a verified checkpoint. Stop other editors first.')
   .argument('<hash>', 'Commit hash to revert to')
   .option('--yes', 'Skip interactive confirmation', false)
   .action(async (hash, options) => {
@@ -391,7 +391,7 @@ program
     if (success) {
       console.log(picocolors.green(`✔ Rolled back to checkpoint ${hash}`));
     } else {
-      console.log(picocolors.red(`✖ Failed to rollback to checkpoint ${hash}`));
+      console.log(picocolors.red(`✖ Rollback failed. Check Git status, ignored path collisions and safety refs before retrying target ${hash}`));
       process.exitCode = 1;
     }
   });
@@ -518,7 +518,7 @@ program
 // Command: mcp
 program
   .command('mcp')
-  .description('Launch Model Context Protocol (MCP) stdio server for AI agents')
+  .description('Launch MCP stdio. In full mode, supply the original sessionId and generation to renew a swarm file lock.')
   .option('--mcp-profile <profile>', 'Tool profile: full (18 tools, default) or relay (4 surgical tools, <750 est. tokens)', 'full')
   .action(async (options) => {
     const profile = parseMcpProfile(options.mcpProfile, 'full');

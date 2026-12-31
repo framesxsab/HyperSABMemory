@@ -1,5 +1,21 @@
 # HyperSABMemory Daily Engineering Workflows
 
+## Cooperative file claims (unreleased)
+
+Use the full MCP profile. File claims coordinate participating clients only. Task leases use the separate `hypersabmemory_task_claim` tool.
+
+1. For a fresh claim call `hypersabmemory_claim_task` with `{"filePath":"src/demo.ts","action":"acquire"}`. The default lifetime is ten minutes. Save the returned `structuredContent.sessionId` and `generation`.
+2. To renew, send the same arguments with the original session and generation, for example `{"filePath":"src/demo.ts","sessionId":"alice","generation":1,"action":"acquire"}` for an explicit session named alice. Use `"action":"release"` to release.
+3. On denial stop editing and inspect `hypersabmemory_sync_swarm`. Never retry a failed renewal without its generation. After release or expiry, acquire afresh only if you still intend to take ownership. Keep session IDs unique to each participant.
+4. If state is unreadable, stop participating clients, preserve the state file, inspect it and reconcile ownership before resuming. Never replace it with empty state while clients are active.
+
+For compatibility an uninterrupted owner may omit the generation, but only explicit generations distinguish delayed requests after reacquisition. A restarted owner must supply both original values for an existing lock. Use compatible versions across all writers.
+
+### Rollback recovery (unreleased)
+
+Stop other editors and back up work first. Inspect `git status`, the target diff and ignored paths. Resolve Git operations separately. After a refusal, inspect HEAD and the index before retrying because a safety commit may already exist. Inspect `git show refs/hypersabmemory/last-pre-rollback` for a saved dirty workspace and `git show refs/hypersabmemory/last-pre-rollback-index` for a separately saved mixed index. Confirm the refs belong to this attempt before recovering files in a disposable copy. They can refer to an earlier rollback and can be replaced by later operations.
+
+
 ## Context inspector & evidence transparency (`v1.10.0-preview.2` preview)
 
 Use `explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for `task_grounded_query`. Clear it on other routes to avoid `TASK_SCOPE_UNSUPPORTED`.

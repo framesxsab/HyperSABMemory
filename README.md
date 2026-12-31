@@ -34,7 +34,7 @@ This is not a general-purpose note app or a vector memory wrapper. It targets co
 
 - **Fail-closed task persistence:** Durable `synchronous = FULL` journal (`tasks-journal.sqlite`) + `BEGIN IMMEDIATE` coordinator lock before atomic `tasks.json` replacement; divergence surfaces `TASK_COMMIT_UNCERTAIN` rather than silently overwriting.
 - **No silent overwrites or secret leaks:** `recover --write` uses exclusive file creation (`flag: 'wx'`). Recovery, handoff, and dashboard APIs redact common secrets/keys/JWTs/credential URLs (private lease tokens stay outside the repo in OS user-private state `0o700`/`0o600`).
-- **Strict supersession & forgetting:** `remember()` auto-supersedes only exact normalized content + metadata duplicates (no fuzzy prefix heuristic). Forgotten/superseded facts stay excluded from active context and handoffs (`0` leaks enforced on every release).
+- **Strict supersession & forgetting:** `remember()` auto-supersedes only matching content (case and internal whitespace preserved in this candidate) and equivalent metadata (no fuzzy prefix heuristic). Forgotten/superseded facts stay excluded from active context and handoffs (`0` leaks enforced on every release).
 - **Non-semantic honesty:** A matching file `SHA-256` proves byte identity only, never that an engineering decision is still correct or that tests pass. Static test links always report `execution: "unverified"`.
 - **No hidden background behavior:** Periodic Git auto-commits are **off by default**. Standalone `hypersabmemory dashboard` does **not** start watchers. `setup` skips tracked instruction files by default and preserves sibling MCP servers.
 
@@ -68,7 +68,7 @@ Synthetic unit/baseline tests measure harness reliability — not real agent pro
 | --- | --- |
 | **Runtime** | Node.js `>= 20` (CI tested on `20`, `22`, `24`), Git, npm (`better-sqlite3@12.9.0` prebuild or native toolchain for task coordination) |
 | **Operating systems** | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) |
-| **MCP profiles** | `full` (`18` default tools; `19` with opt-in `HYPERSABMEMORY_INSPECT=1` on preview) · `relay` (`4` tools, `678` est. schema tokens, `-79.4%` vs `full`) |
+| **MCP profiles** | `full` (`18` default tools; `19` with opt-in `HYPERSABMEMORY_INSPECT=1` on preview) · `relay` (`4` tools, under 750 estimated schema tokens) |
 | **MCP clients** | Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Codex CLI (`codex mcp add`), or any stdio MCP client (`npx hypersabmemory mcp`) |
 | **Storage & uninstall** | Local `.hypersabmemory/` (excluded via `.git/info/exclude`); `npx hypersabmemory remove` removes managed integrations and keeps stored data unless `--purge-data` is passed |
 
@@ -85,6 +85,8 @@ npx hypersabmemory dashboard  # dashboard only, no watcher
 Open [the local dashboard](http://127.0.0.1:4321) and stop it with Ctrl+C. Use **Overview** for the active task and budget meter, **Tasks** for owners/checkpoints/drift, and **Continuity** for task-scoped recovery commands.
 
 > **Warning — History → Roll back… is destructive.** Confirming a rollback resets the current Git branch to the selected commit, discards uncommitted tracked changes and removes later commits from that branch. Inspect the diff and back up your work first.
+
+**Unreleased reliability changes.** Dirty rollback requires a verified safety checkpoint. Inspect ignored path collisions and stop external writers first. For cooperative file locks, retain the original session ID and generation. A renewal cannot recreate a released or expired lock. See [claim and rollback recovery](docs/WORKFLOWS.md#cooperative-file-claims-unreleased).
 
 ### Connect your editor
 
