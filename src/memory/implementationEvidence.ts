@@ -85,6 +85,53 @@ function getUnboundAst(sourcePath: string, content: string, sha256: string, diag
   return ast;
 }
 
+/**
+ * Returns the 0-based line index of a top-level or namespaced declaration matching
+ * `symbol` exactly in a JS/TS/JSX/TSX source file using the TypeScript AST.
+ * Returns -1 when no declaration matches.
+ */
+export function findDeclarationLineIndex(sourcePath: string, content: string, sha256: string, symbol: string): number {
+  if (!symbol || !/\.[cm]?[jt]sx?$/i.test(sourcePath)) return -1;
+  const sourceFile = getUnboundAst(sourcePath, content, sha256);
+  let foundLine = -1;
+  const checkStatements = (statements: ts.NodeArray<ts.Statement>): void => {
+    for (const node of statements) {
+      if (foundLine >= 0) return;
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isClassDeclaration(node) ||
+          ts.isInterfaceDeclaration(node) ||
+          ts.isTypeAliasDeclaration(node) ||
+          ts.isEnumDeclaration(node)) &&
+        node.name &&
+        node.name.text === symbol
+      ) {
+        foundLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
+        return;
+      }
+      if (ts.isVariableStatement(node)) {
+        for (const decl of node.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === symbol) {
+            foundLine = sourceFile.getLineAndCharacterOfPosition(decl.getStart(sourceFile)).line;
+            return;
+          }
+        }
+      }
+      if (ts.isModuleDeclaration(node)) {
+        if (ts.isIdentifier(node.name) && node.name.text === symbol) {
+          foundLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
+          return;
+        }
+        if (node.body && ts.isModuleBlock(node.body)) {
+          checkStatements(node.body.statements);
+        }
+      }
+    }
+  };
+  checkStatements(sourceFile.statements);
+  return foundLine;
+}
+
 function cloneEvidence(result: ImplementationEvidenceResult): ImplementationEvidenceResult {
   return {
     code: result.code.map(item => ({

@@ -4,7 +4,7 @@ import { sanitizeWorkspaceMarkdownSource } from './temporalMemory.js';
 import { HybridSearchEngine, queryIdentifiers, tokenizeSearchQuery, tokenizeSearchText, type ScoredMemoryRecord } from './hybridSearch.js';
 import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
-import { collectImplementationEvidence, wantsImplementationEvidence } from './implementationEvidence.js';
+import { collectImplementationEvidence, findDeclarationLineIndex, wantsImplementationEvidence } from './implementationEvidence.js';
 import { verifyJsonScalarClaim, verifyQuotedTextClaim, verifyRecordedClaims, type AtomicEvidenceClaim, type ClaimSourceSnapshot, type EvidenceRelationship } from './claimVerification.js';
 
 export interface GroundedTiming { candidateMs: number; rankingMs: number; indexingMs?: number; pathMs: number; readMs: number; hashMs: number; excerptMs: number; decisionMs: number }
@@ -378,8 +378,9 @@ export function searchGrounded(
       }
       const { support, matchedTerms } = lexicalMatchMetrics(query, sourceTokens, termEvidence);
       const sourceLines = text.split(/\r?\n/);
-      const codeLines = symbol && declarationPattern && /\.[cm]?[jt]sx?$/i.test(filename) ? stripStringsAndComments(text).split(/\r?\n/) : [];
-      const declarationIndex = codeLines.findIndex(line => declarationPattern?.test(line));
+      const declarationIndex = symbol && /\.[cm]?[jt]sx?$/i.test(filename)
+        ? findDeclarationLineIndex(filename, text, source.currentSha256 ?? '', symbol)
+        : -1;
       if (symbol && declarationIndex >= 0) {
         potentialEvidence.push({ record, source, lexicalSupport: 1, content: sourceLines[declarationIndex]?.trim() });
         const claim = `Identifier ${symbol} is defined in ${filename}.`;
