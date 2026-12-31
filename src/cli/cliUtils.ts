@@ -27,18 +27,86 @@ export function readStoreRecords(workspaceDir: string): MemoryRecord[] {
   return new TemporalMemoryEngine(workspaceDir).getAll();
 }
 
+export type TaskLedgerHealthState =
+  | 'EMPTY'
+  | 'HEALTHY'
+  | 'RECOVERABLE'
+  | 'DEGRADED'
+  | 'CORRUPT'
+  | 'UNCERTAIN';
+
+export interface TaskLedgerStateResult {
+  state: TaskLedgerHealthState;
+  tasks: TaskRecord[];
+  warning?: string;
+}
+
+const TASK_STATE_FILES = [
+  'tasks.json',
+  'tasks.json.bak',
+  'tasks-coordinator.sqlite',
+  'tasks-journal.sqlite'
+] as const;
+
+/**
+ * Authoritative read-only inspection of the task ledger state.
+ * Distinguishes EMPTY, HEALTHY, RECOVERABLE, CORRUPT, and UNCERTAIN without
+ * silently presenting unreadable/corrupt state or missing-primary-with-backup as empty.
+ */
+export function readTaskLedgerState(workspaceDir: string): TaskLedgerStateResult {
+  const stateDir = path.join(workspaceDir, '.hypersabmemory');
+  const tasksPath = path.join(stateDir, 'tasks.json');
+  const bakPath = path.join(stateDir, 'tasks.json.bak');
+  const coordPath = path.join(stateDir, 'tasks-coordinator.sqlite');
+  const journalPath = path.join(stateDir, 'tasks-journal.sqlite');
+
+  const hasPrimary = fs.existsSync(tasksPath);
+  const hasBackup = fs.existsSync(bakPath);
+  const hasOtherArtifacts = TASK_STATE_FILES.slice(1).some((name) => fs.existsSync(path.join(stateDir, name)));
+
+  if (!hasPrimary) {
+    if (hasBackup) {
+      return {
+        state: 'RECOVERABLE',
+        tasks: [],
+        warning: 'Primary task ledger (.hypersabmemory/tasks.json) is missing, but backup (.hypersabmemory/tasks.json.bak) exists. Restore or inspect before treating workspace as empty.'
+      };
+    }
+    if (hasOtherArtifacts) {
+      return {
+        state: 'UNCERTAIN',
+        tasks: [],
+        warning: `Primary task ledger (.hypersabmemory/tasks.json) is missing while coordination/journal artifacts exist (${[fs.existsSync(coordPath) ? 'tasks-coordinator.sqlite' : '', fs.existsSync(journalPath) ? 'tasks-journal.sqlite' : ''].filter(Boolean).join(', ')}).`
+      };
+    }
+    return { state: 'EMPTY', tasks: [] };
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(tasksPath, 'utf-8')) as { tasks?: unknown };
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tasks)) {
+      return {
+        state: 'CORRUPT',
+        tasks: [],
+        warning: 'Task ledger (.hypersabmemory/tasks.json) has an invalid structure (expected a tasks array).'
+      };
+    }
+    const active = (parsed.tasks as TaskRecord[]).filter((task) => task && task.state !== 'reported_complete');
+    return { state: 'HEALTHY', tasks: active };
+  } catch (err) {
+    return {
+      state: 'CORRUPT',
+      tasks: [],
+      warning: `Task ledger (.hypersabmemory/tasks.json) is unreadable or corrupt: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
 /**
  * Read-only peek at active tasks in .hypersabmemory/tasks.json.
  * Returns [] when absent or unreadable; never creates files or locks.
+ * Prefer readTaskLedgerState() for callers that must distinguish empty from corrupt/recoverable.
  */
 export function readActiveTasks(workspaceDir: string): TaskRecord[] {
-  const tasksPath = path.join(workspaceDir, '.hypersabmemory', 'tasks.json');
-  if (!fs.existsSync(tasksPath)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(tasksPath, 'utf-8')) as { tasks?: unknown };
-    if (!parsed || !Array.isArray(parsed.tasks)) return [];
-    return (parsed.tasks as TaskRecord[]).filter((task) => task && task.state !== 'reported_complete');
-  } catch {
-    return [];
-  }
+  return readTaskLedgerState(workspaceDir).tasks;
 }

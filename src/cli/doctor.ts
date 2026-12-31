@@ -238,14 +238,35 @@ export function verifyMcpLaunch(cwd: string, timeoutMs: number = 5000): Promise<
       buffer += chunk.toString('utf-8');
       for (const line of buffer.split('\n')) {
         try {
-          const message = JSON.parse(line) as { id?: unknown; result?: { tools?: unknown[] } };
+          const message = JSON.parse(line) as {
+            id?: unknown;
+            error?: { code?: unknown; message?: string };
+            result?: { tools?: unknown[] };
+          };
           if (message.id !== 2) continue;
-          const toolCount = Array.isArray(message.result?.tools) ? message.result.tools.length : 0;
+          if (message.error) {
+            finish({
+              name: 'mcp-launch',
+              ok: false,
+              detail: `${launch.command} ${launch.args.join(' ')} returned MCP error on tools/list: ${message.error.message ?? JSON.stringify(message.error)}`
+            });
+            return;
+          }
+          if (!Array.isArray(message.result?.tools) || message.result.tools.length === 0) {
+            finish({
+              name: 'mcp-launch',
+              ok: false,
+              detail: `${launch.command} ${launch.args.join(' ')} returned no tools on tools/list`
+            });
+            return;
+          }
+          const toolCount = message.result.tools.length;
           finish({
             name: 'mcp-launch',
             ok: true,
             detail: `${launch.command} ${launch.args.join(' ')} replied with ${toolCount} tool(s)`
           });
+          return;
         } catch {
           // partial or non-JSON line
         }

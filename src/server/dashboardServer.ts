@@ -580,7 +580,18 @@ export class DashboardServer {
             const parsed = JSON.parse(body || '{}') as { hash?: string };
             const ok = parsed.hash ? await this.autoCommit.rollback(parsed.hash) : false;
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok }));
+            res.end(
+              JSON.stringify(
+                ok
+                  ? { ok: true }
+                  : {
+                      ok: false,
+                      error: parsed.hash
+                        ? 'Rollback rejected or failed. Ensure the target commit exists, no merge/rebase/cherry-pick/revert is active, and the pre-rollback safety checkpoint can succeed.'
+                        : 'Missing rollback target hash.'
+                    }
+              )
+            );
           } catch {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'Invalid request body' }));
