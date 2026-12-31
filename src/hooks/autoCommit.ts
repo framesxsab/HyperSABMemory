@@ -314,18 +314,70 @@ export class AutoCommitEngine {
         return false;
       }
 
-      // Guard against overwriting ignored files that exist in the target commit tree.
-      const [{ stdout: ignoredOut }, { stdout: targetTreeOut }] = await Promise.all([
-        execFileAsync('git', ['ls-files', '--others', '--ignored', '--exclude-standard'], { cwd: this.workspaceDir }),
-        execFileAsync('git', ['ls-tree', '-r', '--name-only', hash], { cwd: this.workspaceDir })
+      // Comprehensive NUL-delimited collision detection against ignored files/dirs/symlinks:
+      // covers exact paths, target-file vs ignored-directory descendant (e.g. `cache` vs `cache/local.txt`),
+      // target-descendant vs ignored-file/symlink (e.g. `cache/a.txt` vs `cache`), unusual filenames,
+      // and platform-appropriate case folding. Runs BEFORE creating any checkpoint or modifying refs/index.
+      const [{ stdout: ignoredFilesOut }, { stdout: ignoredDirsOut }, { stdout: targetTreeOut }] = await Promise.all([
+        execFileAsync('git', ['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        }),
+        execFileAsync('git', ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        }),
+        execFileAsync('git', ['ls-tree', '-z', '-r', '--name-only', hash], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        })
       ]);
-      const targetFiles = new Set(targetTreeOut.split(/\r?\n/).filter(Boolean));
-      const ignoredCollisions = ignoredOut
-        .split(/\r?\n/)
-        .filter((f) => Boolean(f) && targetFiles.has(f));
+      const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+      const normGitPath = (raw: string): string => {
+        const cleaned = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        return foldCase ? cleaned.toLowerCase() : cleaned;
+      };
+      const addAncestors = (p: string, out: Set<string>): void => {
+        let idx = p.indexOf('/');
+        while (idx > 0) {
+          out.add(p.slice(0, idx));
+          idx = p.indexOf('/', idx + 1);
+        }
+      };
+
+      const targetFiles = new Set<string>();
+      const targetAncestors = new Set<string>();
+      for (const raw of targetTreeOut.split('\0')) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (!p) continue;
+        targetFiles.add(p);
+        addAncestors(p, targetAncestors);
+      }
+
+      const ignoredCollisions: string[] = [];
+      const seenIgnored = new Set<string>();
+      const ignoredAncestors = new Set<string>();
+      for (const raw of [...ignoredFilesOut.split('\0'), ...ignoredDirsOut.split('\0')]) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (!p || seenIgnored.has(p)) continue;
+        seenIgnored.add(p);
+        addAncestors(p, ignoredAncestors);
+        if (targetFiles.has(p) || targetAncestors.has(p)) {
+          ignoredCollisions.push(raw.replace(/\/+$/, ''));
+        }
+      }
+      for (const raw of targetTreeOut.split('\0')) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (p && ignoredAncestors.has(p)) {
+          ignoredCollisions.push(raw);
+        }
+      }
       if (ignoredCollisions.length > 0) {
         console.error(
-          `[HyperSABMemory :: AutoCommit] Rejected rollback: ignored file(s) would be overwritten by ${hash}: ${ignoredCollisions.slice(0, 5).join(', ')}`
+          `[HyperSABMemory :: AutoCommit] Rejected rollback: ignored path collision(s) with ${hash}: ${ignoredCollisions.slice(0, 5).join(', ')}`
         );
         return false;
       }

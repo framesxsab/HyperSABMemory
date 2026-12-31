@@ -242,6 +242,64 @@ describe('HyperSABMemory — Safe Rollback + History + Diff (P11)', () => {
     expect(shortHead(dir)).toBe(before);
   });
 
+  it('refuses rollback on file-vs-directory ignored path collisions (exact Codex repro)', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'cache', 'tracked-file-content', 'add cache file');
+    const target = shortHead(dir);
+
+    runGit(dir, ['rm', 'cache']);
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'cache/\n', 'utf-8');
+    runGit(dir, ['add', '.gitignore']);
+    runGit(dir, ['commit', '-m', 'remove cache file and ignore cache dir']);
+    fs.mkdirSync(path.join(dir, 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'cache', 'local.txt'), 'valuable local data', 'utf-8');
+    const headBefore = shortHead(dir);
+
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(headBefore);
+    expect(fs.readFileSync(path.join(dir, 'cache', 'local.txt'), 'utf-8')).toBe('valuable local data');
+    expect(runGit(dir, ['diff', '--cached', '--name-only']).trim()).toBe('');
+
+    // Reverse direction: target has cache/inside.txt, current has ignored file `cache`.
+    const dir2 = initRepo();
+    dirs.push(dir2);
+    fs.mkdirSync(path.join(dir2, 'cache'), { recursive: true });
+    commitFile(dir2, 'cache/inside.txt', 'tracked-inside', 'add nested file');
+    const target2 = shortHead(dir2);
+    runGit(dir2, ['rm', '-r', 'cache']);
+    fs.writeFileSync(path.join(dir2, '.gitignore'), 'cache\n', 'utf-8');
+    runGit(dir2, ['add', '.gitignore']);
+    runGit(dir2, ['commit', '-m', 'ignore cache file']);
+    fs.writeFileSync(path.join(dir2, 'cache'), 'precious-ignored-file', 'utf-8');
+    const headBefore2 = shortHead(dir2);
+
+    const engine2 = new AutoCommitEngine({ workspaceDir: dir2 });
+    expect(await engine2.rollback(target2)).toBe(false);
+    expect(shortHead(dir2)).toBe(headBefore2);
+    expect(fs.readFileSync(path.join(dir2, 'cache'), 'utf-8')).toBe('precious-ignored-file');
+  }, 30_000);
+
+  it('refuses rollback on unusual filenames (spaces and unicode) colliding with ignored files', async () => {
+    const dir = initRepo();
+    dirs.push(dir);
+    commitFile(dir, 'notes & café.txt', 'tracked', 'add unicode space file');
+    const target = shortHead(dir);
+
+    runGit(dir, ['rm', 'notes & café.txt']);
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'notes & café.txt\n', 'utf-8');
+    runGit(dir, ['add', '.gitignore']);
+    runGit(dir, ['commit', '-m', 'ignore unicode file']);
+    fs.writeFileSync(path.join(dir, 'notes & café.txt'), 'local unicode data', 'utf-8');
+    const headBefore = shortHead(dir);
+
+    const engine = new AutoCommitEngine({ workspaceDir: dir });
+    expect(await engine.rollback(target)).toBe(false);
+    expect(shortHead(dir)).toBe(headBefore);
+    expect(fs.readFileSync(path.join(dir, 'notes & café.txt'), 'utf-8')).toBe('local unicode data');
+  }, 30_000);
+
   it('lists checkpoint history with hash, message and date', async () => {
     const dir = initRepo();
     dirs.push(dir);
