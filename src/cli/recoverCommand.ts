@@ -538,7 +538,7 @@ function formatTextReport(
   return TokenCompressor.compressStructuredSections(sections, budget, { separator: '\n' });
 }
 
-function writeContainedHandoff(workspaceDir: string, writePath: string, content: string, force = false): string {
+function prevalidateHandoffPath(workspaceDir: string, writePath: string, force = false): string {
   const check = checkContainedWorkspacePath(workspaceDir, writePath, 'file');
   if (!check.ok) {
     throw new TaskWorkflowError(
@@ -562,14 +562,19 @@ function writeContainedHandoff(workspaceDir: string, writePath: string, content:
       );
     }
   }
-  fs.mkdirSync(path.dirname(check.absPath), { recursive: true });
+  return check.absPath;
+}
+
+function writeContainedHandoff(workspaceDir: string, writePath: string, content: string, force = false): string {
+  const absPath = prevalidateHandoffPath(workspaceDir, writePath, force);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
   const payload = content.endsWith('\n') ? content : `${content}\n`;
   if (force) {
-    writeAtomicText(check.absPath, payload);
+    writeAtomicText(absPath, payload);
   } else {
     // Exclusive atomic create prevents silent overwrite even under concurrent invocations.
     try {
-      fs.writeFileSync(check.absPath, payload, { encoding: 'utf8', flag: 'wx' });
+      fs.writeFileSync(absPath, payload, { encoding: 'utf8', flag: 'wx' });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
         throw new TaskWorkflowError(
@@ -581,7 +586,7 @@ function writeContainedHandoff(workspaceDir: string, writePath: string, content:
       throw err;
     }
   }
-  return path.relative(workspaceDir, check.absPath).replace(/\\/g, '/');
+  return path.relative(workspaceDir, absPath).replace(/\\/g, '/');
 }
 
 function buildValidJsonOutput(
@@ -613,6 +618,12 @@ function buildValidJsonOutput(
       nextAction: report.observed.nextActions[0] ?? null,
       warnings: report.warnings,
       staleSources: report.staleSources
+    }),
+    JSON.stringify({
+      ok: true,
+      ...(safeClaimed ? { claimedTask: safeClaimed } : {}),
+      status: report.recoveryStatus,
+      taskId: report.activeTaskShortId ?? null
     }),
     JSON.stringify({ ok: true, status: report.recoveryStatus, taskId: report.activeTaskShortId ?? null }),
     JSON.stringify({ ok: true, status: report.recoveryStatus })
@@ -648,6 +659,22 @@ export function runRecover(workspaceDir: string, options: RecoverOptions = {}): 
       `Task "${redactSessionText(options.taskId ?? '', 64)}" was not found.`,
       { selector: options.taskId }
     );
+  }
+
+  // Prevalidate predictable output failures BEFORE acquiring/claiming any lease.
+  if (options.writePath) {
+    prevalidateHandoffPath(workspaceDir, options.writePath, options.force === true);
+  }
+  if (format === 'json' && options.budget !== undefined) {
+    const minCandidate = JSON.stringify({ ok: true, status: initial.recoveryStatus });
+    const minRequiredTokens = TokenCompressor.estimateTokens(minCandidate);
+    if (budget < minRequiredTokens) {
+      throw new TaskWorkflowError(
+        'BUDGET_TOO_SMALL',
+        `Budget ${budget} token(s) is too small to emit valid JSON recovery output (minimum ${minRequiredTokens} tokens required). Increase --budget or omit it.`,
+        { budget, minRequiredTokens }
+      );
+    }
   }
 
   let claimedTask: RecoverResult['claimedTask'];

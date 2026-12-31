@@ -388,16 +388,33 @@ export function startTask(workspaceDir: string, input: StartTaskInput): StartTas
       task = created.task;
       issuedSessionId = created.leaseSession.sessionId;
       issuedLeaseToken = created.leaseSession.leaseToken;
-      saveSessionCredential(workspaceDir, {
-        sessionId: issuedSessionId,
-        agentId,
-        taskId: task.id,
-        leaseToken: issuedLeaseToken,
-        leaseGeneration: created.leaseSession.leaseGeneration,
-        revision: created.leaseSession.revision,
-        acquiredAt: task.updatedAt,
-        updatedAt: task.updatedAt
-      });
+      try {
+        saveSessionCredential(workspaceDir, {
+          sessionId: issuedSessionId,
+          agentId,
+          taskId: task.id,
+          leaseToken: issuedLeaseToken,
+          leaseGeneration: created.leaseSession.leaseGeneration,
+          revision: created.leaseSession.revision,
+          acquiredAt: task.updatedAt,
+          updatedAt: task.updatedAt
+        });
+      } catch (credErr) {
+        const shortId = task.id.slice(0, 12);
+        throw new TaskWorkflowError(
+          'CREDENTIAL_PERSISTENCE_FAILED',
+          `Task ${shortId} was ALREADY created and claimed (r${task.revision}, sessionId: ${issuedSessionId}), but local credential persistence failed: ${credErr instanceof Error ? credErr.message : String(credErr)}. Do NOT retry task start (it will fail with DUPLICATE_TASK).`,
+          {
+            committed: true,
+            taskId: task.id,
+            shortId,
+            revision: task.revision,
+            agentId,
+            sessionId: issuedSessionId,
+            recovery: `hypersabmemory task show ${shortId}`
+          }
+        );
+      }
     } else {
       task = ledger.create(baseCreateInput);
     }
