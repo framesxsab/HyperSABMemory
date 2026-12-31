@@ -303,7 +303,7 @@ $('rollback').onclick=async()=>{
  $('rollback').disabled=true;
  try{
   const res=await fetch('/api/rollback',{method:'POST',headers:{'Content-Type':'application/json','x-hypersabmemory':'dashboard'},body:JSON.stringify({hash})});
-  if(!(await res.json()).ok)throw Error();
+  const result=await res.json();if(!result.ok){notify(result.error||"Rollback refused. Check the Git workspace.");return}
   notify('Restored '+hash);await refresh();
  }catch{notify('Rollback failed. Check the Git workspace.')}
  finally{$('rollback').disabled=false;$('confirm').close()}

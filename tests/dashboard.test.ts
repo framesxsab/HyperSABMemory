@@ -32,6 +32,20 @@ describe('HyperSABMemory — Dashboard Server API', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('reports unavailable swarm state without losing the dashboard or overwriting evidence', async () => {
+    const file = path.join(dir, '.hypersabmemory', 'swarm_state.json');
+    fs.writeFileSync(file, '{bad');
+    try {
+      const res = await fetch(baseUrl + '/api/swarm');
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ ok: false });
+      expect(fs.readFileSync(file, 'utf8')).toBe('{bad');
+      expect((await fetch(baseUrl + '/api/status')).status).toBe(200);
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
   it('serves the HTML dashboard at /', async () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);

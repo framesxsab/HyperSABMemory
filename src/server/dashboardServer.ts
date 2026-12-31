@@ -567,9 +567,14 @@ export class DashboardServer {
 
         // Endpoint: /api/swarm (read-only snapshot; sync() persists nothing)
         if (url.pathname === '/api/swarm') {
-          const snapshot = this.swarm.sync();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ fileLocks: snapshot.fileLocks, broadcasts: snapshot.broadcasts }));
+          try {
+            const { fileLocks, broadcasts } = this.swarm.sync();
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ fileLocks, broadcasts }));
+          } catch {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, error: 'Swarm state unavailable. Preserve the state file and inspect it before retrying.' }));
+          }
           return;
         }
 
@@ -587,7 +592,7 @@ export class DashboardServer {
                   : {
                       ok: false,
                       error: parsed.hash
-                        ? 'Rollback rejected or failed. Ensure the target commit exists, no merge/rebase/cherry-pick/revert is active, and the pre-rollback safety checkpoint can succeed.'
+                        ? 'Rollback rejected or failed. Check the target, active Git operations, ignored path collisions and safety checkpoint before retrying.'
                         : 'Missing rollback target hash.'
                     }
               )
