@@ -155,10 +155,35 @@ it('preserves each store’s existing behavior on a non-retryable rename error',
   const swarmDir = makeDir();
   const swarm = new SwarmMeshEngine(swarmDir);
   queueRenameErrors('EIO', 1, 'I/O failure');
-  expect(swarm.broadcast('agent', 'unsaved').message).toBe('unsaved');
+  expect(() => swarm.broadcast('agent', 'unsaved')).toThrow('I/O failure');
   expect(fs.existsSync(path.join(swarmDir, '.hypersabmemory', 'swarm_state.json.tmp'))).toBe(true);
   expect(fs.existsSync(path.join(swarmDir, '.hypersabmemory', 'swarm_state.json.lock'))).toBe(false);
   expect(fs.renameSync).toHaveBeenCalledTimes(1);
+});
+
+it('never resurrects a definitely rejected first write in a fresh reader or subsequent save', () => {
+  const memoryDir = makeDir();
+  const writer = new SqliteStore(memoryDir);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  queueRenameErrors('EIO', 1, 'first write EIO');
+  expect(() => writer.set({ id: 'rejected_first', category: 'decision', content: 'should never appear' })).toThrow('first write EIO');
+  expect(writer.get('rejected_first')).toBeUndefined();
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.tmp'))).toBe(true);
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.rejected-tmp.json'))).toBe(true);
+
+  // Fresh reader must NOT adopt the rejected .tmp file.
+  const freshReader = new SqliteStore(memoryDir);
+  expect(freshReader.get('rejected_first')).toBeUndefined();
+  expect(freshReader.getActive()).toEqual([]);
+
+  // Subsequent successful save must NOT carry over the rejected record.
+  freshReader.set({ id: 'committed_second', category: 'decision', content: 'valid save' });
+  expect(fs.existsSync(path.join(memoryDir, 'memory_store.json.rejected-tmp.json'))).toBe(false);
+
+  const verifiedReader = new SqliteStore(memoryDir);
+  expect(verifiedReader.get('rejected_first')).toBeUndefined();
+  expect(verifiedReader.getActive().map((r) => r.id)).toEqual(['committed_second']);
 });
 
 it('uses bounded [20, 40, 80, 160] ms backoff and keeps temporary file contents intact across retries', () => {

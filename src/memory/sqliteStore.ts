@@ -324,6 +324,7 @@ const MEMORY_STORE_ARTIFACT_FILENAMES = [
   'memory_store.json.bak',
   'memory_store.json.tmp',
   'memory_store.json.pending.json',
+  'memory_store.json.rejected-tmp.json',
   'memory_store.json.tombstones.ndjson',
   'memory_store.json.lock'
 ] as const;
@@ -377,6 +378,78 @@ export class SqliteStore {
 
   private get pendingPath(): string {
     return `${this.storagePath}.pending.json`;
+  }
+
+  private get rejectedTmpPath(): string {
+    return `${this.storagePath}.rejected-tmp.json`;
+  }
+
+  private readRejectedTmpHashes(): Set<string> {
+    const rejected = new Set<string>();
+    try {
+      const raw = fs.readFileSync(this.rejectedTmpPath, 'utf-8');
+      const parsed = JSON.parse(raw) as { sha256?: unknown; tmpSha256?: unknown; hashes?: unknown };
+      if (typeof parsed?.sha256 === 'string' && parsed.sha256.length > 0) {
+        rejected.add(parsed.sha256.toLowerCase());
+      }
+      if (typeof parsed?.tmpSha256 === 'string' && parsed.tmpSha256.length > 0) {
+        rejected.add(parsed.tmpSha256.toLowerCase());
+      }
+      if (Array.isArray(parsed?.hashes)) {
+        for (const h of parsed.hashes) {
+          if (typeof h === 'string' && h.length > 0) rejected.add(h.toLowerCase());
+        }
+      }
+    } catch {
+      // Absent or unreadable sidecar marker does not override valid primary/backup state.
+    }
+    return rejected;
+  }
+
+  private recordRejectedTmp(payload: string, err: unknown): void {
+    try {
+      const hashes = new Set<string>([sha256Hex(Buffer.from(payload, 'utf-8'))]);
+      let tmpSha256: string | undefined;
+      try {
+        tmpSha256 = sha256Hex(fs.readFileSync(`${this.storagePath}.tmp`));
+        hashes.add(tmpSha256);
+      } catch {
+        // Temp file may not exist or be unreadable.
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const marker = {
+        version: 1,
+        outcome: 'rejected' as const,
+        sha256: sha256Hex(Buffer.from(payload, 'utf-8')),
+        ...(tmpSha256 ? { tmpSha256 } : {}),
+        hashes: Array.from(hashes),
+        failedAt: new Date().toISOString(),
+        ...(typeof code === 'string' ? { errorCode: code } : {}),
+        reason: err instanceof Error ? err.message : String(err)
+      };
+      // Write directly (no rename) so a failing renameSync does not prevent persisting
+      // the rejection marker or skew atomic-rename attempt counts.
+      const fd = fs.openSync(this.rejectedTmpPath, 'w');
+      try {
+        const buf = Buffer.from(JSON.stringify(marker), 'utf-8');
+        fs.writeSync(fd, buf, 0, buf.length);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Never mask the original primary write error if the directory is read-only or full.
+    }
+  }
+
+  private clearRejectedTmp(): void {
+    try {
+      if (fs.existsSync(this.rejectedTmpPath)) {
+        fs.rmSync(this.rejectedTmpPath, { force: true });
+      }
+    } catch {
+      // Best-effort cleanup after primary commit succeeded.
+    }
   }
 
   private buildPendingRecoveryGuidance(txId: string, operation: 'supersede' | 'setAndSupersede'): string {
@@ -474,8 +547,9 @@ export class SqliteStore {
 
     if (
       isTempCandidate &&
-      this.failedTemporaryContents !== undefined &&
-      rawBuf.toString('utf-8') === this.failedTemporaryContents
+      ((this.failedTemporaryContents !== undefined &&
+        rawBuf.toString('utf-8') === this.failedTemporaryContents) ||
+        this.readRejectedTmpHashes().has(sha256Hex(rawBuf)))
     ) {
       return { status: 'ignored_failed_tmp' };
     }
@@ -1437,9 +1511,11 @@ export class SqliteStore {
     try {
       writeAtomicText(this.storagePath, payload);
       this.failedTemporaryContents = undefined;
+      this.clearRejectedTmp();
       this.invalidateCache();
     } catch (err) {
       this.failedTemporaryContents = payload;
+      this.recordRejectedTmp(payload, err);
       if (!requests.getStore()) console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
       throw err;
     }
