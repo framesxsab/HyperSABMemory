@@ -265,4 +265,27 @@ describe('HyperSABMemory — Swarm Shared Memory Mesh', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('never turns a released or expired generation into a fresh acquisition', () => {
+    const dir = makeDir();
+    try {
+      const { engine: a, advance } = makeEngine(dir, 1000);
+      const b = makeEngine(dir, 1000).engine;
+      for (const [i, owner] of [a, b].entries()) {
+        expect(owner.claimFile('alice', 'demo.ts').lock?.generation).toBe(i + 1);
+        expect(owner.releaseFile('alice', 'demo.ts', i + 1).ok).toBe(true);
+      }
+      const state = path.join(dir, '.hypersabmemory', 'swarm_state.json');
+      const before = fs.readFileSync(state);
+      expect(a.claimFile('alice', 'demo.ts', undefined, 1)).toEqual({ ok: false, reason: 'stale-generation' });
+      expect(fs.readFileSync(state)).toEqual(before);
+      expect(a.claimFile('alice', 'demo.ts').lock?.generation).toBe(3);
+      advance(10_000);
+      expect(a.claimFile('alice', 'demo.ts', undefined, 3).ok).toBe(false);
+      expect(a.sync().fileLocks).toHaveLength(0);
+      expect(a.claimFile('alice', 'demo.ts').lock?.generation).toBe(4);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -181,6 +181,8 @@ export const TASK_TOOL_SCHEMAS: McpToolSchema[] = [
   }
 ];
 
+const swarmSession = { type: 'string', pattern: '^(?![\\s\\S]*\\x00)[\\s\\S]*\\S' };
+
 export const CORE_TOOL_SCHEMAS: McpToolSchema[] = [
   {
     name: 'hypersabmemory_get_context',
@@ -307,36 +309,39 @@ export const CORE_TOOL_SCHEMAS: McpToolSchema[] = [
   },
   {
     name: 'hypersabmemory_broadcast',
-    description: 'Broadcast a fact or finding to the shared swarm mesh so parallel subagents stop duplicating work.',
+    description: 'Share a finding with the swarm.',
     inputSchema: {
       type: 'object',
       properties: {
-        message: { type: 'string', description: 'The finding or fact to share' },
-        category: { type: 'string', description: 'Optional category tag' }
+        sessionId: swarmSession,
+        message: nonemptyText,
+        category: { type: 'string' }
       },
       required: ['message']
     }
   },
   {
     name: 'hypersabmemory_claim_task',
-    description: 'Acquire or release an exclusive lock on a file so concurrent agents do not edit it simultaneously.',
+    description: 'Cooperative file lock. With generation, acquire only renews a live matching lock.',
     inputSchema: {
       type: 'object',
       properties: {
-        filePath: { type: 'string', description: 'File path relative to workspace' },
-        action: { type: 'string', enum: ['acquire', 'release'], description: 'acquire (default) or release the lock' },
-        ttlMinutes: { type: 'number', description: 'Lock lifetime in minutes (default 10)' }
+        filePath: nonemptyText,
+        sessionId: swarmSession,
+        generation: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+        action: { type: 'string', enum: ['acquire', 'release'], default: 'acquire' },
+        ttlMinutes: { type: 'number', minimum: 1 / 60_000, default: 10 }
       },
       required: ['filePath']
     }
   },
   {
     name: 'hypersabmemory_sync_swarm',
-    description: 'Return active swarm state: live file locks, recent broadcasts, and this caller session id.',
+    description: 'List locks, broadcasts and caller session.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Optional explicit caller session id' }
+        sessionId: swarmSession
       }
     }
   },
@@ -360,7 +365,7 @@ export const CORE_TOOL_SCHEMAS: McpToolSchema[] = [
 export const ALL_MCP_TOOLS: McpToolSchema[] = [...CORE_TOOL_SCHEMAS, ...TASK_TOOL_SCHEMAS];
 
 /**
- * Slim 4-tool relay profile (<750 est. tokens vs ~3,286 for full 18 tools).
+ * Slim 4-tool relay profile (<750 est. tokens vs full 18 tools).
  * Supports idle zero-tax checks, lease claim/renew/release, checkpoint/handoff
  * (including rejected approaches, decisions, and atomic release), and surgical
  * <=600-token AST edit slice restore.

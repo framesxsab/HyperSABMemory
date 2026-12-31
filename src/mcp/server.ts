@@ -758,7 +758,7 @@ export class HyperSABMemoryMcpServer {
           if (!message.trim()) {
             return { content: [{ type: 'text', text: 'Error: message is required' }], isError: true };
           }
-          const sessionId = (args?.sessionId as string) || undefined;
+          const sessionId = args?.sessionId as string | undefined;
           const broadcast = this.swarm.broadcast(sessionId, message, (args?.category as string) || undefined);
           return {
             content: [{
@@ -769,20 +769,22 @@ export class HyperSABMemoryMcpServer {
         }
 
         if (name === 'hypersabmemory_claim_task') {
-          const filePath = (args?.filePath as string) || '';
-          if (!filePath) {
-            return { content: [{ type: 'text', text: 'Error: filePath is required' }], isError: true };
-          }
-          const action = (args?.action as string) || 'acquire';
-          const sessionId = (args?.sessionId as string) || undefined;
-          const expectedGeneration = Number.isInteger(args?.generation) && (args?.generation as number) >= 1
-            ? (args?.generation as number)
-            : undefined;
-          const ttlMs = Number.isFinite(args?.ttlMinutes) ? (args?.ttlMinutes as number) * 60_000 : undefined;
+          const { filePath, action = 'acquire', generation: expectedGeneration, ttlMinutes } = args ?? {};
+          if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('filePath is required');
+          if (action !== 'acquire' && action !== 'release') throw new Error('Invalid claim action');
+          if (expectedGeneration !== undefined && (typeof expectedGeneration !== 'number' ||
+              !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1)) throw new Error('Invalid generation');
+          if (args && 'expectedGeneration' in args) throw new Error('Use generation for a bound request');
+          if (ttlMinutes !== undefined && (typeof ttlMinutes !== 'number' || !Number.isFinite(ttlMinutes) ||
+              ttlMinutes * 60_000 < 1)) throw new Error('Invalid ttlMinutes');
+          const ttlMs = ttlMinutes === undefined ? undefined : ttlMinutes * 60_000;
+          const sessionId = this.swarm.getOrCreateSessionId(args?.sessionId as string | undefined);
           const result = action === 'release'
             ? this.swarm.releaseFile(sessionId, filePath, expectedGeneration)
-            : this.swarm.claimFile(sessionId, filePath, ttlMs);
+            : this.swarm.claimFile(sessionId, filePath, ttlMs, expectedGeneration);
           return {
+            ...(!result.ok ? { isError: true } : {}),
+            structuredContent: { ok: result.ok, sessionId, generation: result.ok ? result.lock?.generation ?? expectedGeneration : expectedGeneration, reason: result.reason },
             content: [{
               type: 'text',
               text: result.ok
@@ -793,7 +795,7 @@ export class HyperSABMemoryMcpServer {
         }
 
         if (name === 'hypersabmemory_sync_swarm') {
-          const snapshot = this.swarm.sync((args?.sessionId as string) || undefined);
+          const snapshot = this.swarm.sync(args?.sessionId as string | undefined);
           return {
             content: [{
               type: 'text',

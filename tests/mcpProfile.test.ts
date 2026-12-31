@@ -328,3 +328,36 @@ describe('Zero-Tax MCP Profiles & Fast Lazy Startup', () => {
     expect(msgs[8].error?.code).toBe(-32700);
   });
 });
+
+it('fences file renewals across the SDK server and fast stdio, including restart', async () => {
+  const cwd = makeTmp('hm-swarm-mcp-');
+  const cli = path.resolve('dist/cli/index.js');
+  const server = new URL('../dist/mcp/server.js', import.meta.url).href;
+  const args = [[cli, 'mcp'], ['--input-type=module', '-e',
+    'import { HyperSABMemoryMcpServer } from ' + JSON.stringify(server) + '; await new HyperSABMemoryMcpServer().start()']];
+  for (const [index, argv] of args.entries()) {
+    const client = new Client({ name: 'alice', version: '1' });
+    try {
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: argv, cwd, stderr: 'pipe' }));
+      const name = 'hypersabmemory_claim_task';
+      const schema = (await client.listTools()).tools.find(t => t.name === name)!;
+      expect(schema.inputSchema.properties).toMatchObject({ generation: { minimum: 1 }, sessionId: { type: 'string' } });
+      const call = (fields: Record<string, unknown>) => client.callTool({ name, arguments: { filePath: 'demo.ts', ...fields } });
+      const first = await call({});
+      const generation = index + 1;
+      const sessionId = first.structuredContent?.sessionId;
+      expect(first.structuredContent).toMatchObject({ ok: true, generation, sessionId: expect.any(String) });
+      const sync = await client.callTool({ name: 'hypersabmemory_sync_swarm', arguments: {} });
+      expect(JSON.parse((sync.content as Array<{ text: string }>)[0].text).sessionId).toBe(sessionId);
+      expect((await call({ generation, sessionId })).structuredContent).toMatchObject({ ok: true, generation });
+      for (const invalid of [{ generation: generation + 1 }, { generation: 0 }, { generation: null },
+        { generation: '1' }, { sessionId: '' }, { sessionId: 123 }, { action: 'other' }, { ttlMinutes: -1 }]) {
+        expect((await call(invalid)).isError).toBe(true);
+      }
+      expect((await call({ action: 'release', generation })).structuredContent?.ok).toBe(true);
+      expect((await call({ generation: 1 })).structuredContent).toMatchObject({ ok: false, reason: 'stale-generation' });
+    } finally {
+      await client.close();
+    }
+  }
+}, 30_000);
