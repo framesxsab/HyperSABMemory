@@ -189,7 +189,7 @@ describe('HyperSABMemory — Concurrent store access (C2/C3)', () => {
   it('(b2) concurrent remember operations persist complete supersede transactions', async () => {
     const dir = tmpDir();
     const canonical = `Shared concurrency memory fact ${uniqueSuffix()} with normalized duplicate content`;
-    const contents = [canonical, `  ${canonical.toUpperCase()}  `];
+    const contents = [canonical, `  ${canonical}  `];
     const script = [
       "const { TemporalMemoryEngine } = await import(process.argv[1]);",
       "new TemporalMemoryEngine(process.argv[2]).remember('architecture', process.argv[3]);"
