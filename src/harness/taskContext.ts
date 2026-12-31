@@ -132,8 +132,10 @@ function recordedLine(source: TaskSourceContentInspection, notes: string, root: 
 
 /** Render all accepted state without clipping facts. The ledger enforces the 600-token bound before saving. */
 export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ?? [],
-  pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> }): string {
+  pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> },
+  driftedOverride?: boolean): string {
   const { active: view } = projectTask(task);
+  const drifted = Boolean(driftedOverride || (pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED')));
   const lines = [
     `Task ${task.id} r${task.revision} [${task.state}]${task.owner ? ` owner:${text(task.owner)}` : ''}`,
     `Goal: ${text(task.goal)}`,
@@ -150,12 +152,12 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
   if (task.checks.length) lines.push(`Checks (agent-reported): ${items(task.checks)}`);
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
-  const drifted = pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED');
+  if (drifted && !pins) lines.push('Warning: DRIFTED (evidence changed, missing, or unavailable — recheck before acting)');
   lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(view.nextAction) || '(not recorded)'));
   const base = lines.join('\n');
   if (!pins) return base;
-  // Never evict required facts to make room for derived status or a partial hunk.
-  if (TokenCompressor.estimateTokens(base) > TASK_CAPSULE_TOKEN_BUDGET) return renderTaskCapsule(task, active);
+  // Never evict required facts or DRIFTED classification to make room for hunks/excerpts.
+  if (TokenCompressor.estimateTokens(base) > TASK_CAPSULE_TOKEN_BUDGET) return renderTaskCapsule(task, active, undefined, drifted);
   for (const pin of [...pins.sources, ...pins.evidence]) {
     if (pin.classification !== 'DRIFTED' || !pin.diff) continue;
     const hunk = text(pin.path) + '\n' + pin.diff;

@@ -433,7 +433,14 @@ export class HyperSABMemoryMcpServer {
             const records = TemporalMemoryEngine.hasStoreArtifacts(this.workspaceDir) ? this.memory.getActive() : [];
             const phrase = query.toLowerCase();
             const matches = specific ? records.filter(record => record.content.toLowerCase().includes(phrase)) : [];
-            const text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            let text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            if (text && matches[0].evidence?.length) {
+              const checked = inspectTaskSourceContents(this.workspaceDir, matches[0].evidence);
+              const stalePaths = checked.filter(item => item.status !== 'current').map(item => `${item.path} (${item.status})`);
+              if (stalePaths.length > 0) {
+                text = `${text}\n[WARNING: backed evidence stale/changed: ${stalePaths.join(', ')}]`;
+              }
+            }
             observe('idle', t => {
               t.rendered = text ? [t.member(matches[0].id)] : [];
               return { matches: matches.length, reason: !specific ? 'QUERY_TOO_BROAD' :
@@ -485,11 +492,19 @@ export class HyperSABMemoryMcpServer {
         if (name === 'hypersabmemory_checkpoint') {
           const reason = (args?.reason as string) || 'Manual MCP Checkpoint';
           const result = await this.autoCommit.createCheckpoint(reason);
+          if (result.committed) {
+            return {
+              content: [{ type: 'text', text: `Checkpoint created: ${result.hash}` }]
+            };
+          }
+          if (result.status === 'clean') {
+            return {
+              content: [{ type: 'text', text: 'No uncommitted changes to checkpoint.' }]
+            };
+          }
           return {
-            content: [{ 
-              type: 'text', 
-              text: result.committed ? `Checkpoint created: ${result.hash}` : 'No uncommitted changes to checkpoint.' 
-            }]
+            content: [{ type: 'text', text: `Checkpoint failed (status: ${result.status}). Workspace was not committed.` }],
+            isError: true
           };
         }
 
