@@ -324,9 +324,12 @@ export function registerMemoryCommands(program: Command): void {
         return;
       }
       console.log(`Active backend: ${status.activeBackend}${status.activeBackend === 'fts5' ? ' (experimental)' : ' (default)'}`);
-      console.log(`Marker: ${status.markerBackend ?? 'none'} | Env HYPERSABMEMORY_STORAGE: ${status.envRequested ?? 'unset'}`);
+      console.log(`Marker: ${status.markerBackend ?? 'none'}${status.generation !== null ? ` (gen ${status.generation})` : ''}${status.markerCorrupt ? ' [CORRUPT]' : ''} | Env HYPERSABMEMORY_STORAGE: ${status.envRequested ?? 'unset'}`);
       console.log(`JSON: ${status.jsonPresent ? `${status.jsonBytes} B` : 'absent'} | SQLite FTS5: ${status.ftsPresent ? `${status.ftsBytes} B` : 'absent'}`);
-      if (status.mismatch) {
+      if (status.migrationInProgress) {
+        console.log(picocolors.yellow(`⚠ Interrupted migration detected (${status.migrationDirection ?? 'unknown'}, phase: ${status.migrationPhase ?? 'corrupt'}) — re-run storage migrate to recover.`));
+        process.exitCode = 1;
+      } else if (status.mismatch) {
         console.log(picocolors.yellow('⚠ Storage backend mismatch detected — resolve explicitly before writing.'));
         process.exitCode = 1;
       }
@@ -351,7 +354,13 @@ export function registerMemoryCommands(program: Command): void {
           console.log(JSON.stringify(report, null, 2));
           return;
         }
-        const verb = report.dryRun ? 'Dry-run verified' : 'Migrated';
+        const verb = report.dryRun
+          ? 'Dry-run verified'
+          : report.recoveredInterrupted
+            ? 'Recovered interrupted'
+            : report.alreadyMigrated
+              ? 'Already migrated'
+              : 'Migrated';
         console.log(
           picocolors.green(
             `✔ ${verb} ${report.direction}: ${report.totalRecords} total (${report.activeRecords} active, ${report.archivedRecords} archived, ${report.supersededRecords} superseded, ${report.forgottenRecords} forgotten, ${report.tombstonesVerified} tombstones).`

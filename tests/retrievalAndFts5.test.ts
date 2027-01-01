@@ -452,3 +452,407 @@ describe('v1.11.0 opt-in SQLite FTS5 backend and differential parity', () => {
     }
   });
 });
+
+describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery audit)', () => {
+  it('P0-2: fences stale JSON, FTS5, Dashboard, and MCP instances across both migration directions and round-trips', async () => {
+    const dir = makeTmp();
+    const memDir = path.join(dir, '.hypersabmemory');
+    const jsonEngine = new TemporalMemoryEngine(dir, { backend: 'json' });
+    const d1 = jsonEngine.remember('decision', 'CODEX_DECISION_ONE', ['p0']);
+    const srv = new DashboardServer(0, dir);
+    const port = await srv.start();
+    const { HyperSABMemoryMcpServer } = await import('../src/mcp/server.js');
+    const mcp = new HyperSABMemoryMcpServer(dir);
+
+    try {
+      // Migrate workspace from JSON -> FTS5 while jsonEngine, DashboardServer, and MCP server stay open.
+      const fwd = migrateJsonToFts5(dir);
+      expect(fwd.generation).toBe(1);
+      expect(fwd.ownershipId).toBeTruthy();
+
+      // Exact Codex repro: stale JSON engine MUST reject both write AND read with STORAGE_BACKEND_STALE.
+      expect(() => jsonEngine.remember('decision', 'CODEX_DECISION_TWO', ['p0'])).toThrow(
+        expect.objectContaining({ code: 'STORAGE_BACKEND_STALE' })
+      );
+      expect(() => jsonEngine.getActive()).toThrow(
+        expect.objectContaining({ code: 'STORAGE_BACKEND_STALE' })
+      );
+      // Verify obsolete JSON on disk was NOT mutated with decision two.
+      const diskJson = fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8');
+      expect(diskJson).not.toContain('CODEX_DECISION_TWO');
+
+      // Stale DashboardServer returns HTTP 503 with STORAGE_BACKEND_STALE instead of serving obsolete JSON.
+      const statusRes = await fetch(`http://127.0.0.1:${port}/api/status`);
+      expect(statusRes.status).toBe(503);
+      expect((await statusRes.json() as { code: string }).code).toBe('STORAGE_BACKEND_STALE');
+      const memRes = await fetch(`http://127.0.0.1:${port}/api/memories`);
+      expect(memRes.status).toBe(503);
+      expect((await memRes.json() as { code: string }).code).toBe('STORAGE_BACKEND_STALE');
+
+      // Stale MCP server returns isError: true with STORAGE_BACKEND_STALE on writes AND rejects context-block reads.
+      const mcpRes = await mcp.dispatchToolCall('hypersabmemory_remember', {
+        category: 'decision',
+        content: 'MCP_STALE_WRITE_SHOULD_FAIL'
+      });
+      expect(mcpRes.isError).toBe(true);
+      expect(JSON.stringify(mcpRes.content)).toContain('STORAGE_BACKEND_STALE');
+      await expect(mcp.dispatchReadResource('hypersabmemory://context-block')).rejects.toThrow(/STORAGE_BACKEND_STALE/);
+
+      // Fresh CLI process without HYPERSABMEMORY_STORAGE=fts5 also fails closed cleanly.
+      const cliFail = spawnSync(process.execPath, [cliEntry, 'remember', 'CLI_STALE_WRITE', '-c', 'decision'], {
+        cwd: dir, encoding: 'utf-8', env: { ...process.env, HYPERSABMEMORY_STORAGE: 'json' }
+      });
+      expect(cliFail.status).toBe(1);
+      expect(cliFail.stderr + cliFail.stdout).toMatch(/STORAGE_BACKEND_STALE|MEMORY_STORE_UNREADABLE/);
+
+      // FTS5 contains ONLY decision one (and can now accept new writes).
+      const ftsEngine = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+      expect(ftsEngine.getActive().map((r) => r.id)).toEqual([d1.id]);
+      const dFts = ftsEngine.remember('decision', 'FTS5_DECISION_AFTER_MIGRATE', ['p0']);
+      expect(ftsEngine.getActive().map((r) => r.id).sort()).toEqual([d1.id, dFts.id].sort());
+
+      // Keep ftsEngine open on Windows to verify active-handle fencing + cleanup_pending recovery.
+      if (process.platform === 'win32') {
+        expect(() => migrateFts5ToJson(dir)).toThrow(
+          expect.objectContaining({ code: 'RECOVERY_LOCK_UNAVAILABLE' })
+        );
+        // Even while old DB couldn't be unlinked yet, stale FTS5 handle MUST fail closed!
+        expect(() => ftsEngine.remember('decision', 'STALE_FTS_AFTER_RETIRE', ['p0'])).toThrow(MemoryStoreIntegrityError);
+        expect(() => ftsEngine.getActive()).toThrow(MemoryStoreIntegrityError);
+        ftsEngine.close();
+        // Re-running completes cleanup idempotently.
+        const recovered = migrateFts5ToJson(dir);
+        expect(recovered.recoveredInterrupted).toBe(true);
+        expect(recovered.totalRecords).toBe(2);
+      } else {
+        ftsEngine.close();
+        const rev = migrateFts5ToJson(dir);
+        expect(rev.generation).toBe(2);
+      }
+
+      // After round-trip JSON -> FTS5 -> JSON, stale FTS5 handle AND pre-migration JSON engine MUST both fail closed!
+      expect(() => ftsEngine.remember('decision', 'FTS_POST_ROUNDTRIP_FAIL', ['p0'])).toThrow(
+        expect.objectContaining({ code: 'STORAGE_BACKEND_STALE' })
+      );
+      expect(() => jsonEngine.remember('decision', 'JSON_GEN0_STALE_AFTER_ROUNDTRIP', ['p0'])).toThrow(
+        expect.objectContaining({ code: 'STORAGE_BACKEND_STALE' })
+      );
+      expect(() => jsonEngine.getActive()).toThrow(
+        expect.objectContaining({ code: 'STORAGE_BACKEND_STALE' })
+      );
+
+      // Fresh JSON engine binds generation 2 ownershipId and reads both records seamlessly.
+      const freshJson = new TemporalMemoryEngine(dir, { backend: 'json' });
+      expect(freshJson.getActive().map((r) => r.content).sort()).toEqual([
+        'CODEX_DECISION_ONE',
+        'FTS5_DECISION_AFTER_MIGRATE'
+      ]);
+      freshJson.close();
+    } finally {
+      srv.stop();
+      jsonEngine.close();
+    }
+  });
+
+  it('P0-1: takes atomic single-lock JSON snapshot, blocks concurrent writer during migration, and excludes pending/rejected writes', () => {
+    const dir = makeTmp();
+    const memDir = path.join(dir, '.hypersabmemory');
+    const jsonEng = new TemporalMemoryEngine(dir, { backend: 'json' });
+    const r1 = jsonEng.remember('decision', 'SNAPSHOT_ONE', ['s']);
+    const arch = jsonEng.remember('general', 'SNAPSHOT_ARCHIVED', ['s']);
+    const old = jsonEng.remember('decision', 'SNAPSHOT_OLD', ['s']);
+    const gone = jsonEng.remember('general', 'SNAPSHOT_FORGOTTEN', ['s']);
+    jsonEng.archive(arch.id, 'hold');
+    jsonEng.supersedeDecision(old.id, { content: 'SNAPSHOT_NEW', tags: ['s'] });
+    jsonEng.forget(gone.id);
+    jsonEng.close();
+
+    // Uncommitted .tmp guarded by .write-intent.json MUST NOT resurrect into FTS5.
+    const tmpPayload = JSON.stringify([{
+      id: 'mem_rejected_tmp', category: 'general', content: 'REJECTED_RESURRECTION_CANARY',
+      timestamp: new Date().toISOString(), status: 'active'
+    }]);
+    fs.writeFileSync(path.join(memDir, 'memory_store.json.tmp'), tmpPayload);
+    fs.writeFileSync(path.join(memDir, 'memory_store.json.write-intent.json'), JSON.stringify({
+      version: 1, state: 'preparing', sha256: '0'.repeat(64), startedAt: new Date().toISOString()
+    }));
+
+    // Unresolved .pending.json MUST block migration fail-closed.
+    const pendingPath = path.join(memDir, 'memory_store.json.pending.json');
+    fs.writeFileSync(pendingPath, JSON.stringify({ schemaVersion: 1, txId: 'tx-1' }));
+    expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+    fs.unlinkSync(pendingPath);
+
+    // Deterministic interleaving: attempt a real concurrent writer subprocess while migration holds the lock.
+    const raceScript = `
+      import { spawnSync } from 'node:child_process';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const dir = process.argv[1];
+      const modUrl = ${JSON.stringify('file://' + path.join(repoRoot, 'dist', 'memory', 'temporalMemory.js').replace(/\\/g, '/'))};
+      const origRename = fs.renameSync;
+      let fired = false;
+      let writerOut = null;
+      fs.renameSync = function patchedRename(src, dest) {
+        if (!fired && String(dest).endsWith('memories.db')) {
+          fired = true;
+          // Writer tries to commit record two while migration holds memory_store.json.lock!
+          const w = spawnSync(process.execPath, [
+            '--input-type=module', '-e',
+            'const { TemporalMemoryEngine } = await import(process.argv[1]); const e = new TemporalMemoryEngine(process.argv[2]); try { e.remember("decision", "CONCURRENT_TWO"); console.log("ACK"); } catch (err) { console.log("REJECTED:" + (err?.code || err?.message)); }',
+            modUrl, dir
+          ], { encoding: 'utf-8', timeout: 8000 });
+          writerOut = (w.stdout || '').trim() + '|' + (w.stderr || '').trim();
+        }
+        return origRename.call(fs, src, dest);
+      };
+      syncBuiltinESMExports();
+      const { migrateJsonToFts5 } = await import(${JSON.stringify('file://' + path.join(repoRoot, 'dist', 'memory', 'storageMigration.js').replace(/\\/g, '/'))});
+      const report = migrateJsonToFts5(dir);
+      console.log(JSON.stringify({ fired, writerOut, report }));
+    `;
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', raceScript, dir], { encoding: 'utf-8', timeout: 15000 });
+    expect(proc.status).toBe(0);
+    const parsed = JSON.parse(proc.stdout.trim()) as { fired: boolean; writerOut: string; report: { totalRecords: number; backupPath?: string } };
+    expect(parsed.fired).toBe(true);
+    // Concurrent writer MUST NOT be falsely acknowledged while omitted from SQLite!
+    expect(parsed.writerOut).not.toContain('ACK');
+    expect(parsed.report.totalRecords).toBe(5);
+    expect(parsed.report.backupPath && fs.existsSync(parsed.report.backupPath)).toBe(true);
+
+    // Verify FTS5 contents and zero resurrection of rejected/forgotten/superseded/archived.
+    const fts = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    try {
+      expect(fts.getActive().map((r) => r.content).sort()).toEqual(['SNAPSHOT_NEW', 'SNAPSHOT_ONE']);
+      expect(fts.getArchived().map((r) => r.id)).toEqual([arch.id]);
+      expect(fts.query('REJECTED_RESURRECTION_CANARY', 10)).toEqual([]);
+      expect(fts.query('SNAPSHOT_FORGOTTEN', 10)).toEqual([]);
+      expect(fts.query('SNAPSHOT_OLD', 10)).toEqual([]);
+      expect(fts.query('CONCURRENT_TWO', 10)).toEqual([]);
+      expect(fts.getActive().some((r) => r.id === r1.id)).toBe(true);
+    } finally {
+      fts.close();
+    }
+
+    // Idempotency: repeated migrateJsonToFts5 returns alreadyMigrated without mutating ownershipId.
+    const second = migrateJsonToFts5(dir);
+    expect(second.alreadyMigrated).toBe(true);
+    expect(second.totalRecords).toBe(5);
+  });
+
+  it('recovers deterministically from every migration promotion boundary, preserves WAL backups, and prevents missing-DB fallback', async () => {
+    const { readBackendMarker, writeBackendMarker, writeMigrationMarker, removeMigrationMarker } = await import('../src/memory/storageBackend.js');
+
+    // 1. Forward migration crash boundaries (before rename, after rename before marker, after marker before clear).
+    for (const boundary of ['before_rename', 'after_rename', 'after_marker'] as const) {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const e = new TemporalMemoryEngine(dir, { backend: 'json' });
+      const rec = e.remember('decision', `BOUNDARY_${boundary}`, ['b']);
+      e.close();
+
+      if (boundary === 'before_rename') {
+        writeMigrationMarker(memDir, {
+          schemaVersion: 1, direction: 'json-to-fts5', phase: 'promoting',
+          ownershipId: 'own-before', generation: 1, startedAt: new Date().toISOString()
+        });
+        fs.writeFileSync(path.join(memDir, 'memories.db.migrating'), 'partial');
+      } else if (boundary === 'after_rename') {
+        migrateJsonToFts5(dir);
+        const m = readBackendMarker(memDir)!;
+        writeMigrationMarker(memDir, {
+          schemaVersion: 1, direction: 'json-to-fts5', phase: 'promoting',
+          ownershipId: m.ownershipId!, generation: m.generation!, startedAt: new Date().toISOString()
+        });
+        fs.unlinkSync(path.join(memDir, 'storage-backend.json'));
+      } else {
+        migrateJsonToFts5(dir);
+        const m = readBackendMarker(memDir)!;
+        writeMigrationMarker(memDir, {
+          schemaVersion: 1, direction: 'json-to-fts5', phase: 'promoting',
+          ownershipId: m.ownershipId!, generation: m.generation!, startedAt: new Date().toISOString()
+        });
+      }
+
+      // Normal access MUST fail closed while storage-migration.json exists!
+      expect(() => new TemporalMemoryEngine(dir)).toThrow(
+        expect.objectContaining({ code: 'STORAGE_MIGRATION_IN_PROGRESS' })
+      );
+
+      // Re-running migrateJsonToFts5 recovers cleanly with exact data!
+      const recov = migrateJsonToFts5(dir);
+      expect(recov.totalRecords).toBe(1);
+      if (boundary !== 'before_rename') expect(recov.recoveredInterrupted).toBe(true);
+
+      const fts = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+      expect(fts.getActive().map((r) => r.id)).toEqual([rec.id]);
+      fts.close();
+    }
+
+    // 2. Active WAL frames captured in reverse migration AND self-contained .pre-json.bak backup.
+    const walDir = makeTmp();
+    const walMemDir = path.join(walDir, '.hypersabmemory');
+    const fts = new TemporalMemoryEngine(walDir, { backend: 'fts5' });
+    const f1 = fts.remember('decision', 'WAL_RECORD_ONE', ['w']);
+    const f2 = fts.remember('decision', 'WAL_RECORD_TWO', ['w']);
+    const fArch = fts.remember('general', 'WAL_ARCHIVED', ['w']);
+    const fGone = fts.remember('general', 'WAL_FORGOTTEN', ['w']);
+    fts.archive(fArch.id, 'parked');
+    fts.forget(fGone.id);
+    // Keep WAL file present right up to close, then migrate back to JSON.
+    fts.close();
+
+    const rev = migrateFts5ToJson(walDir);
+    expect(rev.totalRecords).toBe(4);
+    expect(rev.activeRecords).toBe(2);
+    expect(rev.archivedRecords).toBe(1);
+    expect(rev.forgottenRecords).toBe(1);
+    expect(rev.backupPath && fs.existsSync(rev.backupPath)).toBe(true);
+
+    // Verify self-contained .pre-json.bak opens cleanly alone in a separate temp directory.
+    const bakDir = makeTmp();
+    fs.mkdirSync(path.join(bakDir, '.hypersabmemory'), { recursive: true });
+    fs.copyFileSync(rev.backupPath!, path.join(bakDir, '.hypersabmemory', 'memories.db'));
+    writeBackendMarker(path.join(bakDir, '.hypersabmemory'), {
+      schemaVersion: 1, backend: 'fts5', generation: 1, ownershipId: rev.ownershipId, updatedAt: new Date().toISOString()
+    });
+    const { FtsStore } = await import('../src/memory/ftsStore.js');
+    const bakStore = new FtsStore(path.join(bakDir, '.hypersabmemory'), false);
+    // Clear retired flag check on backup verification via direct sqlite read.
+    bakStore.close();
+    const { createRequire } = await import('node:module');
+    const req = createRequire(import.meta.url);
+    const BetterSqlite3 = req('better-sqlite3') as typeof import('better-sqlite3');
+    const bdb = new BetterSqlite3(path.join(bakDir, '.hypersabmemory', 'memories.db'), { readonly: true });
+    expect(bdb.pragma('integrity_check', { simple: true })).toBe('ok');
+    expect((bdb.prepare('SELECT COUNT(*) AS n FROM memories').get() as { n: number }).n).toBe(4);
+    bdb.close();
+
+    // Idempotency: repeated migrateFts5ToJson succeeds as alreadyMigrated.
+    const rev2 = migrateFts5ToJson(walDir);
+    expect(rev2.alreadyMigrated).toBe(true);
+    expect(rev2.totalRecords).toBe(4);
+
+    // Verify JSON store has exact records and zero leaks.
+    const restored = new TemporalMemoryEngine(walDir, { backend: 'json' });
+    expect(restored.getActive().map((r) => r.id).sort()).toEqual([f1.id, f2.id].sort());
+    expect(restored.getArchived().map((r) => r.id)).toEqual([fArch.id]);
+    expect(restored.query('WAL_FORGOTTEN', 10)).toEqual([]);
+    restored.close();
+
+    // 3. Post-marker crash recovery on fts5-to-json (SIGKILL right after writing backend='json' marker before unlink).
+    const postDir = makeTmp();
+    const postMem = path.join(postDir, '.hypersabmemory');
+    const pe = new TemporalMemoryEngine(postDir, { backend: 'fts5' });
+    pe.remember('decision', 'POST_MARKER_CRASH_SURVIVOR', ['c']);
+    pe.close();
+    const pm = migrateFts5ToJson(postDir);
+    // Recreate retired DB file + promoting marker to simulate crash before cleanup.
+    fs.copyFileSync(pm.backupPath!, path.join(postMem, 'memories.db'));
+    writeMigrationMarker(postMem, {
+      schemaVersion: 1, direction: 'fts5-to-json', phase: 'promoting',
+      ownershipId: pm.ownershipId!, generation: pm.generation!, sourceSha256: pm.sourceSha256, startedAt: new Date().toISOString()
+    });
+    expect(() => new TemporalMemoryEngine(postDir)).toThrow(
+      expect.objectContaining({ code: 'STORAGE_MIGRATION_IN_PROGRESS' })
+    );
+    const postRec = migrateFts5ToJson(postDir);
+    expect(postRec.recoveredInterrupted).toBe(true);
+    expect(fs.existsSync(path.join(postMem, 'memories.db'))).toBe(false);
+    removeMigrationMarker(postMem);
+
+    // 4. Missing memories.db when marker says 'fts5' MUST refuse silent fallback to obsolete JSON!
+    const missDir = makeTmp();
+    const missMem = path.join(missDir, '.hypersabmemory');
+    fs.mkdirSync(missMem, { recursive: true });
+    fs.writeFileSync(path.join(missMem, 'memory_store.json'), JSON.stringify([{
+      id: 'obsolete', category: 'general', content: 'OBSOLETE_JSON', timestamp: new Date().toISOString(), status: 'active'
+    }]));
+    writeBackendMarker(missMem, {
+      schemaVersion: 1, backend: 'fts5', generation: 1, ownershipId: 'own-miss', updatedAt: new Date().toISOString()
+    });
+    expect(() => new TemporalMemoryEngine(missDir)).toThrow(MemoryStoreIntegrityError);
+    expect(() => migrateFts5ToJson(missDir)).toThrow(MemoryStoreIntegrityError);
+
+    // 5. Concurrent FTS5 writer subprocesses racing with reverse migration lose ZERO acknowledged writes!
+    const concDir = makeTmp();
+    const ce = new TemporalMemoryEngine(concDir, { backend: 'fts5' });
+    for (let i = 0; i < 5; i++) ce.remember('decision', `PRE_REV_${i}`, ['r']);
+    ce.close();
+    const writerCode = `
+      import { TemporalMemoryEngine } from ${JSON.stringify('file://' + path.join(repoRoot, 'dist', 'memory', 'temporalMemory.js').replace(/\\/g, '/'))};
+      const acked = [];
+      let eng;
+      try {
+        eng = new TemporalMemoryEngine(process.argv[1], { backend: 'fts5' });
+        for (let i = 0; i < 15; i++) {
+          eng.remember('decision', 'CONC_REV_' + i, ['r']);
+          acked.push('CONC_REV_' + i);
+        }
+      } catch (err) {
+        if (err?.code !== 'STORAGE_BACKEND_STALE' && err?.code !== 'STORAGE_MIGRATION_IN_PROGRESS' && err?.code !== 'RECOVERY_LOCK_UNAVAILABLE' && err?.code !== 'MEMORY_STORE_UNREADABLE') {
+          console.error(err);
+          process.exit(2);
+        }
+      } finally {
+        try { eng?.close(); } catch {}
+      }
+      console.log(JSON.stringify(acked));
+    `;
+    const childPromise = new Promise<string[]>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', writerCode, concDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += String(d); });
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('exit', (code) => {
+        if (code !== 0) return reject(new Error(`writer exit ${code}: ${err}`));
+        try { resolve(JSON.parse(out.trim()) as string[]); } catch (e) { reject(e); }
+      });
+    });
+    // Wait briefly so writer is active, then run reverse migration (retries cleanup once writer exits).
+    await new Promise((r) => setTimeout(r, 15));
+    let migErr: unknown;
+    try { migrateFts5ToJson(concDir); } catch (err) { migErr = err; }
+    const acked = await childPromise;
+    if (migErr) {
+      migrateFts5ToJson(concDir);
+    }
+    const finalJson = new TemporalMemoryEngine(concDir, { backend: 'json' });
+    const finalContents = new Set(finalJson.getActive().map((r) => r.content));
+    for (let i = 0; i < 5; i++) expect(finalContents.has(`PRE_REV_${i}`)).toBe(true);
+    for (const c of acked) expect(finalContents.has(c)).toBe(true);
+    finalJson.close();
+
+    // 6. Empty-workspace concurrent JSON vs FTS5 bootstrap race creates only ONE authoritative backend!
+    const bootDir = makeTmp();
+    const bootCode = (backend: 'json' | 'fts5') => `
+      import { TemporalMemoryEngine } from ${JSON.stringify('file://' + path.join(repoRoot, 'dist', 'memory', 'temporalMemory.js').replace(/\\/g, '/'))};
+      try {
+        const e = new TemporalMemoryEngine(process.argv[1], { backend: '${backend}' });
+        e.remember('decision', 'BOOT_${backend}', ['boot']);
+        e.close();
+        console.log('OK:${backend}');
+      } catch (err) {
+        console.log('FAIL:${backend}:' + (err?.code || err?.message));
+      }
+    `;
+    const [bJson, bFts] = await Promise.all([
+      new Promise<string>((resolve) => {
+        const c = spawn(process.execPath, ['--input-type=module', '-e', bootCode('json'), bootDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let o = ''; c.stdout.on('data', (d) => { o += String(d); }); c.on('exit', () => resolve(o.trim()));
+      }),
+      new Promise<string>((resolve) => {
+        const c = spawn(process.execPath, ['--input-type=module', '-e', bootCode('fts5'), bootDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let o = ''; c.stdout.on('data', (d) => { o += String(d); }); c.on('exit', () => resolve(o.trim()));
+      })
+    ]);
+    // Both may NOT succeed simultaneously into diverging stores; at least one succeeds and store state stays single-owner!
+    const bothOk = bJson.startsWith('OK:') && bFts.startsWith('OK:');
+    expect(bothOk).toBe(false);
+    expect(bJson.startsWith('OK:') || bFts.startsWith('OK:')).toBe(true);
+    // Avoid unused warning on walMemDir.
+    expect(fs.existsSync(walMemDir)).toBe(true);
+  });
+});
