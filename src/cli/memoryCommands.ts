@@ -323,9 +323,9 @@ export function registerMemoryCommands(program: Command): void {
         console.log(JSON.stringify(status, null, 2));
         return;
       }
-      console.log(`Active backend: ${status.activeBackend}${status.activeBackend === 'fts5' ? ' (experimental)' : ' (default)'}`);
+      console.log(`Active backend: ${status.activeBackend}${status.activeBackend === 'fts5' ? ' (experimental)' : ' (default)'} | Authority state: ${status.authorityState}`);
       console.log(`Marker: ${status.markerBackend ?? 'none'}${status.generation !== null ? ` (gen ${status.generation})` : ''}${status.markerCorrupt ? ' [CORRUPT]' : ''} | Env HYPERSABMEMORY_STORAGE: ${status.envRequested ?? 'unset'}`);
-      console.log(`JSON: ${status.jsonPresent ? `${status.jsonBytes} B` : 'absent'} | SQLite FTS5: ${status.ftsPresent ? `${status.ftsBytes} B` : 'absent'}`);
+      console.log(`JSON: ${status.jsonPresent ? `${status.jsonBytes} B` : 'absent'} | SQLite FTS5: ${status.ftsPresent ? `${status.ftsBytes} B` : 'absent'}${status.walOrShmPresent ? ' (+WAL/SHM)' : ''}`);
       if (status.migrationInProgress) {
         console.log(picocolors.yellow(`⚠ Interrupted migration detected (${status.migrationDirection ?? 'unknown'}, phase: ${status.migrationPhase ?? 'corrupt'}) — re-run storage migrate to recover.`));
         process.exitCode = 1;

@@ -1,17 +1,9 @@
 /**
- * HyperSABMemory — Reversible, Crash-Safe, Verified JSON <-> SQLite FTS5 Migration
+ * HyperSABMemory — Reversible, Crash-Safe, Authority-Verified JSON <-> SQLite FTS5 Migration
  *
- * Guarantees:
- * - Single-lock snapshot consistency: `migrateJsonToFts5` acquires `memory_store.json.lock`
- *   FIRST and reads raw JSON bytes, tombstones, pending markers, and SHA-256 hashes inside
- *   that single lock acquisition via `SqliteStore.inspectHealthUnderLock()`.
- * - Authoritative reverse migration: `migrateFts5ToJson` holds BOTH `memory_store.json.lock`
- *   AND SQLite `BEGIN IMMEDIATE`, snapshots all rows + WAL state, verifies staged JSON/backup
- *   SHA-256, commits `meta.backend_retired` before switching the backend marker, and writes a
- *   self-contained verified SQLite backup via `VACUUM INTO`.
- * - Durable promotion marker (`storage-migration.json`): every crash boundary between staging,
- *   DB/JSON promotion, marker installation, and cleanup fails closed and recovers idempotently
- *   on re-running the migration command.
+ * Driven strictly by `classifyBackendState()` so missing databases, restored historical
+ * backups, contradictory JSON+DB artifacts, corrupt markers, or mismatched ownershipId /
+ * generation / retirement metadata ALWAYS fail closed while preserving every file on disk.
  */
 
 import * as crypto from 'crypto';
@@ -35,14 +27,14 @@ import { initializeFtsSchema, upsertRecordTx } from './ftsStore.js';
 import {
   FTS_DB_FILE,
   JSON_STORE_FILE,
+  classifyBackendState,
   fsyncDirBestEffort,
   getFtsDbPath,
-  hasFtsMemoryData,
   readBackendMarker,
-  readMigrationMarker,
   removeMigrationMarker,
   writeBackendMarker,
-  writeMigrationMarker
+  writeMigrationMarker,
+  type StorageBackendMarker
 } from './storageBackend.js';
 
 export interface MigrationReport {
@@ -107,19 +99,36 @@ export function computeRecordsDigest(records: MemoryRecord[]): string {
   return hash.digest('hex');
 }
 
-function verifyFtsDatabase(dbPath: string, expectedOwnershipId?: string): {
+interface VerifiedFtsDb {
   records: MemoryRecord[];
   tombstones: DurableTombstone[];
   ownershipId?: string;
+  ownershipGeneration?: number;
+  backendRetired?: string;
   sourceJsonSha256?: string;
   sourceTombstonesSha256?: string;
-} {
+}
+
+function inspectAndVerifyFtsDb(
+  dbPath: string,
+  expected: {
+    ownershipId?: string;
+    generation?: number;
+    requireUnmarkedLegacy?: boolean;
+    mustBeRetiredBy?: string;
+    allowRetiredBy?: string;
+  }
+): VerifiedFtsDb {
   const BetterSqlite3 = loadBetterSqlite3();
   const db = new BetterSqlite3(dbPath, { readonly: true });
   try {
     const check = db.pragma('integrity_check', { simple: true });
     if (check !== 'ok') {
-      throw new Error(`SQLite integrity_check failed on "${dbPath}": ${String(check)}`);
+      throw new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `SQLite integrity_check failed on "${dbPath}": ${String(check)}`,
+        { outcome: 'definite_failure', operation: 'recovery' }
+      );
     }
     const leakCount = (db.prepare(`
       SELECT COUNT(*) AS n FROM memories m
@@ -127,12 +136,59 @@ function verifyFtsDatabase(dbPath: string, expectedOwnershipId?: string): {
       WHERE m.status = 'active'
     `).get() as { n: number }).n;
     if (leakCount !== 0) {
-      throw new Error(`SQLite tombstone integrity check failed on "${dbPath}": ${leakCount} active leak(s).`);
+      throw new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `SQLite tombstone integrity check failed on "${dbPath}": ${leakCount} active leak(s).`,
+        { outcome: 'definite_failure', operation: 'recovery' }
+      );
     }
     const metaOwner = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)?.value;
-    if (expectedOwnershipId && metaOwner !== expectedOwnershipId) {
-      throw new Error(`SQLite ownership mismatch on "${dbPath}": expected ${expectedOwnershipId}, found ${metaOwner ?? 'none'}.`);
+    const metaGenRaw = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)?.value;
+    const metaGen = metaGenRaw !== undefined ? Number(metaGenRaw) : undefined;
+    const backendRetired = (db.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined)?.value;
+
+    if (expected.mustBeRetiredBy !== undefined) {
+      if (backendRetired !== expected.mustBeRetiredBy) {
+        throw new MemoryStoreIntegrityError(
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite DB "${dbPath}" retirement state (${backendRetired ?? 'not retired'}) does not match migration ownershipId (${expected.mustBeRetiredBy}). Refusing to remove unrecognized database.`,
+          { outcome: 'uncertain', operation: 'recovery' }
+        );
+      }
+    } else if (backendRetired && backendRetired !== expected.allowRetiredBy) {
+      throw new MemoryStoreIntegrityError(
+        'STORAGE_BACKEND_STALE',
+        `SQLite DB "${dbPath}" is retired (${backendRetired}); refusing to accept it as an authoritative migration source.`,
+        { outcome: 'definite_failure', operation: 'recovery' }
+      );
     }
+
+    if (expected.requireUnmarkedLegacy) {
+      if (metaOwner !== undefined || metaGen !== undefined || backendRetired !== undefined) {
+        throw new MemoryStoreIntegrityError(
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite DB "${dbPath}" carries ownership/retirement metadata while storage-backend.json is missing. Refusing to treat it as an unmarked legacy DB.`,
+          { outcome: 'definite_failure', operation: 'recovery' }
+        );
+      }
+    }
+
+    if (expected.ownershipId !== undefined && metaOwner !== expected.ownershipId) {
+      throw new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `SQLite ownership mismatch on "${dbPath}": expected ${expected.ownershipId}, found ${metaOwner ?? 'missing'}.`,
+        { outcome: 'definite_failure', operation: 'recovery' }
+      );
+    }
+
+    if (expected.generation !== undefined && metaGen !== undefined && metaGen !== expected.generation) {
+      throw new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `SQLite generation mismatch on "${dbPath}": expected gen ${expected.generation}, found gen ${metaGen}.`,
+        { outcome: 'definite_failure', operation: 'recovery' }
+      );
+    }
+
     const sourceJsonSha256 = (db.prepare("SELECT value FROM meta WHERE key = 'source_json_sha256'").get() as { value: string } | undefined)?.value;
     const sourceTombstonesSha256 = (db.prepare("SELECT value FROM meta WHERE key = 'source_tombstones_sha256'").get() as { value: string } | undefined)?.value;
     const rows = db.prepare('SELECT payload_json FROM memories ORDER BY rowid ASC').all() as Array<{ payload_json: string }>;
@@ -149,10 +205,21 @@ function verifyFtsDatabase(dbPath: string, expectedOwnershipId?: string): {
       invalidAt: r.invalid_at,
       ...(r.superseded_by ? { supersededBy: r.superseded_by } : {})
     }));
-    return { records, tombstones, ownershipId: metaOwner, sourceJsonSha256, sourceTombstonesSha256 };
+    return { records, tombstones, ownershipId: metaOwner, ownershipGeneration: metaGen, backendRetired, sourceJsonSha256, sourceTombstonesSha256 };
   } finally {
     db.close();
   }
+}
+
+function validateMarkerMatchesDbExpectation(marker: StorageBackendMarker): {
+  ownershipId?: string;
+  generation?: number;
+  requireUnmarkedLegacy?: boolean;
+} {
+  if (marker.ownershipId !== undefined) {
+    return { ownershipId: marker.ownershipId, generation: marker.generation };
+  }
+  return {};
 }
 
 function removeIfExists(filePath: string): void {
@@ -183,6 +250,22 @@ function cleanupJsonMigrationLeftovers(memoryDir: string): void {
   }
 }
 
+function rejectConflict(
+  state: string,
+  memoryDir: string,
+  detail: string
+): never {
+  throw new MemoryStoreIntegrityError(
+    'MEMORY_STORE_UNREADABLE',
+    `Cannot migrate in state "${state}" (${memoryDir}): ${detail} All existing files were preserved unmodified.`,
+    {
+      outcome: 'definite_failure',
+      operation: 'recovery',
+      recoveryGuidance: 'Inspect `hypersabmemory storage status --json` and restore/reconcile authoritative backups before retrying.'
+    }
+  );
+}
+
 export function migrateJsonToFts5(workspaceDir: string, options?: { dryRun?: boolean }): MigrationReport {
   const dryRun = options?.dryRun === true;
   const memoryDir = path.join(workspaceDir, '.hypersabmemory');
@@ -197,113 +280,170 @@ export function migrateJsonToFts5(workspaceDir: string, options?: { dryRun?: boo
   fs.mkdirSync(memoryDir, { recursive: true });
 
   return withFileLock(lockPath, () => {
-    const existingMig = readMigrationMarker(memoryDir);
-    if (existingMig) {
-      if (existingMig.direction !== 'json-to-fts5') {
-        throw new MemoryStoreIntegrityError(
-          'STORAGE_MIGRATION_IN_PROGRESS',
-          `Interrupted reverse migration (${existingMig.direction}, phase: ${existingMig.phase}) is active in "${memoryDir}".`,
-          {
-            outcome: 'uncertain',
-            operation: 'recovery',
-            recoveryGuidance: 'Re-run `hypersabmemory storage migrate --to-json` first to finish or reconcile the interrupted migration.'
-          }
+    const cls = classifyBackendState(memoryDir);
+
+    switch (cls.state) {
+      case 'migration_corrupt':
+        throw cls.migrationError!;
+      case 'marker_corrupt':
+        throw cls.markerError!;
+      case 'conflict_fts5_missing_db':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Ownership marker specifies "fts5"${cls.marker?.ownershipId ? ` (ownershipId=${cls.marker.ownershipId}, gen=${cls.marker.generation ?? 'unknown'})` : ''} but "${targetDb}" is missing${cls.walOrShmPresent ? ' (orphaned WAL/SHM present)' : ''}. Refusing to reconstruct SQLite from obsolete JSON.`
         );
-      }
-      if (dryRun) {
-        throw new MemoryStoreIntegrityError(
-          'STORAGE_MIGRATION_IN_PROGRESS',
-          `Interrupted json-to-fts5 migration (phase: ${existingMig.phase}) detected; run without --dry-run to recover cleanly.`,
-          { outcome: 'uncertain', operation: 'recovery' }
+      case 'conflict_json_with_fts5_artifacts':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Ownership marker specifies "json" while SQLite FTS5 artifact(s) exist on disk.`
         );
-      }
-      const markerNow = readBackendMarker(memoryDir);
-      // Case A: marker was already installed, only migration marker removal remained.
-      if (markerNow?.backend === 'fts5' && markerNow.ownershipId === existingMig.ownershipId && hasFtsMemoryData(memoryDir)) {
-        const verified = verifyFtsDatabase(targetDb, existingMig.ownershipId);
-        removeMigrationMarker(memoryDir);
+      case 'conflict_unmarked_both':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Both JSON and SQLite FTS5 artifacts exist without an ownership marker.`
+        );
+      case 'conflict_unmarked_orphan_wal':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Orphaned WAL/SHM sidecar exists without "${targetDb}".`
+        );
+      case 'unmarked_fts5_only':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `"${targetDb}" already exists without an ownership marker. Refusing to overwrite existing database.`
+        );
+      case 'fts5_authoritative': {
+        // Idempotency ONLY after full DB integrity + ownershipId + generation + retirement verification.
+        const verified = inspectAndVerifyFtsDb(targetDb, validateMarkerMatchesDbExpectation(cls.marker!));
         const counts = countByStatus(verified.records);
         return {
           direction: 'json-to-fts5',
-          dryRun: false,
+          dryRun,
           alreadyMigrated: true,
-          recoveredInterrupted: true,
           ...counts,
           tombstonesVerified: verified.tombstones.length,
           backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
-          sourceSha256: verified.sourceJsonSha256,
-          sourceTombstonesSha256: verified.sourceTombstonesSha256,
+          sourceSha256: cls.marker?.sourceJsonSha256 ?? verified.sourceJsonSha256,
+          sourceTombstonesSha256: cls.marker?.sourceTombstonesSha256 ?? verified.sourceTombstonesSha256,
           recordsDigest: computeRecordsDigest(verified.records),
-          ownershipId: existingMig.ownershipId,
-          generation: markerNow.generation,
+          ownershipId: cls.marker?.ownershipId,
+          generation: cls.marker?.generation,
           targetPath: targetDb
         };
       }
-      // Case B: targetDb was already promoted before SIGKILL, marker not yet installed.
-      if (hasFtsMemoryData(memoryDir)) {
-        const verified = verifyFtsDatabase(targetDb, existingMig.ownershipId);
-        writeBackendMarker(memoryDir, {
-          schemaVersion: 1,
-          backend: 'fts5',
-          generation: existingMig.generation,
-          ownershipId: existingMig.ownershipId,
-          updatedAt: new Date().toISOString(),
-          ...(verified.sourceJsonSha256 ? { sourceJsonSha256: verified.sourceJsonSha256 } : {}),
-          ...(verified.sourceTombstonesSha256 ? { sourceTombstonesSha256: verified.sourceTombstonesSha256 } : {})
-        });
+      case 'migration_active': {
+        const mig = cls.migration!;
+        if (mig.direction !== 'json-to-fts5') {
+          throw new MemoryStoreIntegrityError(
+            'STORAGE_MIGRATION_IN_PROGRESS',
+            `Interrupted reverse migration (${mig.direction}, phase: ${mig.phase}) is active in "${memoryDir}".`,
+            {
+              outcome: 'uncertain',
+              operation: 'recovery',
+              recoveryGuidance: 'Re-run `hypersabmemory storage migrate --to-json` first to finish or reconcile the interrupted migration.'
+            }
+          );
+        }
+        if (dryRun) {
+          throw new MemoryStoreIntegrityError(
+            'STORAGE_MIGRATION_IN_PROGRESS',
+            `Interrupted json-to-fts5 migration (phase: ${mig.phase}) detected; run without --dry-run to recover cleanly.`,
+            { outcome: 'uncertain', operation: 'recovery' }
+          );
+        }
+        if (cls.marker?.generation !== undefined && cls.marker.generation > mig.generation) {
+          rejectConflict(
+            cls.state,
+            memoryDir,
+            `Stale migration marker (gen ${mig.generation}) conflicts with newer backend marker (gen ${cls.marker.generation}).`
+          );
+        }
+        if (cls.marker?.backend === 'fts5' && cls.marker.ownershipId !== mig.ownershipId) {
+          rejectConflict(
+            cls.state,
+            memoryDir,
+            `Migration marker ownershipId (${mig.ownershipId}) conflicts with backend marker ownershipId (${cls.marker.ownershipId}).`
+          );
+        }
+        // Case A: marker already installed for this migration, only migration marker removal remained.
+        if (cls.marker?.backend === 'fts5' && cls.marker.ownershipId === mig.ownershipId) {
+          if (!cls.dbPresent) {
+            rejectConflict(
+              cls.state,
+              memoryDir,
+              `Migration marker and FTS5 ownership marker exist, but "${targetDb}" is missing. Refusing to rebuild from obsolete JSON.`
+            );
+          }
+          const verified = inspectAndVerifyFtsDb(targetDb, { ownershipId: mig.ownershipId, generation: mig.generation });
+          removeMigrationMarker(memoryDir);
+          const counts = countByStatus(verified.records);
+          return {
+            direction: 'json-to-fts5',
+            dryRun: false,
+            alreadyMigrated: true,
+            recoveredInterrupted: true,
+            ...counts,
+            tombstonesVerified: verified.tombstones.length,
+            backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
+            sourceSha256: verified.sourceJsonSha256,
+            sourceTombstonesSha256: verified.sourceTombstonesSha256,
+            recordsDigest: computeRecordsDigest(verified.records),
+            ownershipId: mig.ownershipId,
+            generation: cls.marker.generation,
+            targetPath: targetDb
+          };
+        }
+        // Case B: targetDb was already renamed before crash, marker not yet installed.
+        if (cls.dbPresent) {
+          const verified = inspectAndVerifyFtsDb(targetDb, { ownershipId: mig.ownershipId, generation: mig.generation });
+          writeBackendMarker(memoryDir, {
+            schemaVersion: 1,
+            backend: 'fts5',
+            generation: mig.generation,
+            ownershipId: mig.ownershipId,
+            updatedAt: new Date().toISOString(),
+            ...(verified.sourceJsonSha256 ? { sourceJsonSha256: verified.sourceJsonSha256 } : {}),
+            ...(verified.sourceTombstonesSha256 ? { sourceTombstonesSha256: verified.sourceTombstonesSha256 } : {})
+          });
+          removeMigrationMarker(memoryDir);
+          const counts = countByStatus(verified.records);
+          return {
+            direction: 'json-to-fts5',
+            dryRun: false,
+            recoveredInterrupted: true,
+            ...counts,
+            tombstonesVerified: verified.tombstones.length,
+            backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
+            sourceSha256: verified.sourceJsonSha256,
+            sourceTombstonesSha256: verified.sourceTombstonesSha256,
+            recordsDigest: computeRecordsDigest(verified.records),
+            ownershipId: mig.ownershipId,
+            generation: mig.generation,
+            targetPath: targetDb
+          };
+        }
+        // Case C: orphaned WAL/SHM without targetDb -> refuse!
+        if (cls.walOrShmPresent) {
+          rejectConflict(cls.state, memoryDir, `Orphaned WAL/SHM exists without "${targetDb}".`);
+        }
+        // Case D: crashed before renameSync(stagingDb, targetDb); JSON is still authoritative.
+        for (const leftover of [stagingDb, `${stagingDb}-wal`, `${stagingDb}-shm`]) {
+          removeIfExists(leftover);
+        }
         removeMigrationMarker(memoryDir);
-        const counts = countByStatus(verified.records);
-        return {
-          direction: 'json-to-fts5',
-          dryRun: false,
-          recoveredInterrupted: true,
-          ...counts,
-          tombstonesVerified: verified.tombstones.length,
-          backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
-          sourceSha256: verified.sourceJsonSha256,
-          sourceTombstonesSha256: verified.sourceTombstonesSha256,
-          recordsDigest: computeRecordsDigest(verified.records),
-          ownershipId: existingMig.ownershipId,
-          generation: existingMig.generation,
-          targetPath: targetDb
-        };
+        break;
       }
-      // Case C: crashed before renameSync(stagingDb, targetDb); JSON is still authoritative.
-      for (const leftover of [stagingDb, `${stagingDb}-wal`, `${stagingDb}-shm`]) {
-        removeIfExists(leftover);
-      }
-      removeMigrationMarker(memoryDir);
+      case 'empty':
+      case 'json_authoritative':
+        break;
     }
 
-    const currentMarker = readBackendMarker(memoryDir);
-    // Idempotency: already cleanly owned by FTS5.
-    if (currentMarker?.backend === 'fts5' && hasFtsMemoryData(memoryDir)) {
-      const verified = verifyFtsDatabase(targetDb, currentMarker.ownershipId);
-      const counts = countByStatus(verified.records);
-      return {
-        direction: 'json-to-fts5',
-        dryRun,
-        alreadyMigrated: true,
-        ...counts,
-        tombstonesVerified: verified.tombstones.length,
-        backupPath: fs.existsSync(backupPath) ? backupPath : undefined,
-        sourceSha256: currentMarker.sourceJsonSha256 ?? verified.sourceJsonSha256,
-        sourceTombstonesSha256: currentMarker.sourceTombstonesSha256 ?? verified.sourceTombstonesSha256,
-        recordsDigest: computeRecordsDigest(verified.records),
-        ownershipId: currentMarker.ownershipId,
-        generation: currentMarker.generation,
-        targetPath: targetDb
-      };
-    }
-
-    // Refuse orphaned DB without matching FTS5 marker.
-    if (hasFtsMemoryData(memoryDir)) {
-      throw new MemoryStoreIntegrityError(
-        'MEMORY_STORE_UNREADABLE',
-        `Target SQLite DB "${targetDb}" already exists without an FTS5 ownership marker. Refusing to overwrite existing database.`,
-        { outcome: 'definite_failure', operation: 'recovery' }
-      );
-    }
+    const currentMarker = cls.state === 'migration_active' ? readBackendMarker(memoryDir) : cls.marker;
 
     // Authoritative single-lock snapshot: records, tombstones, raw bytes & SHA-256 come from ONE lock hold!
     const jsonStore = new SqliteStore(memoryDir, true, { skipOwnershipCheck: true });
@@ -386,6 +526,7 @@ export function migrateJsonToFts5(workspaceDir: string, options?: { dryRun?: boo
           }
         }
         db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('ownership_id', ?)").run(nextOwnershipId);
+        db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('ownership_generation', ?)").run(String(nextGeneration));
         if (sourceSha256) {
           db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('source_json_sha256', ?)").run(sourceSha256);
         }
@@ -418,7 +559,6 @@ export function migrateJsonToFts5(workspaceDir: string, options?: { dryRun?: boo
 
       db.pragma('wal_checkpoint(TRUNCATE)');
       db.close();
-      // Ensure WAL/SHM sidecars are gone before single-file atomic rename.
       removeIfExists(`${stagingDb}-wal`);
       removeIfExists(`${stagingDb}-shm`);
     } catch (err) {
@@ -459,7 +599,6 @@ export function migrateJsonToFts5(workspaceDir: string, options?: { dryRun?: boo
       });
       removeMigrationMarker(memoryDir);
     } catch (err) {
-      // Check whether marker actually committed before deciding to roll back targetDb.
       let markerCommitted = false;
       try {
         const m = readBackendMarker(memoryDir);
@@ -516,104 +655,162 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
   fs.mkdirSync(memoryDir, { recursive: true });
 
   return withFileLock(lockPath, () => {
-    const existingMig = readMigrationMarker(memoryDir);
-    if (existingMig && existingMig.direction !== 'fts5-to-json') {
-      throw new MemoryStoreIntegrityError(
-        'STORAGE_MIGRATION_IN_PROGRESS',
-        `Interrupted forward migration (${existingMig.direction}, phase: ${existingMig.phase}) is active in "${memoryDir}".`,
-        {
-          outcome: 'uncertain',
-          operation: 'recovery',
-          recoveryGuidance: 'Re-run `hypersabmemory storage migrate --to-fts5` first to finish or reconcile the interrupted migration.'
-        }
-      );
-    }
+    const cls = classifyBackendState(memoryDir);
 
-    // Recovery for post-marker / cleanup_pending interruption (including SIGKILL right after marker install).
-    if (existingMig) {
-      const markerNow = readBackendMarker(memoryDir);
-      const markerAlreadySwitched =
-        markerNow?.backend === 'json' &&
-        markerNow.ownershipId === existingMig.ownershipId &&
-        fs.existsSync(jsonPath);
-      if (existingMig.phase === 'cleanup_pending' || existingMig.phase === 'marker_installed' || markerAlreadySwitched) {
-        if (dryRun) {
-          throw new MemoryStoreIntegrityError(
-            'STORAGE_MIGRATION_IN_PROGRESS',
-            `Interrupted fts5-to-json migration (phase: ${existingMig.phase}) detected; run without --dry-run to finish cleanup.`,
-            { outcome: 'uncertain', operation: 'recovery' }
-          );
-        }
-        const jsonBuf = fs.readFileSync(jsonPath);
-        if (existingMig.sourceSha256 && sha256Buf(jsonBuf) !== existingMig.sourceSha256) {
-          throw new MemoryStoreIntegrityError(
-            'MEMORY_STORE_UNREADABLE',
-            `JSON store SHA-256 mismatch during interrupted reverse-migration cleanup.`,
-            { outcome: 'uncertain', operation: 'recovery' }
-          );
-        }
-        const cleaned = cleanupFtsArtifacts(dbPath);
-        if (!cleaned.allRemoved) {
-          throw new MemoryStoreIntegrityError(
-            'RECOVERY_LOCK_UNAVAILABLE',
-            `JSON store is authoritative, but "${dbPath}" is still open by another process; close active connections and re-run \`hypersabmemory storage migrate --to-json\`.`,
-            { cause: cleaned.busyError, outcome: 'uncertain', operation: 'recovery', reason: 'held' }
-          );
-        }
-        removeMigrationMarker(memoryDir);
-        const records = JSON.parse(jsonBuf.toString('utf-8')) as MemoryRecord[];
-        const tombCount = fs.existsSync(tombPath)
-          ? fs.readFileSync(tombPath, 'utf-8').split('\n').filter((l) => l.trim().length > 0).length
-          : 0;
-        const counts = countByStatus(records);
+    switch (cls.state) {
+      case 'migration_corrupt':
+        throw cls.migrationError!;
+      case 'marker_corrupt':
+        throw cls.markerError!;
+      case 'conflict_fts5_missing_db':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Ownership marker specifies "fts5" but "${dbPath}" is missing${cls.walOrShmPresent ? ' (orphaned WAL/SHM present)' : ''}. Refusing fallback to obsolete JSON.`
+        );
+      case 'conflict_json_with_fts5_artifacts':
+        // Exact Codex P0-2 closure: NEVER accept an obsolete/restored DB over authoritative JSON!
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Ownership marker specifies "json"${cls.marker?.ownershipId ? ` (ownershipId=${cls.marker.ownershipId}, gen=${cls.marker.generation ?? 'unknown'})` : ''} while SQLite FTS5 artifact(s) exist on disk. Refusing to overwrite authoritative JSON with an obsolete, restored, or conflicting database.`
+        );
+      case 'conflict_unmarked_both':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Both JSON and SQLite FTS5 artifacts exist without an ownership marker. Refusing to overwrite JSON.`
+        );
+      case 'conflict_unmarked_orphan_wal':
+        rejectConflict(
+          cls.state,
+          memoryDir,
+          `Orphaned WAL/SHM sidecar exists without "${dbPath}".`
+        );
+      case 'empty':
+      case 'json_authoritative': {
+        // Idempotency: cleanly owned by JSON (or empty) with zero SQLite artifacts present.
+        const jsonStore = new SqliteStore(memoryDir, true, { skipOwnershipCheck: true });
+        const snap = jsonStore.inspectHealthUnderLock();
+        const counts = countByStatus(snap.records);
         return {
           direction: 'fts5-to-json',
-          dryRun: false,
+          dryRun,
           alreadyMigrated: true,
-          recoveredInterrupted: true,
           ...counts,
-          tombstonesVerified: tombCount,
-          backupPath: fs.existsSync(dbBackup) ? dbBackup : undefined,
-          sourceSha256: existingMig.sourceSha256,
-          recordsDigest: computeRecordsDigest(records),
-          ownershipId: existingMig.ownershipId,
-          generation: existingMig.generation,
+          tombstonesVerified: snap.tombstones.length,
+          sourceSha256: snap.sourceSha256,
+          recordsDigest: computeRecordsDigest(snap.records),
+          ownershipId: cls.marker?.ownershipId,
+          generation: cls.marker?.generation,
           targetPath: jsonPath
         };
       }
-    }
-
-    const currentMarker = readBackendMarker(memoryDir);
-    // Idempotency: already cleanly owned by JSON with no FTS5 DB present.
-    if (!hasFtsMemoryData(memoryDir) && !existingMig) {
-      if (currentMarker?.backend === 'fts5') {
-        throw new MemoryStoreIntegrityError(
-          'MEMORY_STORE_UNREADABLE',
-          `Backend marker specifies "fts5" but "${dbPath}" is missing. Refusing silent fallback to obsolete JSON.`,
-          { outcome: 'definite_failure', operation: 'recovery' }
-        );
+      case 'unmarked_fts5_only': {
+        // Permit ONLY truly unmarked legacy DBs (no ownership_id, no ownership_generation, no backend_retired).
+        inspectAndVerifyFtsDb(dbPath, { requireUnmarkedLegacy: true });
+        break;
       }
-      const jsonStore = new SqliteStore(memoryDir, true, { skipOwnershipCheck: true });
-      const snap = jsonStore.inspectHealthUnderLock();
-      const counts = countByStatus(snap.records);
-      return {
-        direction: 'fts5-to-json',
-        dryRun,
-        alreadyMigrated: true,
-        ...counts,
-        tombstonesVerified: snap.tombstones.length,
-        sourceSha256: snap.sourceSha256,
-        recordsDigest: computeRecordsDigest(snap.records),
-        ownershipId: currentMarker?.ownershipId,
-        generation: currentMarker?.generation,
-        targetPath: jsonPath
-      };
+      case 'fts5_authoritative': {
+        // Validate ownershipId + generation + unretired state BEFORE accepting DB as migration source.
+        inspectAndVerifyFtsDb(dbPath, validateMarkerMatchesDbExpectation(cls.marker!));
+        break;
+      }
+      case 'migration_active': {
+        const mig = cls.migration!;
+        if (mig.direction !== 'fts5-to-json') {
+          throw new MemoryStoreIntegrityError(
+            'STORAGE_MIGRATION_IN_PROGRESS',
+            `Interrupted forward migration (${mig.direction}, phase: ${mig.phase}) is active in "${memoryDir}".`,
+            {
+              outcome: 'uncertain',
+              operation: 'recovery',
+              recoveryGuidance: 'Re-run `hypersabmemory storage migrate --to-fts5` first to finish or reconcile the interrupted migration.'
+            }
+          );
+        }
+        if (cls.marker?.generation !== undefined && cls.marker.generation > mig.generation) {
+          rejectConflict(
+            cls.state,
+            memoryDir,
+            `Stale reverse migration marker (gen ${mig.generation}) conflicts with newer backend marker (gen ${cls.marker.generation}).`
+          );
+        }
+        const markerAlreadySwitched =
+          cls.marker?.backend === 'json' &&
+          cls.marker.ownershipId === mig.ownershipId &&
+          fs.existsSync(jsonPath);
+        if (mig.phase === 'cleanup_pending' || mig.phase === 'marker_installed' || markerAlreadySwitched) {
+          if (dryRun) {
+            throw new MemoryStoreIntegrityError(
+              'STORAGE_MIGRATION_IN_PROGRESS',
+              `Interrupted fts5-to-json migration (phase: ${mig.phase}) detected; run without --dry-run to finish cleanup.`,
+              { outcome: 'uncertain', operation: 'recovery' }
+            );
+          }
+          if (!markerAlreadySwitched) {
+            rejectConflict(
+              cls.state,
+              memoryDir,
+              `Reverse migration marker is in phase "${mig.phase}" but matching JSON ownership marker/store is missing.`
+            );
+          }
+          const jsonBuf = fs.readFileSync(jsonPath);
+          if (mig.sourceSha256 && sha256Buf(jsonBuf) !== mig.sourceSha256) {
+            rejectConflict(cls.state, memoryDir, `JSON store SHA-256 mismatch during interrupted reverse-migration cleanup.`);
+          }
+          // Verify any remaining memories.db was retired by THIS exact migration before deleting it!
+          if (cls.dbPresent) {
+            inspectAndVerifyFtsDb(dbPath, { mustBeRetiredBy: mig.ownershipId });
+          }
+          const cleaned = cleanupFtsArtifacts(dbPath);
+          if (!cleaned.allRemoved) {
+            throw new MemoryStoreIntegrityError(
+              'RECOVERY_LOCK_UNAVAILABLE',
+              `JSON store is authoritative, but "${dbPath}" is still open by another process; close active connections and re-run \`hypersabmemory storage migrate --to-json\`.`,
+              { cause: cleaned.busyError, outcome: 'uncertain', operation: 'recovery', reason: 'held' }
+            );
+          }
+          removeMigrationMarker(memoryDir);
+          const records = JSON.parse(jsonBuf.toString('utf-8')) as MemoryRecord[];
+          const tombCount = fs.existsSync(tombPath)
+            ? fs.readFileSync(tombPath, 'utf-8').split('\n').filter((l) => l.trim().length > 0).length
+            : 0;
+          const counts = countByStatus(records);
+          return {
+            direction: 'fts5-to-json',
+            dryRun: false,
+            alreadyMigrated: true,
+            recoveredInterrupted: true,
+            ...counts,
+            tombstonesVerified: tombCount,
+            backupPath: fs.existsSync(dbBackup) ? dbBackup : undefined,
+            sourceSha256: mig.sourceSha256,
+            recordsDigest: computeRecordsDigest(records),
+            ownershipId: mig.ownershipId,
+            generation: mig.generation,
+            targetPath: jsonPath
+          };
+        }
+        // Phase === 'promoting' and marker still points at FTS5 (or absent): validate DB before resuming.
+        if (!cls.dbPresent) {
+          rejectConflict(cls.state, memoryDir, `Reverse migration is promoting but "${dbPath}" is missing.`);
+        }
+        if (cls.marker?.backend === 'fts5' && cls.marker.ownershipId !== undefined) {
+          inspectAndVerifyFtsDb(dbPath, {
+            ownershipId: cls.marker.ownershipId,
+            generation: cls.marker.generation,
+            allowRetiredBy: mig.ownershipId
+          });
+        } else {
+          inspectAndVerifyFtsDb(dbPath, { allowRetiredBy: mig.ownershipId });
+        }
+        break;
+      }
     }
 
-    if (!fs.existsSync(dbPath)) {
-      throw new Error(`No SQLite FTS5 database found at "${dbPath}".`);
-    }
-
+    const existingMig = cls.state === 'migration_active' ? cls.migration : null;
+    const currentMarker = cls.marker;
     const nextGeneration = existingMig ? existingMig.generation : (currentMarker?.generation ?? 0) + 1;
     const nextOwnershipId = existingMig ? existingMig.ownershipId : crypto.randomUUID();
     const BetterSqlite3 = loadBetterSqlite3();
@@ -631,7 +828,7 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
       db.pragma('synchronous = FULL');
       db.pragma('foreign_keys = ON');
 
-      // Hold BEGIN IMMEDIATE so concurrent FTS5 writers block while reading & retiring DB!
+      // Hold BEGIN IMMEDIATE so concurrent FTS5 writers block while validating, reading & retiring DB!
       db.exec('BEGIN IMMEDIATE');
       const retiredRow = db.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined;
       if (retiredRow) {
@@ -644,6 +841,22 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
             `SQLite FTS5 database "${dbPath}" is already retired (${retiredRow.value}) by another migration.`,
             { outcome: 'uncertain', operation: 'recovery' }
           );
+        }
+      }
+
+      // Re-verify ownershipId and generation INSIDE BEGIN IMMEDIATE against marker (no TOCTOU swap!).
+      if (currentMarker?.ownershipId !== undefined) {
+        const dbOwner = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)?.value;
+        if (dbOwner !== currentMarker.ownershipId) {
+          db.exec('ROLLBACK');
+          rejectConflict('fts5_authoritative', memoryDir, `DB ownership_id (${dbOwner ?? 'missing'}) does not match marker (${currentMarker.ownershipId}).`);
+        }
+      }
+      if (currentMarker?.generation !== undefined) {
+        const dbGenRaw = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)?.value;
+        if (dbGenRaw !== undefined && Number(dbGenRaw) !== currentMarker.generation) {
+          db.exec('ROLLBACK');
+          rejectConflict('fts5_authoritative', memoryDir, `DB ownership_generation (${dbGenRaw}) does not match marker (${currentMarker.generation}).`);
         }
       }
 
@@ -750,7 +963,7 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
       throw err;
     }
 
-    // SQLite is now durably retired (`backend_retired`). Create self-contained consistent backup via VACUUM INTO (captures all WAL frames).
+    // Create self-contained WAL-consistent backup via VACUUM INTO.
     try {
       removeIfExists(dbBackupTmp);
       db.prepare('VACUUM INTO ?').run(dbBackupTmp);
@@ -781,7 +994,7 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
     cleanupJsonMigrationLeftovers(memoryDir);
     fsyncDirBestEffort(memoryDir);
 
-    // Install JSON ownership marker with incremented generation + fresh ownershipId so pre-migration stale JSON engines fail closed!
+    // Install JSON ownership marker with incremented generation + fresh ownershipId.
     writeBackendMarker(memoryDir, {
       schemaVersion: 1,
       backend: 'json',
@@ -792,8 +1005,6 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
       ...(tombSha256 ? { sourceTombstonesSha256: tombSha256 } : {})
     });
 
-    // Attempt removing retired live DB files. If another process still holds an open handle on Windows (EBUSY),
-    // stay fenced in `cleanup_pending` until handles close and operator re-runs `storage migrate --to-json`.
     const cleaned = cleanupFtsArtifacts(dbPath);
     if (!cleaned.allRemoved) {
       writeMigrationMarker(memoryDir, {

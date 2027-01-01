@@ -376,15 +376,28 @@ export class FtsStore {
         );
       }
       const dbOwner = db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined;
-      if (marker?.ownershipId && dbOwner?.value && dbOwner.value !== marker.ownershipId) {
+      const dbGenRow = db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined;
+      if (marker?.ownershipId && dbOwner?.value !== marker.ownershipId) {
         this.close();
         throw new MemoryStoreIntegrityError(
-          'STORAGE_BACKEND_STALE',
-          `SQLite FTS5 ownership mismatch between marker (${marker.ownershipId}) and DB (${dbOwner.value}).`,
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite FTS5 ownership mismatch between marker (${marker.ownershipId}) and DB (${dbOwner?.value ?? 'missing'}). Refusing to trust potentially restored or stale database.`,
           {
             outcome: 'definite_failure',
             operation,
-            recoveryGuidance: 'Run `hypersabmemory storage status` and reopen once migration/recovery is complete.'
+            recoveryGuidance: 'Preserve all files and restore the matching memories.db backup for the current storage-backend.json ownershipId/generation.'
+          }
+        );
+      }
+      if (marker?.generation !== undefined && dbGenRow?.value !== undefined && Number(dbGenRow.value) !== marker.generation) {
+        this.close();
+        throw new MemoryStoreIntegrityError(
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite FTS5 generation mismatch between marker (gen ${marker.generation}) and DB (gen ${dbGenRow.value}). Refusing to trust potentially restored or stale database.`,
+          {
+            outcome: 'definite_failure',
+            operation,
+            recoveryGuidance: 'Preserve all files and restore the matching memories.db backup for the current generation.'
           }
         );
       }
@@ -436,8 +449,17 @@ export class FtsStore {
           const existingMarker = readBackendMarker(this.memoryDir);
           if (!existingMarker) {
             const dbOwner = db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined;
+            const retiredRow = db.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined;
+            if (retiredRow) {
+              throw new MemoryStoreIntegrityError(
+                'STORAGE_BACKEND_STALE',
+                `SQLite FTS5 database "${this.dbPath}" is retired (${retiredRow.value}) and cannot be re-adopted without a marker.`,
+                { outcome: 'definite_failure', operation: 'setAndSupersede' }
+              );
+            }
             const ownershipId = dbOwner?.value ?? crypto.randomUUID();
             db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('ownership_id', ?)").run(ownershipId);
+            db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('ownership_generation', '1')").run();
             writeBackendMarker(this.memoryDir, {
               schemaVersion: 1,
               backend: 'fts5',

@@ -855,4 +855,216 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
     // Avoid unused warning on walMemDir.
     expect(fs.existsSync(walMemDir)).toBe(true);
   });
+
+  it('Codex P0-1 & P0-2 + exhaustive backend-state authority matrix fail closed without data loss or resurrection', async () => {
+    const { classifyBackendState, readBackendMarker, writeBackendMarker, writeMigrationMarker } = await import('../src/memory/storageBackend.js');
+    const { createRequire } = await import('node:module');
+    const req = createRequire(import.meta.url);
+    const BetterSqlite3 = req('better-sqlite3') as typeof import('better-sqlite3');
+
+    // === Exact Codex P0-1 CLI reproduction: missing authoritative memories.db ===
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const j = new TemporalMemoryEngine(dir, { backend: 'json' });
+      const d1 = j.remember('decision', 'P01_D1_ORIGINAL', ['p01']);
+      j.close();
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5'], { cwd: dir, encoding: 'utf-8' }).status).toBe(0);
+
+      const ftsEnv = { ...process.env, HYPERSABMEMORY_STORAGE: 'fts5' };
+      const f = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+      const d2 = f.remember('decision', 'P01_D2_NEWER', ['p01']);
+      f.forget(d1.id);
+      expect(f.getActive().map((r) => r.id)).toEqual([d2.id]);
+      f.close();
+
+      // Move memories.db aside to simulate unavailability.
+      const savedDb = path.join(dir, 'saved-memories.db');
+      fs.renameSync(path.join(memDir, 'memories.db'), savedDb);
+      const markerBefore = fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8');
+      const jsonBefore = fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8');
+
+      expect(classifyBackendState(memDir).state).toBe('conflict_fts5_missing_db');
+
+      // CLI migrate --to-fts5 (normal + --dry-run) MUST reject and preserve all files!
+      const migFail = spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5'], { cwd: dir, encoding: 'utf-8' });
+      expect(migFail.status).toBe(1);
+      expect(migFail.stderr + migFail.stdout).toContain('conflict_fts5_missing_db');
+      const migDry = spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5', '--dry-run'], { cwd: dir, encoding: 'utf-8' });
+      expect(migDry.status).toBe(1);
+      const revFail = spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json'], { cwd: dir, encoding: 'utf-8' });
+      expect(revFail.status).toBe(1);
+      // FtsStore write must NOT silently initialize a brand-new empty DB under FTS5 marker!
+      expect(() => new TemporalMemoryEngine(dir, { backend: 'fts5' })).toThrow(MemoryStoreIntegrityError);
+      expect(() => new TemporalMemoryEngine(dir, { backend: 'json' })).toThrow(MemoryStoreIntegrityError);
+      expect(fs.existsSync(path.join(memDir, 'memories.db'))).toBe(false);
+      expect(fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8')).toBe(markerBefore);
+      expect(fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8')).toBe(jsonBefore);
+
+      // Restoring the matching DB recovers ONLY D2 (D1 stays forgotten!).
+      fs.renameSync(savedDb, path.join(memDir, 'memories.db'));
+      const restored = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+      expect(restored.getActive().map((r) => r.id)).toEqual([d2.id]);
+      expect(restored.query('P01_D1_ORIGINAL', 10)).toEqual([]);
+      restored.close();
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'status'], { cwd: dir, encoding: 'utf-8', env: ftsEnv }).status).toBe(0);
+    }
+
+    // === Exact Codex P0-2 CLI reproduction: obsolete restored DB alongside newer JSON ===
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const j = new TemporalMemoryEngine(dir, { backend: 'json' });
+      const d1 = j.remember('decision', 'P02_D1_OLD', ['p02']);
+      j.close();
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5'], { cwd: dir, encoding: 'utf-8' }).status).toBe(0);
+
+      const f = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+      f.remember('decision', 'P02_D2_FTS', ['p02']);
+      f.close();
+      // Save a consistent backup copy of memories.db (unretired!).
+      const oldCopy = path.join(dir, 'old-memories.db');
+      const srcDb = new BetterSqlite3(path.join(memDir, 'memories.db'), { readonly: true });
+      srcDb.prepare('VACUUM INTO ?').run(oldCopy);
+      srcDb.close();
+
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json'], { cwd: dir, encoding: 'utf-8' }).status).toBe(0);
+      const j2 = new TemporalMemoryEngine(dir, { backend: 'json' });
+      const d3 = j2.remember('decision', 'P02_D3_NEWER_JSON', ['p02']);
+      j2.forget(d1.id);
+      j2.close();
+      const newerJsonBytes = fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8');
+      const newerMarkerBytes = fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8');
+
+      // Restore obsolete unretired DB copy alongside newer JSON.
+      fs.copyFileSync(oldCopy, path.join(memDir, 'memories.db'));
+      expect(classifyBackendState(memDir).state).toBe('conflict_json_with_fts5_artifacts');
+
+      // CLI migrate --to-json AND --to-fts5 (normal + dry-run) MUST reject and preserve everything!
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json'], { cwd: dir, encoding: 'utf-8' }).status).toBe(1);
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json', '--dry-run'], { cwd: dir, encoding: 'utf-8' }).status).toBe(1);
+      expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5'], { cwd: dir, encoding: 'utf-8' }).status).toBe(1);
+      expect(() => new TemporalMemoryEngine(dir, { backend: 'json' })).toThrow(MemoryStoreIntegrityError);
+      expect(() => new TemporalMemoryEngine(dir, { backend: 'fts5' })).toThrow(MemoryStoreIntegrityError);
+      expect(fs.readFileSync(path.join(memDir, 'memory_store.json'), 'utf-8')).toBe(newerJsonBytes);
+      expect(fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8')).toBe(newerMarkerBytes);
+      expect(fs.existsSync(path.join(memDir, 'memories.db'))).toBe(true);
+
+      // Removing obsolete restored DB leaves newer JSON (D3 + D2, D1 forgotten) untouched!
+      fs.unlinkSync(path.join(memDir, 'memories.db'));
+      const ok = new TemporalMemoryEngine(dir, { backend: 'json' });
+      expect(ok.getActive().some((r) => r.id === d3.id)).toBe(true);
+      expect(ok.query('P02_D1_OLD', 10)).toEqual([]);
+      ok.close();
+    }
+
+    // === Additional transition-matrix cells ===
+    // 1. Corrupt backend marker & corrupt migration marker fail closed preserving all files.
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      fs.mkdirSync(memDir, { recursive: true });
+      fs.writeFileSync(path.join(memDir, 'storage-backend.json'), '{corrupt');
+      expect(classifyBackendState(memDir).state).toBe('marker_corrupt');
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => new TemporalMemoryEngine(dir)).toThrow(MemoryStoreIntegrityError);
+      fs.unlinkSync(path.join(memDir, 'storage-backend.json'));
+      fs.writeFileSync(path.join(memDir, 'storage-migration.json'), '{corrupt');
+      expect(classifyBackendState(memDir).state).toBe('migration_corrupt');
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+    }
+
+    // 2. Unmarked both (JSON + DB without marker) and orphaned WAL/SHM fail closed.
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const e = new TemporalMemoryEngine(dir, { backend: 'json' });
+      e.remember('decision', 'BOTH_JSON', ['b']);
+      e.close();
+      migrateJsonToFts5(dir);
+      fs.unlinkSync(path.join(memDir, 'storage-backend.json'));
+      expect(classifyBackendState(memDir).state).toBe('conflict_unmarked_both');
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => new TemporalMemoryEngine(dir)).toThrow(MemoryStoreIntegrityError);
+
+      // Delete JSON too -> unmarked_fts5_only WITH ownership metadata -> --to-json still refuses!
+      for (const f of ['memory_store.json', 'memory_store.json.bak', 'memory_store.json.pre-fts5.bak']) {
+        const p = path.join(memDir, f); if (fs.existsSync(p)) fs.unlinkSync(p);
+      }
+      expect(classifyBackendState(memDir).state).toBe('unmarked_fts5_only');
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+
+      // Orphan WAL without memories.db fails closed.
+      fs.unlinkSync(path.join(memDir, 'memories.db'));
+      fs.writeFileSync(path.join(memDir, 'memories.db-wal'), 'wal-bytes');
+      expect(classifyBackendState(memDir).state).toBe('conflict_unmarked_orphan_wal');
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+    }
+
+    // 3. Restored older FTS5 backup swapped under a newer FTS5 ownership marker fails closed!
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const e = new TemporalMemoryEngine(dir, { backend: 'json' });
+      e.remember('decision', 'SWAP_D1', ['s']);
+      e.close();
+      migrateJsonToFts5(dir);
+      const gen1Copy = path.join(dir, 'gen1.db');
+      const d1b = new BetterSqlite3(path.join(memDir, 'memories.db'), { readonly: true });
+      d1b.prepare('VACUUM INTO ?').run(gen1Copy);
+      d1b.close();
+      migrateFts5ToJson(dir);
+      const j = new TemporalMemoryEngine(dir, { backend: 'json' });
+      j.remember('decision', 'SWAP_D2', ['s']);
+      j.close();
+      migrateJsonToFts5(dir);
+      const gen3Marker = readBackendMarker(memDir)!;
+      expect(gen3Marker.generation).toBe(3);
+
+      // Swap gen1 DB underneath gen3 FTS5 marker.
+      fs.copyFileSync(gen1Copy, path.join(memDir, 'memories.db'));
+      expect(() => new TemporalMemoryEngine(dir, { backend: 'fts5' }).getActive()).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+    }
+
+    // 4. Stale migration marker (lower generation) & unrecognized DB during cleanup_pending fail closed!
+    {
+      const dir = makeTmp();
+      const memDir = path.join(dir, '.hypersabmemory');
+      const e = new TemporalMemoryEngine(dir, { backend: 'json' });
+      e.remember('decision', 'CLEANUP_SAFE', ['c']);
+      e.close();
+      migrateJsonToFts5(dir);
+      const oldDb = path.join(dir, 'unretired.db');
+      const d = new BetterSqlite3(path.join(memDir, 'memories.db'), { readonly: true });
+      d.prepare('VACUUM INTO ?').run(oldDb);
+      d.close();
+      const rev = migrateFts5ToJson(dir);
+
+      // Put an unrecognized unretired DB in place alongside cleanup_pending -> MUST refuse deleting it!
+      fs.copyFileSync(oldDb, path.join(memDir, 'memories.db'));
+      writeMigrationMarker(memDir, {
+        schemaVersion: 1, direction: 'fts5-to-json', phase: 'cleanup_pending',
+        ownershipId: rev.ownershipId!, generation: rev.generation!, sourceSha256: rev.sourceSha256,
+        startedAt: new Date().toISOString()
+      });
+      expect(() => migrateFts5ToJson(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(fs.existsSync(path.join(memDir, 'memories.db'))).toBe(true);
+
+      // Stale forward migration marker with lower generation than marker -> MUST fail closed!
+      fs.unlinkSync(path.join(memDir, 'memories.db'));
+      writeMigrationMarker(memDir, {
+        schemaVersion: 1, direction: 'json-to-fts5', phase: 'promoting',
+        ownershipId: 'old-mig', generation: 1, startedAt: new Date().toISOString()
+      });
+      expect(() => migrateJsonToFts5(dir)).toThrow(MemoryStoreIntegrityError);
+      expect(readBackendMarker(memDir)?.generation).toBe(rev.generation);
+    }
+  });
 });

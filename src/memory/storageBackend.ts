@@ -1,8 +1,8 @@
 /**
- * HyperSABMemory — Storage Backend Selection, Ownership Fencing & Migration Marker
+ * HyperSABMemory — Storage Backend Selection, Authoritative State Matrix & Ownership Fencing
  * Keeps JSON (`memory_store.json`) as the default authoritative store while allowing
- * explicit opt-in SQLite FTS5 (`HYPERSABMEMORY_STORAGE=fts5`) with strict cross-instance
- * and cross-process ownership fencing so backends can never silently diverge.
+ * explicit opt-in SQLite FTS5 (`HYPERSABMEMORY_STORAGE=fts5`) with a single canonical
+ * state classifier so contradictory, missing, stale, or ambiguous states always fail closed.
  */
 
 import * as fs from 'fs';
@@ -10,6 +10,19 @@ import * as path from 'path';
 import { MemoryStoreIntegrityError } from './sqliteStore.js';
 
 export type StorageBackendKind = 'json' | 'fts5';
+
+export type BackendAuthorityState =
+  | 'empty'
+  | 'json_authoritative'
+  | 'fts5_authoritative'
+  | 'unmarked_fts5_only'
+  | 'migration_active'
+  | 'migration_corrupt'
+  | 'marker_corrupt'
+  | 'conflict_fts5_missing_db'
+  | 'conflict_json_with_fts5_artifacts'
+  | 'conflict_unmarked_both'
+  | 'conflict_unmarked_orphan_wal';
 
 export const STORAGE_BACKEND_ENV = 'HYPERSABMEMORY_STORAGE';
 export const BACKEND_MARKER_FILE = 'storage-backend.json';
@@ -37,6 +50,18 @@ export interface StorageMigrationMarker {
   sourceTombstonesSha256?: string;
   backupPath?: string;
   startedAt: string;
+}
+
+export interface BackendStateClassification {
+  state: BackendAuthorityState;
+  marker: StorageBackendMarker | null;
+  markerError?: MemoryStoreIntegrityError;
+  migration: StorageMigrationMarker | null;
+  migrationError?: MemoryStoreIntegrityError;
+  jsonPresent: boolean;
+  dbPresent: boolean;
+  walOrShmPresent: boolean;
+  ftsArtifactsPresent: boolean;
 }
 
 export function getBackendMarkerPath(memoryDir: string): string {
@@ -217,12 +242,158 @@ export function hasFtsMemoryData(memoryDir: string): boolean {
   return fs.existsSync(getFtsDbPath(memoryDir));
 }
 
+export function hasFtsWalOrShm(memoryDir: string): boolean {
+  const dbPath = getFtsDbPath(memoryDir);
+  return fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`);
+}
+
+export function hasAnyFtsArtifacts(memoryDir: string): boolean {
+  return hasFtsMemoryData(memoryDir) || hasFtsWalOrShm(memoryDir);
+}
+
 export function captureBackendOwnershipId(memoryDir: string): string | null | undefined {
   try {
     const marker = readBackendMarker(memoryDir);
     return marker?.ownershipId ?? null;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Single authoritative backend-state classifier shared by backend resolution,
+ * ownership fencing, `storage status`, and both migration directions.
+ * Never throws on corrupt markers — surfaces them explicitly via `state`.
+ */
+export function classifyBackendState(memoryDir: string): BackendStateClassification {
+  const jsonPresent = hasJsonMemoryData(memoryDir);
+  const dbPresent = hasFtsMemoryData(memoryDir);
+  const walOrShmPresent = hasFtsWalOrShm(memoryDir);
+  const ftsArtifactsPresent = dbPresent || walOrShmPresent;
+
+  let migration: StorageMigrationMarker | null = null;
+  let migrationError: MemoryStoreIntegrityError | undefined;
+  try {
+    migration = readMigrationMarker(memoryDir);
+  } catch (err) {
+    migrationError = err as MemoryStoreIntegrityError;
+  }
+
+  let marker: StorageBackendMarker | null = null;
+  let markerError: MemoryStoreIntegrityError | undefined;
+  try {
+    marker = readBackendMarker(memoryDir);
+  } catch (err) {
+    markerError = err as MemoryStoreIntegrityError;
+  }
+
+  let state: BackendAuthorityState;
+  if (migrationError) {
+    state = 'migration_corrupt';
+  } else if (migration) {
+    state = 'migration_active';
+  } else if (markerError) {
+    state = 'marker_corrupt';
+  } else if (marker?.backend === 'fts5') {
+    state = dbPresent ? 'fts5_authoritative' : 'conflict_fts5_missing_db';
+  } else if (marker?.backend === 'json') {
+    state = ftsArtifactsPresent ? 'conflict_json_with_fts5_artifacts' : 'json_authoritative';
+  } else if (dbPresent && jsonPresent) {
+    state = 'conflict_unmarked_both';
+  } else if (!dbPresent && walOrShmPresent) {
+    state = 'conflict_unmarked_orphan_wal';
+  } else if (dbPresent) {
+    state = 'unmarked_fts5_only';
+  } else if (jsonPresent) {
+    state = 'json_authoritative';
+  } else {
+    state = 'empty';
+  }
+
+  return {
+    state,
+    marker,
+    ...(markerError ? { markerError } : {}),
+    migration,
+    ...(migrationError ? { migrationError } : {}),
+    jsonPresent,
+    dbPresent,
+    walOrShmPresent,
+    ftsArtifactsPresent
+  };
+}
+
+function buildStateConflictError(
+  cls: BackendStateClassification,
+  memoryDir: string,
+  operation: 'read' | 'forget' | 'supersede' | 'setAndSupersede' | 'recovery'
+): MemoryStoreIntegrityError {
+  switch (cls.state) {
+    case 'migration_corrupt':
+      return cls.migrationError!;
+    case 'migration_active': {
+      const mig = cls.migration!;
+      const cmd = mig.direction === 'json-to-fts5'
+        ? 'hypersabmemory storage migrate --to-fts5'
+        : 'hypersabmemory storage migrate --to-json';
+      return new MemoryStoreIntegrityError(
+        'STORAGE_MIGRATION_IN_PROGRESS',
+        `Storage migration (${mig.direction}, phase: ${mig.phase}) is incomplete in "${memoryDir}".`,
+        {
+          outcome: operation === 'read' ? 'definite_failure' : 'uncertain',
+          operation,
+          recoveryGuidance: `Stop active readers/writers and re-run \`${cmd}\` to finish recovery cleanly before accessing memory.`
+        }
+      );
+    }
+    case 'marker_corrupt':
+      return cls.markerError!;
+    case 'conflict_fts5_missing_db':
+      return new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Authoritative SQLite FTS5 database "${getFtsDbPath(memoryDir)}" is missing while ownership marker specifies "fts5"${cls.walOrShmPresent ? ' (orphaned WAL/SHM sidecar present)' : ''}. Refusing silent fallback or reconstruction from obsolete JSON.`,
+        {
+          outcome: 'definite_failure',
+          operation,
+          recoveryGuidance: 'Preserve all files and restore the matching memories.db backup (with matching ownershipId/generation) before retrying. Do not delete storage-backend.json.'
+        }
+      );
+    case 'conflict_json_with_fts5_artifacts':
+      return new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Contradictory storage state in "${memoryDir}": ownership marker specifies "json" while SQLite FTS5 artifact(s) (${FTS_DB_FILE}${cls.walOrShmPresent ? '/-wal/-shm' : ''}) exist on disk. Refusing to read or overwrite authoritative data.`,
+        {
+          outcome: 'definite_failure',
+          operation,
+          recoveryGuidance: 'Preserve all files and inspect with `hypersabmemory storage status`. Move any restored/obsolete SQLite backup outside .hypersabmemory/ only after verifying ownershipId and generation.'
+        }
+      );
+    case 'conflict_unmarked_both':
+      return new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Ambiguous unmarked storage state in "${memoryDir}": both JSON (${JSON_STORE_FILE}) and SQLite FTS5 (${FTS_DB_FILE}) artifacts exist without an ownership marker. Refusing to guess the authoritative backend.`,
+        {
+          outcome: 'definite_failure',
+          operation,
+          recoveryGuidance: 'Preserve all files and inspect with `hypersabmemory storage status` before explicitly reconciling the authoritative store.'
+        }
+      );
+    case 'conflict_unmarked_orphan_wal':
+      return new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Orphaned SQLite WAL/SHM sidecar found in "${memoryDir}" without "${FTS_DB_FILE}". Refusing to ignore potentially committed data.`,
+        {
+          outcome: 'definite_failure',
+          operation,
+          recoveryGuidance: 'Preserve all sidecar files and restore the matching memories.db before retrying.'
+        }
+      );
+    default:
+      return new MemoryStoreIntegrityError(
+        'MEMORY_STORE_UNREADABLE',
+        `Unexpected storage state "${cls.state}" in "${memoryDir}".`,
+        { outcome: 'definite_failure', operation }
+      );
   }
 }
 
@@ -237,33 +408,24 @@ export function assertBackendOwned(
   boundOwnershipId?: string | null,
   operation: 'read' | 'forget' | 'supersede' | 'setAndSupersede' | 'recovery' = 'read'
 ): StorageBackendMarker | null {
-  const mig = readMigrationMarker(memoryDir);
-  if (mig) {
-    const cmd = mig.direction === 'json-to-fts5'
-      ? 'hypersabmemory storage migrate --to-fts5'
-      : 'hypersabmemory storage migrate --to-json';
-    throw new MemoryStoreIntegrityError(
-      'STORAGE_MIGRATION_IN_PROGRESS',
-      `Storage migration (${mig.direction}, phase: ${mig.phase}) is incomplete in "${memoryDir}".`,
-      {
-        outcome: operation === 'read' ? 'definite_failure' : 'uncertain',
-        operation,
-        recoveryGuidance: `Stop active readers/writers and re-run \`${cmd}\` to finish recovery cleanly before accessing memory.`
-      }
-    );
+  const cls = classifyBackendState(memoryDir);
+  if (
+    cls.state === 'migration_corrupt' ||
+    cls.state === 'migration_active' ||
+    cls.state === 'marker_corrupt' ||
+    cls.state === 'conflict_fts5_missing_db' ||
+    cls.state === 'conflict_json_with_fts5_artifacts' ||
+    cls.state === 'conflict_unmarked_both' ||
+    cls.state === 'conflict_unmarked_orphan_wal'
+  ) {
+    throw buildStateConflictError(cls, memoryDir, operation);
   }
 
-  const marker = readBackendMarker(memoryDir);
-  const ftsExists = hasFtsMemoryData(memoryDir);
-  const jsonExists = hasJsonMemoryData(memoryDir);
-
   if (expectedBackend === 'json') {
-    if (marker?.backend === 'fts5' || ftsExists) {
+    if (cls.state === 'fts5_authoritative' || cls.state === 'unmarked_fts5_only') {
       throw new MemoryStoreIntegrityError(
         'STORAGE_BACKEND_STALE',
-        marker?.backend === 'fts5'
-          ? `Backend ownership shifted to SQLite FTS5 (${FTS_DB_FILE}) in "${memoryDir}"; refusing stale JSON ${operation}.`
-          : `Workspace "${memoryDir}" contains "${FTS_DB_FILE}" alongside JSON backend access; refusing stale JSON ${operation} to prevent divergence.`,
+        `Backend ownership belongs to SQLite FTS5 (${FTS_DB_FILE}) in "${memoryDir}"; refusing stale JSON ${operation}.`,
         {
           outcome: 'definite_failure',
           operation,
@@ -271,10 +433,10 @@ export function assertBackendOwned(
         }
       );
     }
-    if (boundOwnershipId !== undefined && (marker?.ownershipId ?? null) !== boundOwnershipId) {
+    if (boundOwnershipId !== undefined && (cls.marker?.ownershipId ?? null) !== boundOwnershipId) {
       throw new MemoryStoreIntegrityError(
         'STORAGE_BACKEND_STALE',
-        `JSON backend ownership changed in "${memoryDir}" (expected ${boundOwnershipId ?? 'unmarked'}, found ${marker?.ownershipId ?? 'unmarked'}); reopen the engine before ${operation}.`,
+        `JSON backend ownership changed in "${memoryDir}" (expected ${boundOwnershipId ?? 'unmarked'}, found ${cls.marker?.ownershipId ?? 'unmarked'}); reopen the engine before ${operation}.`,
         {
           outcome: 'definite_failure',
           operation,
@@ -282,40 +444,31 @@ export function assertBackendOwned(
         }
       );
     }
-    return marker;
+    return cls.marker;
   }
 
   // expectedBackend === 'fts5'
-  if (marker && marker.backend !== 'fts5') {
+  if (cls.state === 'json_authoritative') {
     throw new MemoryStoreIntegrityError(
       'STORAGE_BACKEND_STALE',
-      `Backend ownership shifted to "${marker.backend}" in "${memoryDir}"; refusing stale SQLite FTS5 ${operation}.`,
+      `Backend ownership belongs to JSON (${JSON_STORE_FILE}) in "${memoryDir}"; refusing SQLite FTS5 ${operation}.`,
       {
         outcome: 'definite_failure',
         operation,
-        recoveryGuidance: 'Unset HYPERSABMEMORY_STORAGE (or reopen on JSON) to access the authoritative store.'
-      }
-    );
-  }
-  if (!marker && !ftsExists && jsonExists) {
-    throw new MemoryStoreIntegrityError(
-      'STORAGE_BACKEND_STALE',
-      `Workspace "${memoryDir}" contains JSON memory data (${JSON_STORE_FILE}) without migration to SQLite FTS5; refusing FTS5 ${operation}.`,
-      {
-        outcome: 'definite_failure',
-        operation,
-        recoveryGuidance: 'Run `hypersabmemory storage migrate --to-fts5` to migrate reversibly with a verified backup.'
+        recoveryGuidance: cls.marker?.backend === 'json'
+          ? 'Unset HYPERSABMEMORY_STORAGE (or reopen on JSON) to access the authoritative store.'
+          : 'Run `hypersabmemory storage migrate --to-fts5` to migrate reversibly with a verified backup.'
       }
     );
   }
   if (
     boundOwnershipId !== undefined &&
     boundOwnershipId !== null &&
-    (marker?.ownershipId ?? null) !== boundOwnershipId
+    (cls.marker?.ownershipId ?? null) !== boundOwnershipId
   ) {
     throw new MemoryStoreIntegrityError(
       'STORAGE_BACKEND_STALE',
-      `SQLite FTS5 ownership changed in "${memoryDir}" (expected ${boundOwnershipId}, found ${marker?.ownershipId ?? 'none'}); reopen the engine before ${operation}.`,
+      `SQLite FTS5 ownership changed in "${memoryDir}" (expected ${boundOwnershipId}, found ${cls.marker?.ownershipId ?? 'none'}); reopen the engine before ${operation}.`,
       {
         outcome: 'definite_failure',
         operation,
@@ -323,31 +476,28 @@ export function assertBackendOwned(
       }
     );
   }
-  return marker;
+  return cls.marker;
 }
 
 /**
- * Resolves the requested storage backend and fails closed on ownership mismatch
- * or incomplete migration so JSON and SQLite FTS5 can never silently diverge.
+ * Resolves the requested storage backend and fails closed on ownership mismatch,
+ * missing authoritative database, contradictory artifacts, or incomplete migration.
  */
 export function resolveStorageBackend(
   memoryDir: string,
   explicitBackend?: StorageBackendKind
 ): StorageBackendKind {
-  const mig = readMigrationMarker(memoryDir);
-  if (mig) {
-    const cmd = mig.direction === 'json-to-fts5'
-      ? 'hypersabmemory storage migrate --to-fts5'
-      : 'hypersabmemory storage migrate --to-json';
-    throw new MemoryStoreIntegrityError(
-      'STORAGE_MIGRATION_IN_PROGRESS',
-      `Storage migration (${mig.direction}, phase: ${mig.phase}) is incomplete in "${memoryDir}".`,
-      {
-        outcome: 'definite_failure',
-        operation: 'read',
-        recoveryGuidance: `Stop active readers/writers and re-run \`${cmd}\` to finish recovery cleanly before accessing memory.`
-      }
-    );
+  const cls = classifyBackendState(memoryDir);
+  if (
+    cls.state === 'migration_corrupt' ||
+    cls.state === 'migration_active' ||
+    cls.state === 'marker_corrupt' ||
+    cls.state === 'conflict_fts5_missing_db' ||
+    cls.state === 'conflict_json_with_fts5_artifacts' ||
+    cls.state === 'conflict_unmarked_both' ||
+    cls.state === 'conflict_unmarked_orphan_wal'
+  ) {
+    throw buildStateConflictError(cls, memoryDir, 'read');
   }
 
   const envRaw = process.env[STORAGE_BACKEND_ENV]?.trim().toLowerCase();
@@ -370,44 +520,26 @@ export function resolveStorageBackend(
     );
   }
 
-  const marker = readBackendMarker(memoryDir);
-  const ftsExists = hasFtsMemoryData(memoryDir);
-  const jsonExists = hasJsonMemoryData(memoryDir);
-
   if (requested === 'fts5') {
-    if (marker?.backend === 'fts5' || ftsExists) {
-      if (marker?.backend === 'json') {
-        throw new MemoryStoreIntegrityError(
-          'MEMORY_STORE_UNREADABLE',
-          `Storage backend conflict in "${memoryDir}": marker specifies "json" while "${FTS_DB_FILE}" exists and ${STORAGE_BACKEND_ENV}=fts5 was requested.`,
-          {
-            outcome: 'definite_failure',
-            operation: 'read',
-            recoveryGuidance: 'Run `hypersabmemory storage status` and resolve backend ownership explicitly before writing.'
-          }
-        );
-      }
+    if (cls.state === 'fts5_authoritative' || cls.state === 'unmarked_fts5_only' || cls.state === 'empty') {
       return 'fts5';
     }
-    if (jsonExists) {
-      throw new MemoryStoreIntegrityError(
-        'MEMORY_STORE_UNREADABLE',
-        `Workspace "${memoryDir}" already contains JSON memory data (${JSON_STORE_FILE}), but ${STORAGE_BACKEND_ENV}=fts5 was requested without migrating.`,
-        {
-          outcome: 'definite_failure',
-          operation: 'read',
-          recoveryGuidance: 'Run `hypersabmemory storage migrate --to-fts5` to migrate reversibly with a verified backup, or unset HYPERSABMEMORY_STORAGE.'
-        }
-      );
-    }
-    return 'fts5';
-  }
-
-  // Default JSON requested: fail closed if workspace is actively owned by FTS5 or has an orphaned DB!
-  if (marker?.backend === 'fts5' || ftsExists) {
     throw new MemoryStoreIntegrityError(
       'MEMORY_STORE_UNREADABLE',
-      marker?.backend === 'fts5'
+      `Workspace "${memoryDir}" already contains JSON memory data (${JSON_STORE_FILE}), but ${STORAGE_BACKEND_ENV}=fts5 was requested without migrating.`,
+      {
+        outcome: 'definite_failure',
+        operation: 'read',
+        recoveryGuidance: 'Run `hypersabmemory storage migrate --to-fts5` to migrate reversibly with a verified backup, or unset HYPERSABMEMORY_STORAGE.'
+      }
+    );
+  }
+
+  // Default JSON requested
+  if (cls.state === 'fts5_authoritative' || cls.state === 'unmarked_fts5_only') {
+    throw new MemoryStoreIntegrityError(
+      'MEMORY_STORE_UNREADABLE',
+      cls.marker?.backend === 'fts5'
         ? `Workspace "${memoryDir}" is owned by the experimental SQLite FTS5 backend (${FTS_DB_FILE}), not JSON.`
         : `Workspace "${memoryDir}" contains "${FTS_DB_FILE}" without a matching JSON backend marker; refusing default JSON access to prevent divergence.`,
       {
@@ -421,6 +553,7 @@ export function resolveStorageBackend(
 }
 
 export function getStorageStatus(memoryDir: string): {
+  authorityState: BackendAuthorityState;
   activeBackend: StorageBackendKind;
   markerBackend: StorageBackendKind | null;
   markerCorrupt: boolean;
@@ -429,6 +562,7 @@ export function getStorageStatus(memoryDir: string): {
   envRequested: string | null;
   jsonPresent: boolean;
   ftsPresent: boolean;
+  walOrShmPresent: boolean;
   jsonBytes: number;
   ftsBytes: number;
   migrationInProgress: boolean;
@@ -437,54 +571,44 @@ export function getStorageStatus(memoryDir: string): {
   mismatch: boolean;
 } {
   const envRequested = process.env[STORAGE_BACKEND_ENV]?.trim() || null;
-  let marker: StorageBackendMarker | null = null;
-  let markerCorrupt = false;
-  try {
-    marker = readBackendMarker(memoryDir);
-  } catch {
-    markerCorrupt = true;
-  }
-  let mig: StorageMigrationMarker | null = null;
-  let migCorrupt = false;
-  try {
-    mig = readMigrationMarker(memoryDir);
-  } catch {
-    migCorrupt = true;
-  }
-  const jsonPresent = hasJsonMemoryData(memoryDir);
-  const ftsPresent = hasFtsMemoryData(memoryDir);
+  const cls = classifyBackendState(memoryDir);
   const jsonPath = path.join(memoryDir, JSON_STORE_FILE);
   const ftsPath = getFtsDbPath(memoryDir);
   const jsonBytes = fs.existsSync(jsonPath) ? fs.statSync(jsonPath).size : 0;
-  const ftsBytes = fs.existsSync(ftsPath)
-    ? fs.statSync(ftsPath).size +
-      (fs.existsSync(`${ftsPath}-wal`) ? fs.statSync(`${ftsPath}-wal`).size : 0) +
-      (fs.existsSync(`${ftsPath}-shm`) ? fs.statSync(`${ftsPath}-shm`).size : 0)
-    : 0;
+  const ftsBytes =
+    (fs.existsSync(ftsPath) ? fs.statSync(ftsPath).size : 0) +
+    (fs.existsSync(`${ftsPath}-wal`) ? fs.statSync(`${ftsPath}-wal`).size : 0) +
+    (fs.existsSync(`${ftsPath}-shm`) ? fs.statSync(`${ftsPath}-shm`).size : 0);
   const effectiveEnv: StorageBackendKind = envRequested?.toLowerCase() === 'fts5' ? 'fts5' : 'json';
-  const activeBackend: StorageBackendKind = marker?.backend ?? (ftsPresent && !jsonPresent ? 'fts5' : effectiveEnv);
+  const activeBackend: StorageBackendKind =
+    cls.marker?.backend ?? (cls.dbPresent && !cls.jsonPresent ? 'fts5' : effectiveEnv);
   const mismatch =
-    markerCorrupt ||
-    migCorrupt ||
-    mig !== null ||
-    (marker?.backend === 'fts5' && effectiveEnv === 'json') ||
-    (marker?.backend === 'json' && ftsPresent) ||
-    (effectiveEnv === 'fts5' && jsonPresent && !ftsPresent) ||
-    (effectiveEnv === 'json' && ftsPresent && !marker);
+    cls.state === 'migration_corrupt' ||
+    cls.state === 'migration_active' ||
+    cls.state === 'marker_corrupt' ||
+    cls.state === 'conflict_fts5_missing_db' ||
+    cls.state === 'conflict_json_with_fts5_artifacts' ||
+    cls.state === 'conflict_unmarked_both' ||
+    cls.state === 'conflict_unmarked_orphan_wal' ||
+    (cls.state === 'fts5_authoritative' && effectiveEnv === 'json') ||
+    (cls.state === 'unmarked_fts5_only' && effectiveEnv === 'json') ||
+    (cls.state === 'json_authoritative' && effectiveEnv === 'fts5');
   return {
+    authorityState: cls.state,
     activeBackend,
-    markerBackend: marker?.backend ?? null,
-    markerCorrupt,
-    generation: marker?.generation ?? null,
-    ownershipId: marker?.ownershipId ?? null,
+    markerBackend: cls.marker?.backend ?? null,
+    markerCorrupt: cls.markerError !== undefined,
+    generation: cls.marker?.generation ?? null,
+    ownershipId: cls.marker?.ownershipId ?? null,
     envRequested,
-    jsonPresent,
-    ftsPresent,
+    jsonPresent: cls.jsonPresent,
+    ftsPresent: cls.dbPresent,
+    walOrShmPresent: cls.walOrShmPresent,
     jsonBytes,
     ftsBytes,
-    migrationInProgress: mig !== null || migCorrupt,
-    migrationDirection: mig?.direction ?? null,
-    migrationPhase: mig?.phase ?? null,
+    migrationInProgress: cls.migration !== null || cls.migrationError !== undefined,
+    migrationDirection: cls.migration?.direction ?? null,
+    migrationPhase: cls.migration?.phase ?? null,
     mismatch
   };
 }
