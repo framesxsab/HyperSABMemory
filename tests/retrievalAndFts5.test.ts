@@ -1278,4 +1278,152 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
       expect(typeof writeBackendMarker).toBe('function');
     }
   });
+
+  it('uses explicit process synchronization to verify open SQLite handles fail closed across reverse migration (POSIX ghost inode & Windows cleanup_pending)', async () => {
+    const { classifyBackendState } = await import('../src/memory/storageBackend.js');
+    const dir = makeTmp();
+    const memDir = path.join(dir, '.hypersabmemory');
+    const seed = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    const kept = seed.remember('decision', 'SYNC_HANDLE_KEPT', ['sync']);
+    const gone = seed.remember('general', 'SYNC_HANDLE_FORGOTTEN', ['sync']);
+    const oldDec = seed.remember('decision', 'SYNC_HANDLE_SUPERSEDED', ['sync']);
+    seed.forget(gone.id);
+    const repl = seed.supersedeDecision(oldDec.id, { content: 'SYNC_HANDLE_REPLACEMENT', tags: ['sync'] });
+    seed.close();
+
+    // Child opens FTS5, confirms a live read, prints READY, and HOLDS the SQLite handle open
+    // until parent explicitly sends WRITE (after migrateFts5ToJson) and CLOSE.
+    const holdCode = `
+      import readline from 'node:readline';
+      import { TemporalMemoryEngine } from ${JSON.stringify('file://' + path.join(repoRoot, 'dist', 'memory', 'temporalMemory.js').replace(/\\/g, '/'))};
+      const eng = new TemporalMemoryEngine(process.argv[1], { backend: 'fts5' });
+      const active = eng.getActive().map((r) => r.content);
+      process.stdout.write(JSON.stringify({ event: 'READY', active }) + '\\n');
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on('line', (line) => {
+        const cmd = line.trim();
+        if (cmd === 'WRITE') {
+          let writeErr = null;
+          let readErr = null;
+          try {
+            eng.remember('decision', 'STALE_GHOST_WRITE_MUST_FAIL', ['sync']);
+          } catch (err) {
+            writeErr = err?.code || err?.message || String(err);
+          }
+          try {
+            eng.getActive();
+          } catch (err) {
+            readErr = err?.code || err?.message || String(err);
+          }
+          process.stdout.write(JSON.stringify({ event: 'WRITE_RESULT', writeErr, readErr }) + '\\n');
+        } else if (cmd === 'CLOSE') {
+          try { eng.close(); } catch {}
+          process.stdout.write(JSON.stringify({ event: 'CLOSED' }) + '\\n');
+          rl.close();
+          process.exit(0);
+        }
+      });
+    `;
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', holdCode, dir], {
+      env: { ...process.env, HYPERSABMEMORY_STORAGE: 'fts5' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    child.stderr.on('data', (c) => { stderr += String(c); });
+    const lines: string[] = [];
+    const waiters: Array<(line: string) => void> = [];
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk);
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const w = waiters.shift();
+        if (w) w(line);
+        else lines.push(line);
+      }
+    });
+    const nextMsg = () => new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`child handshake timeout (stderr=${stderr})`)), 10000);
+      const consume = (line: string) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(line) as Record<string, unknown>);
+      };
+      const queued = lines.shift();
+      if (queued) consume(queued);
+      else waiters.push(consume);
+    });
+    const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+
+    try {
+      const ready = await nextMsg();
+      expect(ready.event).toBe('READY');
+      expect((ready.active as string[]).sort()).toEqual(['SYNC_HANDLE_KEPT', 'SYNC_HANDLE_REPLACEMENT']);
+
+      if (process.platform === 'win32') {
+        // Windows blocks unlinking an open SQLite handle: MUST enter cleanup_pending with RECOVERY_LOCK_UNAVAILABLE.
+        let winErr: unknown;
+        try {
+          migrateFts5ToJson(dir);
+        } catch (err) {
+          winErr = err;
+        }
+        expect((winErr as { code?: string })?.code).toBe('RECOVERY_LOCK_UNAVAILABLE');
+        const stateMid = classifyBackendState(memDir);
+        expect(stateMid.state).toBe('migration_active');
+        if (stateMid.state === 'migration_active') {
+          expect(stateMid.migration.phase).toBe('cleanup_pending');
+        }
+      } else {
+        // POSIX allows unlinking while child still holds the open fd (ghost inode).
+        const rev = migrateFts5ToJson(dir);
+        expect(rev.totalRecords).toBe(4);
+        expect(fs.existsSync(path.join(memDir, 'memories.db'))).toBe(false);
+      }
+
+      // Ask the STILL-OPEN child handle to write and read against the retired / unlinked DB.
+      // Windows keeps storage-migration.json in cleanup_pending until the handle closes -> STORAGE_MIGRATION_IN_PROGRESS.
+      // POSIX unlinks memories.db immediately while the fd stays open (ghost inode) -> STORAGE_BACKEND_STALE.
+      child.stdin.write('WRITE\n');
+      const writeRes = await nextMsg();
+      expect(writeRes.event).toBe('WRITE_RESULT');
+      const expectedCode = process.platform === 'win32' ? 'STORAGE_MIGRATION_IN_PROGRESS' : 'STORAGE_BACKEND_STALE';
+      expect(writeRes.writeErr).toBe(expectedCode);
+      expect(writeRes.readErr).toBe(expectedCode);
+
+      // Now explicitly close and exit the child before verifying final cleanup/state.
+      child.stdin.write('CLOSE\n');
+      const closed = await nextMsg();
+      expect(closed.event).toBe('CLOSED');
+      expect(await exited).toBe(0);
+
+      if (process.platform === 'win32') {
+        // Re-running --to-json completes cleanup_pending idempotently.
+        const recovered = migrateFts5ToJson(dir);
+        expect(recovered.recoveredInterrupted).toBe(true);
+        expect(recovered.totalRecords).toBe(4);
+      }
+
+      expect(fs.existsSync(path.join(memDir, 'memories.db'))).toBe(false);
+      expect(fs.existsSync(path.join(memDir, 'storage-migration.json'))).toBe(false);
+      expect(classifyBackendState(memDir).state).toBe('json_authoritative');
+
+      const finalJson = new TemporalMemoryEngine(dir, { backend: 'json' });
+      try {
+        expect(finalJson.getActive().map((r) => r.id).sort()).toEqual([kept.id, repl.id].sort());
+        expect(finalJson.query('STALE_GHOST_WRITE_MUST_FAIL', 10)).toEqual([]);
+        expect(finalJson.query('SYNC_HANDLE_FORGOTTEN', 10)).toEqual([]);
+        expect(finalJson.query('SYNC_HANDLE_SUPERSEDED', 10)).toEqual([]);
+      } finally {
+        finalJson.close();
+      }
+    } finally {
+      if (child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    }
+  });
 });
