@@ -30,6 +30,8 @@ import {
   classifyBackendState,
   fsyncDirBestEffort,
   getFtsDbPath,
+  isValidOwnershipId,
+  parsePositiveIntGeneration,
   readBackendMarker,
   removeMigrationMarker,
   writeBackendMarker,
@@ -114,6 +116,7 @@ function inspectAndVerifyFtsDb(
   expected: {
     ownershipId?: string;
     generation?: number;
+    requireCompleteIdentity?: boolean;
     requireUnmarkedLegacy?: boolean;
     mustBeRetiredBy?: string;
     allowRetiredBy?: string;
@@ -144,7 +147,7 @@ function inspectAndVerifyFtsDb(
     }
     const metaOwner = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)?.value;
     const metaGenRaw = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)?.value;
-    const metaGen = metaGenRaw !== undefined ? Number(metaGenRaw) : undefined;
+    const metaGen = parsePositiveIntGeneration(metaGenRaw);
     const backendRetired = (db.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined)?.value;
 
     if (expected.mustBeRetiredBy !== undefined) {
@@ -155,7 +158,14 @@ function inspectAndVerifyFtsDb(
           { outcome: 'uncertain', operation: 'recovery' }
         );
       }
-    } else if (backendRetired && backendRetired !== expected.allowRetiredBy) {
+      if (!isValidOwnershipId(metaOwner) || metaGen === null) {
+        throw new MemoryStoreIntegrityError(
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite DB "${dbPath}" has incomplete ownership identity during cleanup verification. Refusing to remove unrecognized database.`,
+          { outcome: 'uncertain', operation: 'recovery' }
+        );
+      }
+    } else if (backendRetired !== undefined && backendRetired !== expected.allowRetiredBy) {
       throw new MemoryStoreIntegrityError(
         'STORAGE_BACKEND_STALE',
         `SQLite DB "${dbPath}" is retired (${backendRetired}); refusing to accept it as an authoritative migration source.`,
@@ -164,7 +174,7 @@ function inspectAndVerifyFtsDb(
     }
 
     if (expected.requireUnmarkedLegacy) {
-      if (metaOwner !== undefined || metaGen !== undefined || backendRetired !== undefined) {
+      if (metaOwner !== undefined || metaGenRaw !== undefined || backendRetired !== undefined) {
         throw new MemoryStoreIntegrityError(
           'MEMORY_STORE_UNREADABLE',
           `SQLite DB "${dbPath}" carries ownership/retirement metadata while storage-backend.json is missing. Refusing to treat it as an unmarked legacy DB.`,
@@ -173,7 +183,17 @@ function inspectAndVerifyFtsDb(
       }
     }
 
-    if (expected.ownershipId !== undefined && metaOwner !== expected.ownershipId) {
+    if (expected.requireCompleteIdentity) {
+      if (!isValidOwnershipId(metaOwner) || metaGen === null) {
+        throw new MemoryStoreIntegrityError(
+          'MEMORY_STORE_UNREADABLE',
+          `SQLite DB "${dbPath}" has missing or invalid ownership identity (ownership_id=${metaOwner ?? 'missing'}, ownership_generation=${metaGenRaw ?? 'missing'}). Modern stores require both valid fields.`,
+          { outcome: 'definite_failure', operation: 'recovery' }
+        );
+      }
+    }
+
+    if (expected.ownershipId !== undefined && (!isValidOwnershipId(metaOwner) || metaOwner !== expected.ownershipId)) {
       throw new MemoryStoreIntegrityError(
         'MEMORY_STORE_UNREADABLE',
         `SQLite ownership mismatch on "${dbPath}": expected ${expected.ownershipId}, found ${metaOwner ?? 'missing'}.`,
@@ -181,10 +201,10 @@ function inspectAndVerifyFtsDb(
       );
     }
 
-    if (expected.generation !== undefined && metaGen !== undefined && metaGen !== expected.generation) {
+    if (expected.generation !== undefined && (metaGen === null || metaGen !== expected.generation)) {
       throw new MemoryStoreIntegrityError(
         'MEMORY_STORE_UNREADABLE',
-        `SQLite generation mismatch on "${dbPath}": expected gen ${expected.generation}, found gen ${metaGen}.`,
+        `SQLite generation mismatch or missing metadata on "${dbPath}": expected gen ${expected.generation}, found ${metaGenRaw ?? 'missing'}.`,
         { outcome: 'definite_failure', operation: 'recovery' }
       );
     }
@@ -205,21 +225,33 @@ function inspectAndVerifyFtsDb(
       invalidAt: r.invalid_at,
       ...(r.superseded_by ? { supersededBy: r.superseded_by } : {})
     }));
-    return { records, tombstones, ownershipId: metaOwner, ownershipGeneration: metaGen, backendRetired, sourceJsonSha256, sourceTombstonesSha256 };
+    return { records, tombstones, ownershipId: metaOwner, ownershipGeneration: metaGen ?? undefined, backendRetired, sourceJsonSha256, sourceTombstonesSha256 };
   } finally {
     db.close();
   }
 }
 
 function validateMarkerMatchesDbExpectation(marker: StorageBackendMarker): {
-  ownershipId?: string;
-  generation?: number;
-  requireUnmarkedLegacy?: boolean;
+  ownershipId: string;
+  generation: number;
+  requireCompleteIdentity: true;
 } {
-  if (marker.ownershipId !== undefined) {
-    return { ownershipId: marker.ownershipId, generation: marker.generation };
+  if (!isValidOwnershipId(marker.ownershipId) || parsePositiveIntGeneration(marker.generation) === null) {
+    throw new MemoryStoreIntegrityError(
+      'MEMORY_STORE_UNREADABLE',
+      `Storage backend marker has incomplete or invalid ownership identity (both valid ownershipId and positive integer generation are required).`,
+      {
+        outcome: 'definite_failure',
+        operation: 'recovery',
+        recoveryGuidance: 'Preserve all files and restore the matching storage-backend.json backup; never adopt an unverified database.'
+      }
+    );
   }
-  return {};
+  return {
+    requireCompleteIdentity: true,
+    ownershipId: marker.ownershipId,
+    generation: marker.generation
+  };
 }
 
 function removeIfExists(filePath: string): void {
@@ -796,14 +828,15 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
         if (!cls.dbPresent) {
           rejectConflict(cls.state, memoryDir, `Reverse migration is promoting but "${dbPath}" is missing.`);
         }
-        if (cls.marker?.backend === 'fts5' && cls.marker.ownershipId !== undefined) {
+        if (cls.marker?.backend === 'fts5') {
           inspectAndVerifyFtsDb(dbPath, {
-            ownershipId: cls.marker.ownershipId,
-            generation: cls.marker.generation,
+            ...validateMarkerMatchesDbExpectation(cls.marker),
             allowRetiredBy: mig.ownershipId
           });
+        } else if (!cls.marker) {
+          inspectAndVerifyFtsDb(dbPath, { requireUnmarkedLegacy: true, allowRetiredBy: mig.ownershipId });
         } else {
-          inspectAndVerifyFtsDb(dbPath, { allowRetiredBy: mig.ownershipId });
+          rejectConflict(cls.state, memoryDir, `Reverse migration marker is in phase "promoting" while backend marker specifies "${cls.marker.backend}".`);
         }
         break;
       }
@@ -844,20 +877,26 @@ export function migrateFts5ToJson(workspaceDir: string, options?: { dryRun?: boo
         }
       }
 
-      // Re-verify ownershipId and generation INSIDE BEGIN IMMEDIATE against marker (no TOCTOU swap!).
-      if (currentMarker?.ownershipId !== undefined) {
-        const dbOwner = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)?.value;
-        if (dbOwner !== currentMarker.ownershipId) {
+      // Re-verify complete ownershipId and generation INSIDE BEGIN IMMEDIATE against marker (no TOCTOU or partial identity bypass!).
+      const dbOwner = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)?.value;
+      const dbGenRaw = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)?.value;
+      const dbGen = parsePositiveIntGeneration(dbGenRaw);
+      if (currentMarker !== null) {
+        if (!isValidOwnershipId(currentMarker.ownershipId) || parsePositiveIntGeneration(currentMarker.generation) === null) {
+          db.exec('ROLLBACK');
+          rejectConflict('fts5_authoritative', memoryDir, `Backend marker has incomplete or invalid ownership identity (ownershipId/generation required).`);
+        }
+        if (!isValidOwnershipId(dbOwner) || dbOwner !== currentMarker.ownershipId) {
           db.exec('ROLLBACK');
           rejectConflict('fts5_authoritative', memoryDir, `DB ownership_id (${dbOwner ?? 'missing'}) does not match marker (${currentMarker.ownershipId}).`);
         }
-      }
-      if (currentMarker?.generation !== undefined) {
-        const dbGenRaw = (db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)?.value;
-        if (dbGenRaw !== undefined && Number(dbGenRaw) !== currentMarker.generation) {
+        if (dbGen === null || dbGen !== currentMarker.generation) {
           db.exec('ROLLBACK');
-          rejectConflict('fts5_authoritative', memoryDir, `DB ownership_generation (${dbGenRaw}) does not match marker (${currentMarker.generation}).`);
+          rejectConflict('fts5_authoritative', memoryDir, `DB ownership_generation (${dbGenRaw ?? 'missing'}) does not match marker (${currentMarker.generation}).`);
         }
+      } else if (dbOwner !== undefined || dbGenRaw !== undefined) {
+        db.exec('ROLLBACK');
+        rejectConflict('unmarked_fts5_only', memoryDir, `DB carries ownership metadata without storage-backend.json; refusing to treat it as an unmarked legacy DB.`);
       }
 
       const check = db.pragma('integrity_check', { simple: true });

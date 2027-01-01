@@ -33,11 +33,35 @@ export const JSON_STORE_FILE = 'memory_store.json';
 export interface StorageBackendMarker {
   schemaVersion: 1;
   backend: StorageBackendKind;
-  generation?: number;
-  ownershipId?: string;
+  generation: number;
+  ownershipId: string;
   updatedAt: string;
   sourceJsonSha256?: string;
   sourceTombstonesSha256?: string;
+}
+
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function isValidOwnershipId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    value.trim() === value &&
+    !CONTROL_CHAR_RE.test(value)
+  );
+}
+
+export function parsePositiveIntGeneration(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? value : null;
+  }
+  if (typeof value === 'string' && POSITIVE_INT_RE.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
+  }
+  return null;
 }
 
 export interface StorageMigrationMarker {
@@ -138,25 +162,33 @@ export function readBackendMarker(memoryDir: string): StorageBackendMarker | nul
     );
   }
   const m = parsed as Partial<StorageBackendMarker>;
-  if (m.schemaVersion !== 1 || (m.backend !== 'json' && m.backend !== 'fts5') || typeof m.updatedAt !== 'string') {
+  if (m.schemaVersion !== 1 || (m.backend !== 'json' && m.backend !== 'fts5') || typeof m.updatedAt !== 'string' || !m.updatedAt.trim()) {
     throw new MemoryStoreIntegrityError(
       'MEMORY_STORE_UNREADABLE',
       `Storage backend marker "${markerPath}" has invalid fields (expected schemaVersion 1, backend json|fts5, updatedAt).`,
       { outcome: 'definite_failure', operation: 'read' }
     );
   }
-  if (m.generation !== undefined && (typeof m.generation !== 'number' || !Number.isInteger(m.generation) || m.generation < 1)) {
+  if (parsePositiveIntGeneration(m.generation) === null || typeof m.generation !== 'number') {
     throw new MemoryStoreIntegrityError(
       'MEMORY_STORE_UNREADABLE',
-      `Storage backend marker "${markerPath}" has invalid generation field.`,
-      { outcome: 'definite_failure', operation: 'read' }
+      `Storage backend marker "${markerPath}" is missing or has an invalid required generation field (expected positive safe integer).`,
+      {
+        outcome: 'definite_failure',
+        operation: 'read',
+        recoveryGuidance: `Preserve all files and restore the matching storage-backend.json backup; never regenerate ownership metadata automatically.`
+      }
     );
   }
-  if (m.ownershipId !== undefined && (typeof m.ownershipId !== 'string' || !m.ownershipId.trim())) {
+  if (!isValidOwnershipId(m.ownershipId)) {
     throw new MemoryStoreIntegrityError(
       'MEMORY_STORE_UNREADABLE',
-      `Storage backend marker "${markerPath}" has invalid ownershipId field.`,
-      { outcome: 'definite_failure', operation: 'read' }
+      `Storage backend marker "${markerPath}" is missing or has an invalid required ownershipId field.`,
+      {
+        outcome: 'definite_failure',
+        operation: 'read',
+        recoveryGuidance: `Preserve all files and restore the matching storage-backend.json backup; never regenerate ownership metadata automatically.`
+      }
     );
   }
   return m as StorageBackendMarker;
@@ -204,9 +236,10 @@ export function readMigrationMarker(memoryDir: string): StorageMigrationMarker |
     m.schemaVersion !== 1 ||
     (m.direction !== 'json-to-fts5' && m.direction !== 'fts5-to-json') ||
     (m.phase !== 'promoting' && m.phase !== 'marker_installed' && m.phase !== 'cleanup_pending') ||
-    typeof m.ownershipId !== 'string' || !m.ownershipId.trim() ||
-    typeof m.generation !== 'number' || !Number.isInteger(m.generation) || m.generation < 1 ||
-    typeof m.startedAt !== 'string'
+    !isValidOwnershipId(m.ownershipId) ||
+    typeof m.generation !== 'number' ||
+    parsePositiveIntGeneration(m.generation) === null ||
+    typeof m.startedAt !== 'string' || !m.startedAt.trim()
   ) {
     throw new MemoryStoreIntegrityError(
       'STORAGE_MIGRATION_IN_PROGRESS',
