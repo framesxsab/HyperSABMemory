@@ -73,7 +73,7 @@ Synthetic unit/baseline tests measure harness reliability — not real agent pro
 | **Operating systems** | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) |
 | **MCP profiles** | `full` (`18` default tools; `19` with opt-in `HYPERSABMEMORY_INSPECT=1`) · `relay` (`4` tools, under 750 estimated schema tokens) |
 | **MCP clients** | Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Codex CLI (`codex mcp add`), or any stdio MCP client (`npx hypersabmemory mcp`) |
-| **Storage & uninstall** | Local `.hypersabmemory/` (excluded via `.git/info/exclude`); `npx hypersabmemory remove` removes managed integrations and keeps stored data unless `--purge-data` is passed |
+| **Storage & uninstall** | Local `.hypersabmemory/` JSON default (`memory_store.json`, excluded via `.git/info/exclude`) or opt-in experimental SQLite FTS5 (`HYPERSABMEMORY_STORAGE=fts5`, `storage migrate --to-fts5`); `npx hypersabmemory remove` removes managed integrations and keeps stored data unless `--purge-data` is passed |
 
 ## Get started
 
@@ -115,7 +115,13 @@ npx hypersabmemory remember "Limit each batch to four units" -c decision \
 
 Relative paths passed to `--artifact` are a deliberate disclosure choice because they may appear in local workspace reads and MCP hosts. Matching hashes prove byte identity only — never that the decision still applies — and workspace memory decisions are separate from task checkpoint decisions. See the [selective code + policy pinning walkthrough](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/WORKFLOWS.md).
 
-`list` matches literal substrings. MCP `query` ranks active memories with BM25 + path matching. When a decision changes, replace it by ID with `supersede` — the old decision stays excluded from active retrieval and remains inspectable in `memory-history`.
+`list` matches literal substrings by default; pass `--rank` (or `--bm25`) for BM25 + path ranking via the shared retrieval primitives, and `--include-archived` to include archived records. Note the signature difference: CLI uses `hypersabmemory remember <content> -c <category>`, whereas the JS API uses `TemporalMemoryEngine.remember(category, content)`. MCP `query` ranks active memories with BM25 + path matching. When a decision changes, replace it by ID with `supersede` — the old decision stays excluded from active retrieval and remains inspectable in `memory-history`. For reversible parking without deletion, use `archive <id> [--reason]`, `unarchive <id>`, `archive-list`, or read-only `supersession-candidates`.
+
+### Unreleased (`v1.11.0` efficiency track — `package.json` stays `1.10.0`)
+
+- **Lazy CLI startup & leaner tarball:** `--version` bypasses Commander, SQLite, TypeScript, and MCP initialization (`1,385.2 ms → 83.3 ms` median on Windows Node 22; `16.6×` faster). `package.json` excludes `dist/**/*.map` from npm tarballs (`802.8 KB → 596.5 KB` compressed, `-25.7%`; `3.37 MB → 2.08 MB` unpacked, `-38.3%`; `0` `.map` files) while local source checkouts retain source maps for debugging.
+- **Opt-in SQLite FTS5 backend (`HYPERSABMEMORY_STORAGE=fts5`):** JSON (`memory_store.json`) remains the default. Workspaces can opt into transactional SQLite FTS5 via `hypersabmemory storage migrate --to-fts5 [--dry-run]` (and revert safely with `--to-json`), guarded by `storage-backend.json` and `storage status` to prevent silent backend divergence.
+- **Ranked list & Inspector:** `list --query <q> --rank` / `--bm25` shares exact tokenization and ranking with `HybridSearchEngine` (`src/memory/retrievalPrimitives.ts`) and adds the `list_ranked` Context Inspector route (`storage.backend` trace field, privacy cap intact). Conservative vocabulary expansion remains opt-in (`expandVocabulary: false` default) after hurting held-out natural-query MRR.
 
 ## Hand off a task
 

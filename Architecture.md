@@ -1,5 +1,16 @@
 # HyperSABMemory Architecture
 
+## Retrieval & Storage Efficiency Track (Unreleased `v1.11.0` work on `1.10.0` baseline)
+
+- **Shared retrieval primitives (`src/memory/retrievalPrimitives.ts`)**: Single source of truth for `COMMON_QUERY_TERMS`, `normalizeToken`, `tokenizeSearchText`, `tokenizeSearchQuery`, `buildFtsNormalizedText`, `collectRecordPaths`, `recordSearchText`, `queryIdentifiers`, `normalizePathKey`, and opt-in-only `expandQueryConservative` (default `false`; held-out natural-query MRR regressed).
+- **Opt-in experimental SQLite FTS5 backend (`src/memory/storageBackend.ts`, `src/memory/ftsStore.ts`, `src/memory/storageMigration.ts`)**: Activated only with `HYPERSABMEMORY_STORAGE=fts5`; JSON (`memory_store.json`) remains the default. Uses existing `better-sqlite3@12.9.0` loaded lazily inside `openDb()` via `createRequire(import.meta.url)` so default JSON commands never load native SQLite.
+  - Schema: `meta` (`schema_version`, `active_doc_count`, `total_token_len`, `mutation_seq`), `memories`, immutable `tombstones`, exact corpus-level `term_stats` (document frequency per term), and `memories_fts` (`unicode61` over `buildFtsNormalizedText()` tokens).
+  - Durability & concurrency: `WAL` + `synchronous=FULL` + `foreign_keys=ON` + `busy_timeout=5000` + `BEGIN IMMEDIATE` write transactions + `PRAGMA integrity_check`.
+  - Ownership guard (`resolveStorageBackend`): Fails closed on invalid env var, JSON data without migration when `fts5` is requested, and `storage-backend.json`=`fts5` or orphaned `memories.db` when default JSON is requested — preventing silent divergence.
+  - Reversible migration: `migrateJsonToFts5` snapshots JSON via `SqliteStore.inspectHealth()` before acquiring the lock, checks `sourceSha256` under lock, cleans stale `.migrating` staging DBs, writes fsynced `.pre-fts5.bak`, verifies `integrity_check === 'ok'`, exact counts, and `0` tombstone leaks, promotes atomically, and rolls back `targetDb`/marker on `EIO`/`ENOSPC` failure. `migrateFts5ToJson` preserves `.pre-json.bak`, writes JSON + `.bak` + `.tombstones.ndjson` atomically, and removes the live DB + marker afterward.
+- **Reversible archival lifecycle**: `MemoryStatus` adds `'archived'` (`archivedAt`, `archivedReason`) in both `SqliteStore` and `FtsStore`. Archived records stay excluded from active retrieval and inspectable via `archive-list` / `?includeArchived=1` with zero automatic age-based expiry, deletion, or semantic invalidation. `findSupersessionCandidates()` is strictly read-only/advisory.
+- **CLI lazy loading & `list_ranked` tracing**: `src/cli/index.ts` handles lone `-V`/`--version` before importing Commander or storage; `src/cli/program.ts` and `src/cli/taskCommands.ts` dynamically import heavy action handlers. `src/cli/memoryCommands.ts` remains synchronous for `program.parse(...)` compatibility. `src/harness/inspectRequest.ts` adds `'list_ranked'` and a redacted `storage: { backend }` observation stage. MCP tool schemas (`src/mcp/toolSchemas.ts`) are unchanged (`full` = 18 default tools, `relay` = 4 tools).
+
 ## Reliability changes (v1.10.0)
 
 Ordinary JSON writes flush an intent before touching the temporary payload. A marked temporary file is excluded from fallback. Existing unmarked legacy files retain their recovery behavior. Process interruption tests do not establish physical power-loss guarantees.

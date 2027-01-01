@@ -1,5 +1,53 @@
 # HyperSABMemory Daily Engineering Workflows
 
+## Ranked listing, reversible archival & experimental SQLite FTS5 (unreleased `v1.11.0`)
+
+JSON (`memory_store.json`) remains the default backend. Note the `remember` signature difference: CLI accepts `hypersabmemory remember <content> -c <category>`, whereas the JS API accepts `TemporalMemoryEngine.remember(category, content)`.
+
+### Ranked listing and Context Inspector
+
+- `hypersabmemory list --query "retry policy"` preserves literal substring matching in storage order.
+- `hypersabmemory list --query "backoff cap" --rank` (alias `--bm25`) runs shared BM25 + path ranking across active records. Pass `--include-archived` only when inspecting parked notes.
+- `hypersabmemory explain list_ranked "backoff cap" --json` explains ranking precedence, term contributions, delivery status, and the active `storage.backend` without leaking raw content or paths.
+
+### Reversible archival & supersession review (no auto-expiry)
+
+Old valid decisions remain active indefinitely. Park obsolete scratch notes without deleting history:
+
+```sh
+hypersabmemory archive <id> --reason "Completed migration"
+hypersabmemory archive-list
+hypersabmemory unarchive <id>
+hypersabmemory supersession-candidates --json   # read-only grouping by shared artifact or category+intent
+```
+
+Forgotten records stay terminally excluded and cannot be archived, unarchived, or superseded.
+
+### Opt-in SQLite FTS5 migration & rollback (`HYPERSABMEMORY_STORAGE=fts5`)
+
+Stop concurrent writers before migrating. JSON remains untouched if a dry-run, integrity check, or promotion (`EIO`/`ENOSPC`) fails.
+
+```sh
+# 1. Inspect current ownership and sizes
+hypersabmemory storage status --json
+
+# 2. Preview counts and tombstone verification without modifying disk
+hypersabmemory storage migrate --to-fts5 --dry-run --json
+
+# 3. Migrate with verified .pre-fts5.bak backup and PRAGMA integrity_check
+hypersabmemory storage migrate --to-fts5
+
+# 4. Run commands against SQLite FTS5 (default JSON mode fails closed on FTS5 workspaces)
+export HYPERSABMEMORY_STORAGE=fts5      # PowerShell: $env:HYPERSABMEMORY_STORAGE = 'fts5'
+hypersabmemory doctor
+hypersabmemory list --query "retry" --rank
+
+# 5. Revert safely back to default JSON (preserves .pre-json.bak backup)
+hypersabmemory storage migrate --to-json
+```
+
+If an interrupted migration leaves `.hypersabmemory/memories.db.migrating`, re-running `storage migrate --to-fts5` cleans the stale staging DB before rebuilding. If `memories.db` exists without a matching `storage-backend.json`, default JSON mode fails closed to prevent silent divergence; inspect with `hypersabmemory storage status` or set `HYPERSABMEMORY_STORAGE=fts5` before deciding.
+
 ## Cooperative file claims (v1.10.0)
 
 Use the full MCP profile. File claims coordinate participating clients only. Task leases use the separate `hypersabmemory_task_claim` tool.

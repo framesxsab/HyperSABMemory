@@ -1,5 +1,11 @@
 # HyperSABMemory Design Guidelines
 
+## Retrieval & Storage Efficiency Controls (Unreleased `v1.11.0`)
+
+- **Memories state filter**: Adds `Archived` (`state=archived` and `?includeArchived=1` on `/api/memories`, plus additive `storageBackend` and redacted `archivedReason`). Archived records remain excluded from the default Active view and clearly distinguished from `Superseded` records; forgotten records stay omitted.
+- **Diagnostics → Context inspector**: Adds `list_ranked` to the route `<select>` so developers can explain `list --query <q> --rank` decisions and see the redacted `storage.backend` stage alongside existing ranking and delivery observations.
+- **Settings → Workspace**: Displays a read-only `Storage: JSON (default)` or `SQLite FTS5 (experimental)` row sourced from additive `/api/status` (`storageBackend`, `counts.archived`). No layout changes to Overview, Tasks, Continuity, or History.
+
 ## Reliability feedback (v1.10.0)
 
 Diagnostics shows swarm coordination as unavailable when the snapshot cannot be read. History displays the server's rollback refusal in the existing status region. Keep the control disabled during the request and preserve keyboard confirmation. The ordinary dashboard layout is unchanged.

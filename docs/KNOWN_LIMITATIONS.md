@@ -1,5 +1,14 @@
 # HyperSABMemory — Known Limitations
 
+## Retrieval & Storage Efficiency Track (Unreleased `v1.11.0`)
+
+- **Experimental SQLite FTS5 backend (`HYPERSABMEMORY_STORAGE=fts5`)**: Opt-in only; JSON (`memory_store.json`) remains the default. Migration is explicit and reversible (`storage migrate --to-fts5` / `--to-json`). Workspaces owned by FTS5 (or containing an orphaned `memories.db` without a JSON marker) fail closed under default JSON mode, and JSON workspaces without migration fail closed under `HYPERSABMEMORY_STORAGE=fts5` to prevent silent divergence. Do not run older versions (`<= 1.10.0`) against an FTS5-owned workspace.
+- **No automatic expiry or semantic invalidation**: Archival (`archive`/`unarchive`) is strictly manual and reversible; valid older decisions are preserved indefinitely. `supersession-candidates` is advisory/read-only. The earlier research 30% false-invalidation claim was independently corrected as a scoring artifact and is not used here.
+- **Opt-in vocabulary expansion off by default**: `expandVocabulary` in `HybridSearchEngine` defaults to `false` because held-out 10-repo evaluation showed natural-query MRR regressed (`0.4485 → 0.4226`) and nDCG@5 regressed (`0.3942 → 0.3783`) despite paraphrase/identifier recall gains.
+- **CLI vs. JS `remember()` signature**: CLI uses `remember <content> -c <category>`, whereas JS uses `TemporalMemoryEngine.remember(category, content)`. Preserved for backward compatibility and documented in CLI help and README.
+- **Source maps excluded from npm tarballs**: `package.json` `files` includes `"!dist/**/*.map"` to cut tarball weight (`-25.7%` compressed / `-38.3%` unpacked, `0` `.map` files in final packed tarball), while `tsconfig.json` retains `sourceMap: true` and `declarationMap: true` for local source checkouts.
+- **Cold seed cost & disk overhead vs. incremental FTS5 writes**: Seeding large FTS5 corpora from scratch maintains `memories_fts`, exact `term_stats`, and the `idx_memories_dedupe` expression index (`+25%` disk vs. JSON + `.bak` at `50,000` records, initial seed `15.1 s` at `50k` / `33.5 s` at `100k`), while steady-state reads, single-record writes (`4.5 ms` at `50k`, `4.0 ms` at `100k`), post-mutation queries (`1.3–1.4 ms`), peak RSS (`102–106 MB`), and OS write I/O (`62–70 KB/op`) stay sharply lower than JSON at `>= 1,000` records. Broad multi-term `OR` queries still trigger a SQLite temp B-tree sort over `bm25(memories_fts)` (`115 ms` warm p50 at `50k`, `252 ms` at `100k`).
+
 ## Context Intelligence & Evidence Transparency (v1.10.0)
 
 Delivery means inclusion in the harness response. Membership excludes incidental mentions in summaries, receipts and next steps. Handoff members identify surviving projected facts, which can omit retired statements. A minimal header without reliable boundaries reports unavailable provenance. No host consumption is inferred.
