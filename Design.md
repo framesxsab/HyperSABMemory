@@ -1,6 +1,6 @@
 # HyperSABMemory Design Guidelines
 
-## Retrieval & Storage Efficiency Controls (Unreleased `v1.11.0`)
+## Retrieval & Storage Efficiency Controls (`v1.11.0-preview.1`)
 
 - **Memories state filter**: Adds `Archived` (`state=archived` and `?includeArchived=1` on `/api/memories`, plus additive `storageBackend` and redacted `archivedReason`). Archived records remain excluded from the default Active view and clearly distinguished from `Superseded` records; forgotten records stay omitted.
 - **Diagnostics → Context inspector**: Adds `list_ranked` to the route `<select>` so developers can explain `list --query <q> --rank` decisions and see the redacted `storage.backend` stage alongside existing ranking and delivery observations.

@@ -1,8 +1,8 @@
-# Developer Preview Guide — HyperSABMemory v1.10.0-preview.2 (6-Minute Walkthrough)
+# Developer Preview Guide — HyperSABMemory v1.11.0-preview.1 (8-Minute Walkthrough)
 
-> **Opt-in Developer Preview (`--tag preview`)**: Use `hypersabmemory@1.10.0-preview.2` once published (or `node dist/cli/index.js` in a source checkout). Stable `latest` remains `1.9.1`. For the earlier `v1.9.0` cross-agent task handoff walkthrough, see [DEMO_V190.md](DEMO_V190.md).
+> **Opt-in Developer Preview (`--tag preview`)**: Use `hypersabmemory@1.11.0-preview.1` once published (or `node dist/cli/index.js` in a source checkout). Stable `latest` remains `1.10.0` (`npx hypersabmemory`). For the earlier `v1.9.0` cross-agent task handoff walkthrough, see [DEMO_V190.md](DEMO_V190.md).
 
-This **6-minute reproducible walkthrough** runs locally inside a disposable Git repository with **zero** paid services, API keys, telemetry, or background watchers. It exercises the **Context Inspector** (`v1.10.0-preview.1`) and **Evidence Transparency** (`v1.10.0-preview.2`); vocabulary expansion is **not** shipped.
+This **8-minute reproducible walkthrough** runs locally inside a disposable Git repository with **zero** paid services, API keys, telemetry, or background watchers. It exercises **Retrieval & Storage Efficiency** (`v1.11.0-preview.1`), **Context Inspector** (`v1.10.0-preview.1`), and **Evidence Transparency** (`v1.10.0-preview.2`). Vocabulary expansion remains **disabled by default**.
 
 In PowerShell, replace `export VAR=value` with `$env:VAR='value'` and `cat <<'EOF'` with equivalent Node file writes.
 
@@ -17,15 +17,18 @@ node -e "const fs=require('node:fs'); fs.writeFileSync('config.json', JSON.strin
 git add config.json src/order.ts
 git -c user.name="Tester" -c user.email="tester@example.invalid" commit -m "chore: initial sample"
 
-npx -y hypersabmemory@1.10.0-preview.2 setup --mcp-only
-npx -y hypersabmemory@1.10.0-preview.2 remember "webhook retry policy" -c decision
+npx -y hypersabmemory@1.11.0-preview.1 --version
+npx -y hypersabmemory@1.11.0-preview.1 setup --mcp-only
+npx -y hypersabmemory@1.11.0-preview.1 remember "webhook retry policy" -c decision
 
-# Separated words miss literal substring matching in `list`, but succeed in BM25 `query`
-npx -y hypersabmemory@1.10.0-preview.2 explain list "webhook policy" --json
-npx -y hypersabmemory@1.10.0-preview.2 explain query "webhook policy" --json
+# Separated words miss literal substring matching in `list`, but succeed in BM25 `query` and explicit `list --rank`
+npx -y hypersabmemory@1.11.0-preview.1 explain list "webhook policy" --json
+npx -y hypersabmemory@1.11.0-preview.1 list --query "webhook policy" --rank
+npx -y hypersabmemory@1.11.0-preview.1 explain list_ranked "webhook policy" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain query "webhook policy" --json
 
 # Single-word idle reads are rejected as too broad
-npx -y hypersabmemory@1.10.0-preview.2 explain idle "webhook" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain idle "webhook" --json
 ```
 
 Expected:
@@ -38,9 +41,9 @@ Expected:
 Add a short exact-path record and a wordier higher-raw-score record, then compare their comparator order:
 
 ```bash
-npx -y hypersabmemory@1.10.0-preview.2 remember "Timeout." -c decision --artifact src/order.ts
-npx -y hypersabmemory@1.10.0-preview.2 remember "order order retry retry retry src order ts retry" -c decision
-npx -y hypersabmemory@1.10.0-preview.2 explain query "src/order.ts retry" --json
+npx -y hypersabmemory@1.11.0-preview.1 remember "Timeout." -c decision --artifact src/order.ts
+npx -y hypersabmemory@1.11.0-preview.1 remember "order order retry retry retry src order ts retry" -c decision
+npx -y hypersabmemory@1.11.0-preview.1 explain query "src/order.ts retry" --json
 ```
 
 Expected:
@@ -53,11 +56,11 @@ Pin a task to `config.json`, verify a fresh assertion, modify the file, and re-i
 
 ```bash
 export HYPERSABMEMORY_SESSION_ID="preview-walk-s1"
-TASK_ID=$(npx -y hypersabmemory@1.10.0-preview.2 task start "Check retry limit" --source config.json --agent tester --json | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.task.id);")
+TASK_ID=$(npx -y hypersabmemory@1.11.0-preview.1 task start "Check retry limit" --source config.json --agent tester --json | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.task.id);")
 
-npx -y hypersabmemory@1.10.0-preview.2 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
 node -e "require('node:fs').writeFileSync('config.json', JSON.stringify({ retryLimit: 7 }))"
-npx -y hypersabmemory@1.10.0-preview.2 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
 ```
 
 Expected:
@@ -70,11 +73,11 @@ Expected:
 Record the ID printed by `list`, inspect actual delivery on `full` and `handoff`, and verify task selectors are rejected on workspace-wide reads:
 
 ```bash
-MEM_ID=$(npx -y hypersabmemory@1.10.0-preview.2 list --query "webhook retry policy" | node -e "const m=require('fs').readFileSync(0,'utf8').match(/mem_[A-Za-z0-9_]+/); console.log(m?m[0]:'');")
+MEM_ID=$(npx -y hypersabmemory@1.11.0-preview.1 list --query "webhook retry policy" | node -e "const m=require('fs').readFileSync(0,'utf8').match(/mem_[A-Za-z0-9_]+/); console.log(m?m[0]:'');")
 
-npx -y hypersabmemory@1.10.0-preview.2 explain full --expected "$MEM_ID" --json
-npx -y hypersabmemory@1.10.0-preview.2 explain handoff --expected "$MEM_ID" --json
-npx -y hypersabmemory@1.10.0-preview.2 explain handoff --task-id "$TASK_ID" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain full --expected "$MEM_ID" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain handoff --expected "$MEM_ID" --json
+npx -y hypersabmemory@1.11.0-preview.1 explain handoff --task-id "$TASK_ID" --json
 ```
 
 Expected:
@@ -87,7 +90,7 @@ Expected:
 Launch the standalone local dashboard (no watcher or auto-commits):
 
 ```bash
-npx -y hypersabmemory@1.10.0-preview.2 dashboard
+npx -y hypersabmemory@1.11.0-preview.1 dashboard
 ```
 
 Open `http://127.0.0.1:4321`, select **Diagnostics → Context inspector**, choose `full` (optional Expected ID = `$MEM_ID`), and click **Inspect**. Confirm:
@@ -99,7 +102,7 @@ Open `http://127.0.0.1:4321`, select **Diagnostics → Context inspector**, choo
 Stop the dashboard with Ctrl+C and clean up if desired:
 
 ```bash
-npx -y hypersabmemory@1.10.0-preview.2 remove
+npx -y hypersabmemory@1.11.0-preview.1 remove
 ```
 
 (`remove` removes managed integrations while preserving `.hypersabmemory/` unless `--purge-data` is passed.)
@@ -111,15 +114,49 @@ Pin both an implementation file and a policy document to a decision, modify only
 ```bash
 mkdir -p docs src
 node -e "const fs=require('node:fs'); fs.writeFileSync('src/batch.ts', 'export const batchSize = 4;\n'); fs.writeFileSync('docs/batch-policy.md', 'Limit each batch to four units.\n');"
-npx -y hypersabmemory@1.10.0-preview.2 remember "Limit each batch to four units" -c decision --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
+npx -y hypersabmemory@1.11.0-preview.1 remember "Limit each batch to four units" -c decision --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
 node -e "require('node:fs').writeFileSync('docs/batch-policy.md', 'Limit each batch to eight units.\n');"
 ```
 
 1. Open **Memories → Memory history** in `hypersabmemory dashboard` and expand the decision: `src/batch.ts` shows **Current**, `docs/batch-policy.md` shows **Modified**, and **Decision applicability** reads `Requires review because supporting evidence changed.`
-2. Run `npx -y hypersabmemory@1.10.0-preview.2 handoff` (or `task show <id>`): `VERIFIED` decision lines explicitly state `decision unassessed`, `DRIFTED` lines name the reason (`changed`/`missing`/`unavailable`/`conflict`), and `## Active tasks (task-scoped)` is kept separate from `## Top active facts (workspace memory, unverified)`.
+2. Run `npx -y hypersabmemory@1.11.0-preview.1 handoff` (or `task show <id>`): `VERIFIED` decision lines explicitly state `decision unassessed`, `DRIFTED` lines name the reason (`changed`/`missing`/`unavailable`/`conflict`), and `## Active tasks (task-scoped)` is kept separate from `## Top active facts (workspace memory, unverified)`.
 3. After reviewing, replace the outdated memory with `supersede` (`--pin-evidence`) and confirm `memory-history --json` retains the original superseded record and hashes.
 
 See the complete 8-step walkthrough in [WORKFLOWS.md](WORKFLOWS.md).
+
+## Minutes 7–8 — Archival & Experimental SQLite FTS5 Migration (`v1.11.0-preview.1`)
+
+Test reversible archival and the opt-in SQLite FTS5 backend with safe round-trip back to default JSON:
+
+```bash
+# Reversible archival (zero automatic expiry or deletion)
+npx -y hypersabmemory@1.11.0-preview.1 archive "$MEM_ID" --reason "preview walkthrough"
+npx -y hypersabmemory@1.11.0-preview.1 archive-list
+npx -y hypersabmemory@1.11.0-preview.1 unarchive "$MEM_ID"
+npx -y hypersabmemory@1.11.0-preview.1 supersession-candidates --json
+
+# Inspect and migrate to opt-in SQLite FTS5 (keep JSON as default unless opting in)
+npx -y hypersabmemory@1.11.0-preview.1 storage status --json
+npx -y hypersabmemory@1.11.0-preview.1 storage migrate --to-fts5 --dry-run --json
+npx -y hypersabmemory@1.11.0-preview.1 storage migrate --to-fts5 --json
+
+export HYPERSABMEMORY_STORAGE=fts5
+npx -y hypersabmemory@1.11.0-preview.1 doctor
+npx -y hypersabmemory@1.11.0-preview.1 list --query "webhook policy" --rank
+npx -y hypersabmemory@1.11.0-preview.1 explain list_ranked "webhook policy" --json
+
+# Revert safely back to default JSON (writes verified .pre-json.bak backup)
+npx -y hypersabmemory@1.11.0-preview.1 storage migrate --to-json --json
+unset HYPERSABMEMORY_STORAGE
+npx -y hypersabmemory@1.11.0-preview.1 storage status --json
+```
+
+Expected:
+- `archive` hides `$MEM_ID` from active `list`/`query` while `archive-list` retains it; `unarchive` restores it cleanly.
+- `storage migrate --to-fts5 --dry-run` reports exact counts without creating `memories.db`.
+- After `--to-fts5`, running without `HYPERSABMEMORY_STORAGE=fts5` fails closed (`STORAGE_BACKEND_STALE` / mismatch) rather than reading obsolete JSON; running with `HYPERSABMEMORY_STORAGE=fts5` passes `doctor` and reports `"backend":"fts5"` in `explain list_ranked`.
+- After `--to-json`, `storage status --json` reports `activeBackend: "json"` and `authorityState: "json_authoritative"` with all active and archived records preserved.
+- Note: Do not run `<= 1.10.0` against an FTS5-owned workspace. On Windows, close any open dashboard/MCP process before `--to-json` or re-run `--to-json` to clear `cleanup_pending`.
 
 ## Feedback Questionnaire
 

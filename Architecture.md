@@ -1,6 +1,6 @@
 # HyperSABMemory Architecture
 
-## Retrieval & Storage Efficiency Track (Unreleased `v1.11.0` work on `1.10.0` baseline)
+## Retrieval & Storage Efficiency (`v1.11.0-preview.1` on `1.10.0` baseline)
 
 - **Shared retrieval primitives (`src/memory/retrievalPrimitives.ts`)**: Single source of truth for `COMMON_QUERY_TERMS`, `normalizeToken`, `tokenizeSearchText`, `tokenizeSearchQuery`, `buildFtsNormalizedText`, `collectRecordPaths`, `recordSearchText`, `queryIdentifiers`, `normalizePathKey`, and opt-in-only `expandQueryConservative` (default `false`; held-out natural-query MRR regressed).
 - **Opt-in experimental SQLite FTS5 backend (`src/memory/storageBackend.ts`, `src/memory/ftsStore.ts`, `src/memory/storageMigration.ts`)**: Activated only with `HYPERSABMEMORY_STORAGE=fts5`; JSON (`memory_store.json`) remains the default. Uses existing `better-sqlite3@12.9.0` loaded lazily inside `openDb()` via `createRequire(import.meta.url)` so default JSON commands never load native SQLite.

@@ -1,5 +1,9 @@
 # HyperSABMemory — Release Policy & Unified Release Workflow
 
+## Retrieval & Storage Efficiency Preview (`v1.11.0-preview.1`)
+
+Keep JSON as the default backend, experimental SQLite FTS5 opt-in (`HYPERSABMEMORY_STORAGE=fts5`), and `expandVocabulary` disabled by default. Verify lazy `--version` startup, exclusion of `dist/**/*.map` from npm tarballs (without embedding circular tarball byte sizes inside packaged docs), 120-query JSON-vs-FTS5 exact top-5 parity, the 11-state backend authority and required ownership identity matrix, child-process-synchronized open-handle migration/recovery behavior across POSIX and Windows, and clean `package:smoke` + installed-tarball fault injection. Existing gates, historical ledgers, and owner publication authorization remain mandatory.
+
 ## Reliability candidate checks (v1.10.0)
 
 Record the intentional full-profile changes to file claims, broadcast and swarm sync. Verify every other default schema and the entire relay profile against published preview.2. Test expired and delayed renewal on both transports, repeat installed-package failure cases and report paired latency, memory and storage comparisons. Keep existing thresholds, approval requirements and historical ledgers intact.
