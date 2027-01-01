@@ -6,7 +6,7 @@ Coding agents lose context when you switch editors, restart a session, or hand w
 
 HyperSABMemory keeps durable decisions, active task ownership, and pinned `SHA-256` source references inside `.hypersabmemory/` in your Git workspace. It packs context within strict token ceilings (`<= 1,500`-token header, `<= 600`-token handoff capsule), **blocks assertions when sources drift**, **fences concurrent agent leases**, and **abstains instead of hallucinating**. Everything runs locally with zero telemetry, no cloud service, and no paid inference APIs.
 
-[Stable series 1.10.x](https://www.npmjs.com/package/hypersabmemory) · [Latest stable (`1.10.0`)](docs/RELEASE_NOTES_v1.10.0.md) · [Preview history (`1.10.0-preview.2`)](docs/RELEASE_NOTES_v1.10.0-preview.2.md) · [Changelog](CHANGELOG.md)
+[Stable series 1.10.x](https://www.npmjs.com/package/hypersabmemory) · [Latest stable (`1.10.0`)](https://github.com/framesxsab/HyperSABMemory/releases/latest) · [Preview history (`1.10.0-preview.2`)](https://github.com/framesxsab/HyperSABMemory/releases/tag/v1.10.0-preview.2) · [Changelog](https://github.com/framesxsab/HyperSABMemory/blob/main/CHANGELOG.md)
 
 ![Overview showing the active task, context budget and recent decisions](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/8b4e1aa3e760966758145b99b686fe41530f694c/docs/dashboard.png)
 
@@ -35,7 +35,7 @@ This is not a general-purpose note app or a vector memory wrapper. It targets co
 - **Fail-closed task persistence:** Durable `synchronous = FULL` journal (`tasks-journal.sqlite`) + `BEGIN IMMEDIATE` coordinator lock before atomic `tasks.json` replacement; divergence surfaces `TASK_COMMIT_UNCERTAIN` rather than silently overwriting.
 - **No silent overwrites or secret leaks:** `recover --write` uses exclusive file creation (`flag: 'wx'`). Recovery, handoff, and dashboard APIs redact common secrets/keys/JWTs/credential URLs (private lease tokens stay outside the repo in OS user-private state `0o700`/`0o600`).
 - **Strict supersession & forgetting:** `remember()` auto-supersedes only exact trimmed content (preserving case and internal whitespace) and equivalent metadata (no fuzzy prefix heuristic). Forgotten/superseded facts stay excluded from active context and handoffs (`0` leaks enforced on every release).
-- **Write-ahead durability & safe rollback:** Ordinary JSON writes flush `memory_store.json.write-intent.json` before touching `.tmp`, preventing rejected writes from resurrecting even under `EIO`+`ENOSPC` (adding ~`8–12 ms` fixed write overhead at `100–10,000` records; see [v1.10.0 release notes](docs/RELEASE_NOTES_v1.10.0.md)). Dirty rollback requires a verified safety checkpoint under lock and refuses NUL-delimited ignored file/directory collisions.
+- **Write-ahead durability & safe rollback:** Ordinary JSON writes flush `memory_store.json.write-intent.json` before touching `.tmp`, preventing rejected writes from resurrecting even under `EIO`+`ENOSPC` (adding ~`8–12 ms` fixed write overhead at `100–10,000` records; see [v1.10.0 release notes](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/RELEASE_NOTES_v1.10.0.md)). Dirty rollback requires a verified safety checkpoint under lock and refuses NUL-delimited ignored file/directory collisions.
 - **Non-semantic honesty:** A matching file `SHA-256` proves byte identity only, never that an engineering decision is still correct or that tests pass. Static test links always report `execution: "unverified"`.
 - **No hidden background behavior:** Periodic Git auto-commits are **off by default**. Standalone `hypersabmemory dashboard` does **not** start watchers. `setup` skips tracked instruction files by default and preserves sibling MCP servers.
 
@@ -71,7 +71,7 @@ Synthetic unit/baseline tests measure harness reliability — not real agent pro
 | --- | --- |
 | **Runtime** | Node.js `>= 20` (CI tested on `20`, `22`, `24`), Git, npm (`better-sqlite3@12.9.0` prebuild or native toolchain for task coordination) |
 | **Operating systems** | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) |
-| **MCP profiles** | `full` (`18` default tools; `19` with opt-in `HYPERSABMEMORY_INSPECT=1` on preview) · `relay` (`4` tools, under 750 estimated schema tokens) |
+| **MCP profiles** | `full` (`18` default tools; `19` with opt-in `HYPERSABMEMORY_INSPECT=1`) · `relay` (`4` tools, under 750 estimated schema tokens) |
 | **MCP clients** | Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Codex CLI (`codex mcp add`), or any stdio MCP client (`npx hypersabmemory mcp`) |
 | **Storage & uninstall** | Local `.hypersabmemory/` (excluded via `.git/info/exclude`); `npx hypersabmemory remove` removes managed integrations and keeps stored data unless `--purge-data` is passed |
 
@@ -89,7 +89,7 @@ Open [the local dashboard](http://127.0.0.1:4321) and stop it with Ctrl+C. Use *
 
 > **Warning — History → Roll back… is destructive.** Confirming a rollback resets the current Git branch to the selected commit, discards uncommitted tracked changes and removes later commits from that branch. Inspect the diff and back up your work first.
 
-**Rollback & cooperative file-claim contract (`v1.10.0`).** Dirty rollback requires a verified safety checkpoint under lock, inspects NUL-delimited ignored path collisions, and stops if unresolved Git operations exist. For cooperative file locks, retain the original session ID and generation; a renewal cannot recreate a released or expired lock. See [claim and rollback recovery](docs/WORKFLOWS.md#cooperative-file-claims-v1100).
+**Rollback & cooperative file-claim contract (`v1.10.0`).** Dirty rollback requires a verified safety checkpoint under lock, inspects NUL-delimited ignored path collisions, and stops if unresolved Git operations exist. For cooperative file locks, retain the original session ID and generation; a renewal cannot recreate a released or expired lock. See [claim and rollback recovery](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/WORKFLOWS.md#cooperative-file-claims-v1100).
 
 ### Connect your editor
 
@@ -145,11 +145,11 @@ Included in stable `v1.10.0` (promoted from `v1.10.0-preview.1` and `v1.10.0-pre
 - **Ranking & miss diagnostics:** Shows exact comparator precedence (`exact path > runtime definitions > definitions > adjusted score > stable posting order`), `aheadBy`, per-term BM25 scores, duplicate drops, and structured reason codes (`NO_LEXICAL_MATCH`, `QUERY_TOO_BROAD`, `AMBIGUOUS_IDLE_MATCH`, `RESULT_LIMIT`, `TOKEN_BUDGET`, `STALE_EVIDENCE`, `CONFLICT`, `TASK_SCOPE_UNSUPPORTED`).
 - **Delivered evidence membership:** Reports `DELIVERED` vs `NOT_CONFIRMED` from final rendered outputs across `idle`, `full` headers (`complete_facts_only`), and projected `handoff` facts — never from summary mentions or pre-compression lists. Rejects `taskId` on workspace-wide routes (including `handoff`) with `TASK_SCOPE_UNSUPPORTED`.
 - **Freshness, compression & privacy bounds:** Separates historical reference state from current verified assertions and pinned task revisions; preserves `1,500`/`600`-token defaults while reporting clipped/omitted items; emits only opaque request-local member ordinals, counts, timings, and scores inside a hard `16 KiB` cap (no retrospective trace archive). Offline vocabulary expansion (`scripts/vocabulary-experiment.mjs`) is **not** shipped (+84.7% warm p95 regression).
-- **Paired scaling comparison (`12` balanced pairs vs `v1.10.0-preview.2`):** Cold and warm retrieval latencies match `preview.2` within thresholds (`500`-record cold `+2.94 ms` / `+8.14%`, limit `10%`; `10,000`-record warm p95 `-0.19 ms` / `-2.10%`, limit `5%`). Write-ahead `.write-intent.json` durability adds `+11.46 ms` (`[+3.43, +17.21] ms`) at `100`, `+7.91 ms` (`[+6.61, +11.96] ms`) at `1,000`, `+11.59 ms` (`[+4.53, +16.70] ms`) at `10,000`, and `+18.02 ms` (`[-13.58, +40.57] ms`) at `50,000` memories. See [v1.10.0 release notes](docs/RELEASE_NOTES_v1.10.0.md).
+- **Paired scaling comparison (`12` balanced pairs vs `v1.10.0-preview.2`):** Cold and warm retrieval latencies match `preview.2` within thresholds (`500`-record cold `+2.94 ms` / `+8.14%`, limit `10%`; `10,000`-record warm p95 `-0.19 ms` / `-2.10%`, limit `5%`). Write-ahead `.write-intent.json` durability adds `+11.46 ms` (`[+3.43, +17.21] ms`) at `100`, `+7.91 ms` (`[+6.61, +11.96] ms`) at `1,000`, `+11.59 ms` (`[+4.53, +16.70] ms`) at `10,000`, and `+18.02 ms` (`[-13.58, +40.57] ms`) at `50,000` memories. See [v1.10.0 release notes](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/RELEASE_NOTES_v1.10.0.md).
 
 ![Full header inspection showing two delivered facts and the expected member](https://raw.githubusercontent.com/framesxsab/HyperSABMemory/aea2a126125831b4233cf14e9c7b84e7b7ff8366/docs/dashboard-inspector.png)
 
-Try it with the [v1.10.0 release notes](docs/RELEASE_NOTES_v1.10.0.md), [workflows](docs/WORKFLOWS.md), and historical preview notes ([preview.2](docs/RELEASE_NOTES_v1.10.0-preview.2.md), [preview.1](docs/RELEASE_NOTES_v1.10.0-preview.1.md), [tester guide](docs/PREVIEW_TESTER_GUIDE.md)).
+Try it with the [v1.10.0 release notes](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/RELEASE_NOTES_v1.10.0.md), [workflows](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/WORKFLOWS.md), and historical preview notes ([preview.2](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/RELEASE_NOTES_v1.10.0-preview.2.md), [preview.1](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/RELEASE_NOTES_v1.10.0-preview.1.md), [tester guide](https://github.com/framesxsab/HyperSABMemory/blob/main/docs/PREVIEW_TESTER_GUIDE.md)).
 
 ## Data, privacy, and limits
 
