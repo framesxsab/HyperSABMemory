@@ -124,6 +124,10 @@ node -e "require('node:fs').writeFileSync('docs/batch-policy.md', 'Limit each ba
 
 See the complete 8-step walkthrough in [WORKFLOWS.md](WORKFLOWS.md).
 
+### If the experimental store reports a permission error
+
+Existing FTS5 reads and health checks skip schema initialization and journal-mode changes. SQLite can still create or access WAL and SHM sidecars. If permissions block access, stop all clients, preserve the database and sidecars together, and have the owner check the directory, `memories.db`, `memories.db-wal` and `memories.db-shm`. Never delete sidecars to force recovery. Resume only after checking the stored facts with `doctor` and `list`. Do not change permissions on a real workspace to exercise this guide.
+
 ## Minutes 7–8 — Archival & Experimental SQLite FTS5 Migration (`v1.11.0-preview.1`)
 
 Test reversible archival and the opt-in SQLite FTS5 backend with safe round-trip back to default JSON:

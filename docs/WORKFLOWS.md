@@ -1,5 +1,9 @@
 # HyperSABMemory Daily Engineering Workflows
 
+### FTS5 permission recovery (preview.1)
+
+Existing FTS5 reads and health checks skip schema initialization and journal-mode changes. SQLite can still create or access WAL and SHM sidecars. If permissions block access, stop all clients, preserve the database and sidecars together, and have the owner check the directory, `memories.db`, `memories.db-wal` and `memories.db-shm`. Never delete sidecars to force recovery. After restoring intended access, reopen with `HYPERSABMEMORY_STORAGE=fts5`, run `hypersabmemory doctor` and inspect `hypersabmemory list` before retrying a failed write. For ownership or schema errors, retain all evidence and restore a matching verified backup instead of editing metadata.
+
 ## Ranked listing, reversible archival & experimental SQLite FTS5 (`v1.11.0-preview.1`)
 
 JSON (`memory_store.json`) remains the default backend. Stable `latest` remains `1.10.0`; opt in explicitly with `npx -y hypersabmemory@1.11.0-preview.1` once published. Note the `remember` signature difference: CLI accepts `hypersabmemory remember <content> -c <category>`, whereas the JS API accepts `TemporalMemoryEngine.remember(category, content)`.

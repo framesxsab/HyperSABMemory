@@ -1,5 +1,7 @@
 # HyperSABMemory Architecture
 
+**Preview.1 connection lifecycle.** Existing FTS5 databases open read-only for inspection. Validate the v1 metadata, indexes and required query columns without schema repair. A write promotes a cached reader by closing it, retaining the file identity fence and reopening an existing file for writing. Recheck ownership, generation, retirement and file identity before WAL setup and again inside the mutation transaction. Writers retain FULL synchronization and can serve later reads. Only fresh bootstrap or explicit migration creates schema. A permission failure drops the cached writer so a later operation can reopen after operator recovery.
+
 ## Retrieval & Storage Efficiency (`v1.11.0-preview.1` on `1.10.0` baseline)
 
 - **Shared retrieval primitives (`src/memory/retrievalPrimitives.ts`)**: Single source of truth for `COMMON_QUERY_TERMS`, `normalizeToken`, `tokenizeSearchText`, `tokenizeSearchQuery`, `buildFtsNormalizedText`, `collectRecordPaths`, `recordSearchText`, `queryIdentifiers`, `normalizePathKey`, and opt-in-only `expandQueryConservative` (default `false`; held-out natural-query MRR regressed).
