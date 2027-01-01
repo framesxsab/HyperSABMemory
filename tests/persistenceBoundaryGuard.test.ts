@@ -26,6 +26,8 @@ interface BoundaryViolation {
 const ALLOWED_PERSISTENCE_FILES: Record<string, AllowedClassification> = {
   'src/memory/sqliteStore.ts': 'authoritative_storage',
   'src/memory/fileLock.ts': 'authoritative_storage',
+  'src/memory/storageBackend.ts': 'authoritative_storage',
+  'src/memory/storageMigration.ts': 'authoritative_storage',
   'src/cli/memoryCommands.ts': 'diagnostics_recovery',
   'src/cli/doctor.ts': 'diagnostics_message_only',
   'src/eval/repositoryBaseline.ts': 'test_fixture',

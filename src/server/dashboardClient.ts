@@ -181,7 +181,7 @@ function memoryEvidence(x){
 function memories(){
  const m=data.memories;
  if(!m)return empty('Memory history unavailable.');
- return '<div class="filters"><input type="search" id="query" placeholder="Search memories and paths" aria-label="Search memories" value="'+esc(query)+'">'+select('category','Category',[['','All categories'],...m.categories.map(c=>[c,c])],category)+select('state','Memory state',[['','All states'],['active','Active'],['superseded','Superseded']],state)+'</div>'+
+ return '<div class="filters"><input type="search" id="query" placeholder="Search memories and paths" aria-label="Search memories" value="'+esc(query)+'">'+select('category','Category',[['','All categories'],...m.categories.map(c=>[c,c])],category)+select('state','Memory state',[['','All states'],['active','Active'],['superseded','Superseded'],['archived','Archived']],state)+'</div>'+
  panel('Memory history',m.records.map(x=>'<details data-key="'+esc(x.id)+'"><summary>'+icon(x.tag)+'<div style="flex:1"><div class="between">'+tag(x.tag)+time(x.timestamp)+'</div><p>'+esc(x.text)+'</p><small>'+esc(cap(x.state))+' · Evidence '+esc(x.freshness)+(x.freshness==='unknown'?'':' (bytes only)')+'</small></div></summary><div class="details">'+memoryEvidence(x)+'<h3>Metadata</h3><p>'+code(x.id)+'</p>'+facts(x.tags)+'</div></details>').join('')||empty(query||category||state?'No matches. Try another search or filter.':'No saved memories yet. Use hypersabmemory remember --help to get started.'),'')+pager(offset,m.records.length,m.total,24);
 }
 function files(t){
@@ -217,7 +217,7 @@ function historyView(){
 }
 function inspector(){
  return '<section class="panel pad" id="inspector"><h2>Context inspector</h2><p>Run a current read. Only counts and local result numbers appear here.</p>'+
- '<form id="inspect"><label>Read<select name="route">'+['dashboard','query','memory','graph','query_evidence','task_grounded_query','idle','full','list','handoff'].map(r=>'<option>'+r+'</option>').join('')+'</select></label>'+
+ '<form id="inspect"><label>Read<select name="route">'+['dashboard','query','memory','graph','query_evidence','task_grounded_query','idle','full','list','list_ranked','handoff'].map(r=>'<option>'+r+'</option>').join('')+'</select></label>'+
  '<label>Query<input name="query" maxlength="512" autocomplete="off"></label><label>Task ID<input name="taskId" maxlength="512" autocomplete="off"></label><label>Expected ID<input name="expected" maxlength="512" autocomplete="off"></label><button type="submit">Inspect</button></form>'+
  '<div id="inspection" role="status">Choose a read and enter a query. Full and handoff need no query.</div></section>';
 }
@@ -253,7 +253,7 @@ function diagnostics(){
 }
 function settings(){
  return panel('Appearance and refresh',entry('Settings','<label for="theme">Theme</label>',select('theme','Theme',[['system','System'],['light','Light'],['dark','Dark']],theme))+entry('refresh','Refresh every 10 seconds<p class="muted">Paused while this tab is hidden.</p>','<input type="checkbox" aria-label="Automatic refresh" id="auto" '+(toggle.checked?'checked':'')+'>'))+
- '<br>'+panel('Workspace',entry('folder',code(data.status?.workspace||'Unavailable'))+entry('lock','Loopback only · No external telemetry')+entry('branch',esc(data.status?.graph||'Graph unavailable'))+entry('Diagnostics','Check local integrations in the workspace terminal'+cmd('hypersabmemory doctor')));
+ '<br>'+panel('Workspace',entry('folder',code(data.status?.workspace||'Unavailable'))+entry('lock','Loopback only · No external telemetry')+entry('branch','Storage: '+esc(data.status?.storageBackend==='fts5'?'SQLite FTS5 (experimental)':'JSON (default)'))+entry('branch',esc(data.status?.graph||'Graph unavailable'))+entry('Diagnostics','Check local integrations in the workspace terminal'+cmd('hypersabmemory doctor')));
 }
 function render(){
  const area=$('body'),active=document.activeElement;

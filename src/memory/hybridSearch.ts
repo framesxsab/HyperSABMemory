@@ -8,9 +8,27 @@ import { observe } from '../harness/requestTrace.js';
 import { TemporalMemoryEngine, type ActiveMemorySnapshotToken } from './temporalMemory.js';
 import { StructuralGraphEngine } from './structuralGraph.js';
 import { MemoryRecord, cloneMemoryRecord } from './sqliteStore.js';
+import type { FtsStore } from './ftsStore.js';
+import {
+  COMMON_QUERY_TERMS,
+  normalizeToken,
+  tokenizeSearchText,
+  tokenizeSearchQuery,
+  collectRecordPaths,
+  recordSearchText,
+  queryIdentifiers,
+  expandQueryConservative
+} from './retrievalPrimitives.js';
 import { performance } from 'node:perf_hooks';
 import * as path from 'node:path';
-import { stemmer } from 'stemmer';
+
+export {
+  COMMON_QUERY_TERMS,
+  tokenizeSearchText,
+  tokenizeSearchQuery,
+  recordSearchText,
+  queryIdentifiers
+};
 
 export interface HybridSearchResult {
   score: number;
@@ -64,57 +82,7 @@ let documentCacheSize = 0;
 const importCache = new Map<string, string[]>();
 let importCacheSize = 0;
 const TOKEN_CACHE_LIMIT = 8 * 1024 * 1024;
-const stemCache = new Map<string, string>();
-export const COMMON_QUERY_TERMS = new Set('a an and are as at be by does for from how in into is of on or the through to what where which who with'.split(' '));
-
-function normalizeToken(token: string): string {
-  if (COMMON_QUERY_TERMS.has(token) || !/^[a-z]+$/.test(token)) return token;
-  const cached = stemCache.get(token);
-  if (cached !== undefined) return cached;
-  const result = stemmer(token);
-  if (token.length <= 128) {
-    if (stemCache.size >= 8192) stemCache.clear();
-    stemCache.set(token, result);
-  }
-  return result;
-}
-
-export function tokenizeSearchText(text: string): string[] {
-  const split = /[a-z0-9][A-Z]|[A-Z]{2}[a-z]/.test(text)
-    ? text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    : text;
-  return (split.toLowerCase().match(/[a-z0-9]+/g) ?? []).map(normalizeToken);
-}
-
-export function tokenizeSearchQuery(text: string): string[] {
-  return tokenizeSearchText(text).filter(token => token.length > 2 && !COMMON_QUERY_TERMS.has(token));
-}
-
-function collectRecordPaths(record: MemoryRecord): string[] {
-  if (!record.artifacts?.length && !record.evidence?.length) return [];
-  const seen = new Set<string>();
-  const combined: string[] = [];
-  for (const item of [...(record.artifacts ?? []), ...((record.evidence ?? []).map(ref => ref.path))]) {
-    if (typeof item === 'string' && item && !seen.has(item)) {
-      seen.add(item);
-      combined.push(item);
-    }
-  }
-  return combined;
-}
-
-export function recordSearchText(record: MemoryRecord): string {
-  const paths = collectRecordPaths(record);
-  return [record.content, (record.tags ?? []).join(' '), record.category, record.intent ?? '', paths.join(' '), record.errorsAndFixes ?? '', record.nextSteps ?? ''].filter(Boolean).join(' ');
-}
-
-export function queryIdentifiers(text: string): string[] {
-  return [...new Set([
-    ...(text.match(/\b[A-Za-z][A-Za-z0-9_$]*[A-Z][A-Za-z0-9_$]*\b/g) ?? []),
-    ...(text.match(/\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b/g) ?? []),
-    ...(text.match(/(?<!\.)\b[A-Za-z_$][A-Za-z0-9_$]{1,}(?=\(\))/g) ?? [])
-  ])];
-}
+const FTS_SHORTLIST_LIMIT = 200;
 
 const CODE_EXT_RE = /\.[cm]?[jt]sx?$/i;
 const DECL_EXT_RE = /\.d\.[cm]?[jt]sx?$/i;
@@ -190,6 +158,8 @@ export interface SearchRankingOptions {
   verifiedPaths?: string[];
   /** Apply soft 7-day exponential freshness decay as a ranking tie-breaker. */
   boostFreshness?: boolean;
+  /** Opt-in conservative single-pass vocabulary expansion (default: false). */
+  expandVocabulary?: boolean;
 }
 
 interface CorpusIndex {
@@ -396,45 +366,91 @@ export class HybridSearchEngine {
     const qLower = trimmed.toLowerCase();
     if (!qLower) return [];
 
+    const effectiveQuery = options?.expandVocabulary ? expandQueryConservative(trimmed).query : trimmed;
+    const ftsStoreGetter = (this.memory as Partial<TemporalMemoryEngine>).getFtsStore;
+    const ftsStore: FtsStore | undefined = typeof ftsStoreGetter === 'function' ? ftsStoreGetter.call(this.memory) : undefined;
+    const storageBackend: 'fts5' | 'json' = ftsStore ? 'fts5' : 'json';
+
     let started = timing ? performance.now() : 0;
     const indexStarted = timing ? performance.now() : 0;
-    const snapshot = this.getSnapshotIndex();
-    if (timing && timing.indexingMs !== undefined) timing.indexingMs += performance.now() - indexStarted;
-
-    const queryTokens = tokenizeSearchQuery(trimmed);
+    const queryTokens = tokenizeSearchQuery(effectiveQuery);
     const queryTerms = new Set(queryTokens);
     const identifiers = queryIdentifiers(trimmed);
-    const docFreq = new Map<string, number>();
     const normalizePath = (filename: string) => {
       const normalized = path.posix.normalize(filename.replace(/\\/g, '/'));
       return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
     };
 
-    const candidateIndices = new Set<number>();
-    if (queryTerms.size > 0) {
-      for (const term of queryTerms) {
-        const list = snapshot.postings.get(term);
-        if (list && list.length > 0) {
-          docFreq.set(term, list.length);
-          for (const docIdx of list) candidateIndices.add(docIdx);
-        }
+    const docFreq = new Map<string, number>();
+    const documents: Array<{ record: MemoryRecord; cached: CachedDocumentEntry; exactPhraseBoost: number }> = [];
+    let stats: CorpusStats;
+    let cacheHit = false;
+    let shortlistCount: number | undefined;
+    let allActiveDocs: Array<{ record: MemoryRecord }> | undefined;
+
+    if (ftsStore) {
+      const fetched = ftsStore.searchCandidates(effectiveQuery, FTS_SHORTLIST_LIMIT);
+      shortlistCount = fetched.records.length;
+      if (timing && timing.indexingMs !== undefined) timing.indexingMs += performance.now() - indexStarted;
+      for (const [term, df] of fetched.stats.docFreq) docFreq.set(term, df);
+      stats = { docFreq, avgLen: fetched.stats.avgLen, n: fetched.stats.totalDocs };
+      for (const record of fetched.records) {
+        const artifacts = collectRecordPaths(record);
+        const text = recordSearchText(record);
+        const tokens = tokenizeSearchText(text);
+        const termFrequency = new Map<string, number>();
+        for (const t of tokens) termFrequency.set(t, (termFrequency.get(t) ?? 0) + 1);
+        const paths = artifacts.map(artifact => artifact.replace(/\\/g, '/'));
+        const cached: CachedDocumentEntry = {
+          content: record.content,
+          category: record.category,
+          tagsKey: record.tags?.length ? record.tags.join('\0') : '',
+          intent: record.intent ?? '',
+          artifactsKey: artifacts.length ? artifacts.join('\0') : '',
+          errorsAndFixes: record.errorsAndFixes ?? '',
+          nextSteps: record.nextSteps ?? '',
+          tokensLength: tokens.length,
+          termFrequency,
+          lowerContent: record.content.toLowerCase(),
+          paths,
+          lowerPaths: paths.map(artifact => artifact.toLowerCase()),
+          normalizedPaths: artifacts.map(normalizePath),
+          pathTerms: new Set(paths.flatMap(artifact => tokenizeSearchText(artifact)))
+        };
+        const exactPhraseBoost = cached.lowerContent.includes(qLower) ? SUBSTRING_BOOST : 0;
+        documents.push({ record, cached, exactPhraseBoost });
       }
     } else {
-      // Stopword / phrase-only queries (e.g. "the") scan cached lowerContent without re-tokenizing.
-      for (let docIdx = 0; docIdx < snapshot.documents.length; docIdx++) {
-        if (snapshot.documents[docIdx].cached.lowerContent.includes(qLower)) {
-          candidateIndices.add(docIdx);
+      const snapshot = this.getSnapshotIndex();
+      allActiveDocs = snapshot.documents;
+      cacheHit = snapshot.reused;
+      if (timing && timing.indexingMs !== undefined) timing.indexingMs += performance.now() - indexStarted;
+
+      const candidateIndices = new Set<number>();
+      if (queryTerms.size > 0) {
+        for (const term of queryTerms) {
+          const list = snapshot.postings.get(term);
+          if (list && list.length > 0) {
+            docFreq.set(term, list.length);
+            for (const docIdx of list) candidateIndices.add(docIdx);
+          }
+        }
+      } else {
+        // Stopword / phrase-only queries (e.g. "the") scan cached lowerContent without re-tokenizing.
+        for (let docIdx = 0; docIdx < snapshot.documents.length; docIdx++) {
+          if (snapshot.documents[docIdx].cached.lowerContent.includes(qLower)) {
+            candidateIndices.add(docIdx);
+          }
         }
       }
-    }
 
-    const documents: Array<{ record: MemoryRecord; cached: CachedDocumentEntry; exactPhraseBoost: number }> = [];
-    for (const docIdx of candidateIndices) {
-      const entry = snapshot.documents[docIdx];
-      const exactPhraseBoost = entry.cached.lowerContent.includes(qLower) ? SUBSTRING_BOOST : 0;
-      documents.push({ record: entry.record, cached: entry.cached, exactPhraseBoost });
+      for (const docIdx of candidateIndices) {
+        const entry = snapshot.documents[docIdx];
+        const exactPhraseBoost = entry.cached.lowerContent.includes(qLower) ? SUBSTRING_BOOST : 0;
+        documents.push({ record: entry.record, cached: entry.cached, exactPhraseBoost });
+      }
+      stats = { docFreq, avgLen: snapshot.n ? snapshot.totalLen / snapshot.n : 0, n: snapshot.n };
     }
-    const stats: CorpusStats = { docFreq, avgLen: snapshot.n ? snapshot.totalLen / snapshot.n : 0, n: snapshot.n };
     if (timing) { timing.candidateMs += performance.now() - started; started = performance.now(); }
 
     const activePathSet = options?.activePaths?.length
@@ -546,9 +562,13 @@ export class HybridSearchEngine {
     observe('BM25', trace => {
       const limitUsed = clampLimit(limit);
       const position = trace.expected ? reranked.findIndex(e => e.record.id === trace.expected) : -1;
-      const active = trace.expected && snapshot.documents.some(d => d.record.id === trace.expected);
+      const active = trace.expected
+        ? (ftsStore ? ftsStore.get(trace.expected)?.status === 'active' : allActiveDocs?.some(d => d.record.id === trace.expected))
+        : false;
       return {
-        active: stats.n, cacheHit: snapshot.reused, candidates: documents.length, ranked: reranked.length, limit: limitUsed,
+        storageBackend,
+        ...(shortlistCount !== undefined ? { shortlistCandidates: shortlistCount, shortlistLimit: FTS_SHORTLIST_LIMIT } : {}),
+        active: stats.n, cacheHit, candidates: documents.length, ranked: reranked.length, limit: limitUsed,
         excluded: stats.n - Math.min(limitUsed, reranked.length),
         target: !trace.expected ? undefined : !active ? 'UNAVAILABLE' : position < 0 ? 'NO_LEXICAL_MATCH' : position >= limitUsed ? 'RESULT_LIMIT' : 'RANKED',
         precedence: 'exact path > runtime definitions > definitions > adjusted score > stable posting order',

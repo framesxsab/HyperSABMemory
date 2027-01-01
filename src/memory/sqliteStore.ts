@@ -34,7 +34,7 @@ import {
   writeBufferCompletely
 } from './fileLock.js';
 
-export type MemoryStatus = 'active' | 'forgotten' | 'superseded';
+export type MemoryStatus = 'active' | 'forgotten' | 'superseded' | 'archived';
 
 export type MemoryEvidenceOrigin = 'task_source' | 'task_evidence' | 'workspace_capture' | 'caller_pinned';
 
@@ -81,6 +81,8 @@ export interface MemoryRecord extends StructuredMemory {
   invalidAt?: string;
   supersedes?: string;
   supersededBy?: string;
+  archivedAt?: string;
+  archivedReason?: string;
   source?: 'seed' | 'auto' | 'user';
 }
 
@@ -265,6 +267,12 @@ function assertValidMemoryRecordWrite(record: Partial<MemoryRecord>): void {
   if (record.invalidationReason !== undefined && typeof record.invalidationReason !== 'string') {
     throw new Error(`Invalid invalidationReason on record "${record.id}": must be a string`);
   }
+  if (record.archivedAt !== undefined && (typeof record.archivedAt !== 'string' || !record.archivedAt.trim())) {
+    throw new Error(`Invalid archivedAt on record "${record.id}": must be a non-empty string`);
+  }
+  if (record.archivedReason !== undefined && typeof record.archivedReason !== 'string') {
+    throw new Error(`Invalid archivedReason on record "${record.id}": must be a string`);
+  }
 }
 
 function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
@@ -290,6 +298,12 @@ function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
     return false;
   }
   if (candidate.invalidationReason !== undefined && typeof candidate.invalidationReason !== 'string') {
+    return false;
+  }
+  if (candidate.archivedAt !== undefined && (typeof candidate.archivedAt !== 'string' || !candidate.archivedAt.trim())) {
+    return false;
+  }
+  if (candidate.archivedReason !== undefined && typeof candidate.archivedReason !== 'string') {
     return false;
   }
   return true;
@@ -2027,6 +2041,74 @@ export class SqliteStore {
       this.cachedActive = Array.from(this.memoryMap.values()).filter((record) => (record.status ?? 'active') === 'active');
     }
     return this.cachedActive.map((rec) => this.cloneRecord(rec));
+  }
+
+  public getArchived(): MemoryRecord[] {
+    this.loadStore(false, false);
+    return Array.from(this.memoryMap.values())
+      .filter((record) => record.status === 'archived')
+      .map((rec) => this.cloneRecord(rec));
+  }
+
+  public getCounts(): { recorded: number; active: number; archived: number; superseded: number; forgotten: number } {
+    this.loadStore(false, false);
+    const counts = { recorded: 0, active: 0, archived: 0, superseded: 0, forgotten: 0 };
+    for (const rec of this.memoryMap.values()) {
+      counts.recorded += 1;
+      const st = rec.status ?? 'active';
+      if (st === 'active') counts.active += 1;
+      else if (st === 'archived') counts.archived += 1;
+      else if (st === 'superseded') counts.superseded += 1;
+      else if (st === 'forgotten') counts.forgotten += 1;
+    }
+    return counts;
+  }
+
+  /** Reversibly archives an active memory without deletion (never touches forgotten/superseded). */
+  public archive(id: string, reason?: string): MemoryRecord | undefined {
+    return withFileLock(this.lockPath, () => {
+      this.resolvePendingTransactionUnderLock();
+      this.loadStore(false, true);
+      const existing = this.memoryMap.get(id);
+      if (!existing) return undefined;
+      if (existing.status === 'forgotten' || existing.status === 'superseded') {
+        throw new Error(`Cannot archive ${existing.status} memory ID "${id}"`);
+      }
+      if (existing.status === 'archived') return this.cloneRecord(existing);
+      const trimmedReason = reason?.trim();
+      const updated: MemoryRecord = {
+        ...existing,
+        status: 'archived',
+        archivedAt: new Date().toISOString(),
+        ...(trimmedReason ? { archivedReason: trimmedReason } : {})
+      };
+      const nextRecords = new Map(this.memoryMap);
+      nextRecords.set(updated.id, updated);
+      this.writeRecords(nextRecords.values());
+      this.memoryMap = nextRecords;
+      return this.cloneRecord(updated);
+    });
+  }
+
+  /** Restores a reversibly archived memory back to active (never resurrects forgotten/superseded). */
+  public unarchive(id: string): MemoryRecord | undefined {
+    return withFileLock(this.lockPath, () => {
+      this.resolvePendingTransactionUnderLock();
+      this.loadStore(false, true);
+      const existing = this.memoryMap.get(id);
+      if (!existing) return undefined;
+      if (existing.status === 'forgotten' || existing.status === 'superseded') {
+        throw new Error(`Cannot unarchive ${existing.status} memory ID "${id}"`);
+      }
+      if ((existing.status ?? 'active') === 'active') return this.cloneRecord(existing);
+      const { archivedAt: _a, archivedReason: _r, ...rest } = existing;
+      const restored: MemoryRecord = { ...rest, status: 'active' };
+      const nextRecords = new Map(this.memoryMap);
+      nextRecords.set(restored.id, restored);
+      this.writeRecords(nextRecords.values());
+      this.memoryMap = nextRecords;
+      return this.cloneRecord(restored);
+    });
   }
 
   public forget(id: string): MemoryRecord | undefined {

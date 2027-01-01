@@ -5,6 +5,9 @@ import { inspectFileLock, recoverStaleFileLock } from '../memory/fileLock.js';
 import { captureTaskSources } from '../harness/taskSources.js';
 import { MemoryStoreIntegrityError, type MemoryEvidenceRef } from '../memory/sqliteStore.js';
 import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
+import { HybridSearchEngine } from '../memory/hybridSearch.js';
+import { getStorageStatus } from '../memory/storageBackend.js';
+import { migrateFts5ToJson, migrateJsonToFts5 } from '../memory/storageMigration.js';
 
 function formatCliMemoryError(err: unknown): string {
   const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
@@ -32,7 +35,7 @@ function captureCliEvidence(workspaceDir: string, artifacts: string[]): MemoryEv
 export function registerMemoryCommands(program: Command): void {
   program
     .command('remember')
-    .description('Save a memory fact from the terminal (same store the MCP tools use)')
+    .description('Save a memory fact from the terminal (CLI: <content> -c <category>; JS API: remember(category, content))')
     .argument('<content>', 'Fact or decision to remember')
     .option('-c, --category <category>', 'architecture | decision | bug | symbol | general', 'general')
     .option('-t, --tag <tags...>', 'Searchable tags (repeatable)')
@@ -163,22 +166,200 @@ export function registerMemoryCommands(program: Command): void {
   program
     .command('list')
     .alias('recall')
-    .description('List active memories (literal substring with --query)')
+    .description('List active memories (literal substring with --query; pass --rank for BM25 ranked search)')
     .option('-q, --query <query>', 'Match content, category or tags')
+    .option('--rank', 'Use ranked BM25/FTS5 search instead of literal substring matching', false)
+    .option('--bm25', 'Alias for --rank', false)
+    .option('--include-archived', 'Include reversibly archived memories', false)
     .option('-l, --limit <count>', 'Max results', '10')
-    .action((options: { query?: string; limit: string }) => {
+    .action((options: { query?: string; rank?: boolean; bm25?: boolean; includeArchived?: boolean; limit: string }) => {
       try {
-        const engine = new TemporalMemoryEngine(process.cwd());
+        const ws = process.cwd();
+        const engine = new TemporalMemoryEngine(ws);
         const limit = Math.min(Math.max(1, parseInt(options.limit, 10) || 10), 100);
-        const records = options.query
-          ? engine.query(options.query, limit)
-          : engine.getActive().slice(0, limit);
+        const useRanked = options.rank === true || options.bm25 === true;
+        let records;
+        if (options.query) {
+          if (useRanked) {
+            const hybrid = new HybridSearchEngine(ws, engine);
+            records = hybrid.searchRecords(options.query, limit);
+          } else if (options.includeArchived) {
+            const q = options.query.toLowerCase();
+            records = engine.getAll()
+              .filter((r) => (r.status ?? 'active') === 'active' || r.status === 'archived')
+              .filter((r) => r.content.toLowerCase().includes(q) || r.category.toLowerCase().includes(q) || r.tags?.some((t) => t.toLowerCase().includes(q)))
+              .slice(0, limit);
+          } else {
+            records = engine.query(options.query, limit);
+          }
+        } else if (options.includeArchived) {
+          records = engine.getAll()
+            .filter((r) => (r.status ?? 'active') === 'active' || r.status === 'archived')
+            .slice(0, limit);
+        } else {
+          records = engine.getActive().slice(0, limit);
+        }
         if (records.length === 0) {
           console.log(picocolors.yellow('ℹ No matching memories.'));
           return;
         }
         for (const record of records) {
-          console.log(`  ${picocolors.gray(record.id)}  [${record.category}] ${record.content}`);
+          const badge = record.status === 'archived' ? ' [archived]' : '';
+          console.log(`  ${picocolors.gray(record.id)}  [${record.category}]${badge} ${record.content}`);
+        }
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('archive')
+    .description('Reversibly archive an active memory (no deletion; no age-based expiry)')
+    .argument('<id>', 'Active memory record id')
+    .option('--reason <text>', 'Optional archival reason')
+    .action((id: string, options: { reason?: string }) => {
+      try {
+        const engine = new TemporalMemoryEngine(process.cwd());
+        const archived = engine.archive(id, options.reason);
+        if (archived) {
+          console.log(picocolors.green(`✔ Archived memory [${archived.id}] (restore with \`unarchive ${archived.id}\`)`));
+        } else {
+          console.log(picocolors.red(`✖ No memory found for id ${id}`));
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('unarchive')
+    .description('Restore a reversibly archived memory back to active status')
+    .argument('<id>', 'Archived memory record id')
+    .action((id: string) => {
+      try {
+        const engine = new TemporalMemoryEngine(process.cwd());
+        const restored = engine.unarchive(id);
+        if (restored) {
+          console.log(picocolors.green(`✔ Restored memory [${restored.id}] to active`));
+        } else {
+          console.log(picocolors.red(`✖ No memory found for id ${id}`));
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('archive-list')
+    .description('List reversibly archived memory records')
+    .option('--json', 'Output JSON', false)
+    .action((options: { json?: boolean }) => {
+      try {
+        const engine = new TemporalMemoryEngine(process.cwd());
+        const records = engine.getArchived();
+        if (options.json) {
+          console.log(JSON.stringify(records, null, 2));
+          return;
+        }
+        if (records.length === 0) {
+          console.log(picocolors.yellow('ℹ No archived memories.'));
+          return;
+        }
+        for (const r of records) {
+          const reason = r.archivedReason ? ` (${r.archivedReason})` : '';
+          console.log(`  ${picocolors.gray(r.id)}  [${r.category}]${reason} ${r.content}`);
+        }
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('supersession-candidates')
+    .description('Read-only advisory list of active memories sharing exact artifact path or category+intent')
+    .option('--json', 'Output JSON', false)
+    .action((options: { json?: boolean }) => {
+      try {
+        const engine = new TemporalMemoryEngine(process.cwd());
+        const groups = engine.findSupersessionCandidates();
+        if (options.json) {
+          console.log(JSON.stringify(groups, null, 2));
+          return;
+        }
+        if (groups.length === 0) {
+          console.log(picocolors.yellow('ℹ No overlapping active memory groups found.'));
+          return;
+        }
+        for (const g of groups) {
+          console.log(picocolors.cyan(`  [${g.reason}] ${g.key} (${g.recordIds.length} active):`));
+          for (const rec of g.records) {
+            console.log(`    - ${picocolors.gray(rec.id)} (${rec.timestamp.slice(0, 10)}) ${rec.content}`);
+          }
+        }
+      } catch (err) {
+        console.error(picocolors.red(formatCliMemoryError(err)));
+        process.exitCode = 1;
+      }
+    });
+
+  const storageCmd = program
+    .command('storage')
+    .description('Inspect or explicitly migrate memory storage between JSON (default) and experimental SQLite FTS5');
+
+  storageCmd
+    .command('status')
+    .description('Show active storage backend, marker ownership, and disk sizes')
+    .option('--json', 'Output JSON', false)
+    .action((options: { json?: boolean }) => {
+      const memoryDir = path.join(process.cwd(), '.hypersabmemory');
+      const status = getStorageStatus(memoryDir);
+      if (options.json) {
+        console.log(JSON.stringify(status, null, 2));
+        return;
+      }
+      console.log(`Active backend: ${status.activeBackend}${status.activeBackend === 'fts5' ? ' (experimental)' : ' (default)'}`);
+      console.log(`Marker: ${status.markerBackend ?? 'none'} | Env HYPERSABMEMORY_STORAGE: ${status.envRequested ?? 'unset'}`);
+      console.log(`JSON: ${status.jsonPresent ? `${status.jsonBytes} B` : 'absent'} | SQLite FTS5: ${status.ftsPresent ? `${status.ftsBytes} B` : 'absent'}`);
+      if (status.mismatch) {
+        console.log(picocolors.yellow('⚠ Storage backend mismatch detected — resolve explicitly before writing.'));
+        process.exitCode = 1;
+      }
+    });
+
+  storageCmd
+    .command('migrate')
+    .description('Explicitly migrate memory storage reversibly with verified backup and integrity check')
+    .option('--to-fts5', 'Migrate JSON store to experimental SQLite FTS5 backend', false)
+    .option('--to-json', 'Migrate SQLite FTS5 backend back to default JSON store', false)
+    .option('--dry-run', 'Verify source and report counts without modifying files', false)
+    .option('--json', 'Output JSON', false)
+    .action((options: { toFts5?: boolean; toJson?: boolean; dryRun?: boolean; json?: boolean }) => {
+      try {
+        if (Boolean(options.toFts5) === Boolean(options.toJson)) {
+          throw new Error('Specify exactly one of --to-fts5 or --to-json.');
+        }
+        const report = options.toFts5
+          ? migrateJsonToFts5(process.cwd(), { dryRun: options.dryRun === true })
+          : migrateFts5ToJson(process.cwd(), { dryRun: options.dryRun === true });
+        if (options.json) {
+          console.log(JSON.stringify(report, null, 2));
+          return;
+        }
+        const verb = report.dryRun ? 'Dry-run verified' : 'Migrated';
+        console.log(
+          picocolors.green(
+            `✔ ${verb} ${report.direction}: ${report.totalRecords} total (${report.activeRecords} active, ${report.archivedRecords} archived, ${report.supersededRecords} superseded, ${report.forgottenRecords} forgotten, ${report.tombstonesVerified} tombstones).`
+          )
+        );
+        if (report.backupPath) console.log(picocolors.gray(`  Backup: ${report.backupPath}`));
+        if (!report.dryRun && report.direction === 'json-to-fts5') {
+          console.log(picocolors.cyan('  Use HYPERSABMEMORY_STORAGE=fts5 when running CLI/MCP against this workspace.'));
         }
       } catch (err) {
         console.error(picocolors.red(formatCliMemoryError(err)));

@@ -106,7 +106,9 @@ function inspectStoreHealth(cwd: string): { check: DoctorCheck; records: MemoryR
     };
   }
   try {
-    const health = new TemporalMemoryEngine(cwd).inspectStoreHealth();
+    const engine = new TemporalMemoryEngine(cwd);
+    const backend = engine.getStorageBackend();
+    const health = engine.inspectStoreHealth();
     if (!health.primaryValid) {
       const via = health.recoveredFrom ? ` (fallback readable from ${health.recoveredFrom})` : '';
       return {
@@ -114,8 +116,9 @@ function inspectStoreHealth(cwd: string): { check: DoctorCheck; records: MemoryR
         records: null
       };
     }
+    const label = backend === 'fts5' ? 'valid SQLite FTS5 (experimental)' : 'valid JSON';
     return {
-      check: { name: 'store', ok: true, detail: `${health.records.length} record(s), valid JSON` },
+      check: { name: 'store', ok: true, detail: `${health.records.length} record(s), ${label}` },
       records: health.records
     };
   } catch (err) {
