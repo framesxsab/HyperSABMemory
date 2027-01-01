@@ -4,12 +4,15 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFileSync, spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import BetterSqlite3 from 'better-sqlite3';
+import { initializeFtsSchema, upsertRecordTx } from '../src/memory/ftsStore.js';
+import { HyperSABMemoryMcpServer } from '../src/mcp/server.js';
 import { Command } from 'commander';
 import { TemporalMemoryEngine } from '../src/memory/temporalMemory.js';
 import { HybridSearchEngine } from '../src/memory/hybridSearch.js';
 import { buildFtsNormalizedText, expandQueryConservative, tokenizeSearchText } from '../src/memory/retrievalPrimitives.js';
 import { migrateFts5ToJson, migrateJsonToFts5 } from '../src/memory/storageMigration.js';
-import { getStorageStatus, resolveStorageBackend } from '../src/memory/storageBackend.js';
+import { classifyBackendState, readBackendMarker, writeBackendMarker, writeMigrationMarker, getStorageStatus, resolveStorageBackend } from '../src/memory/storageBackend.js';
 import { MemoryStoreIntegrityError } from '../src/memory/sqliteStore.js';
 import { inspectRequest } from '../src/harness/inspectRequest.js';
 import { registerMemoryCommands } from '../src/cli/memoryCommands.js';
@@ -405,6 +408,85 @@ describe('v1.11.0 opt-in SQLite FTS5 backend and differential parity', () => {
     expect(fs.existsSync(path.join(migDir, '.hypersabmemory', 'memories.db.migrating'))).toBe(false);
   });
 
+  it('reads live WAL frames, promotes a cached reader and keeps writes visible', () => {
+    const dir = makeTmp();
+    const writer = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    const reader = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    try {
+      expect(reader.getActive()).toEqual([]);
+      const dbPath = path.join(dir, '.hypersabmemory', 'memories.db');
+      expect(fs.existsSync(dbPath)).toBe(false);
+      writer.remember('decision', 'WAL_FIRST');
+      expect(reader.inspectStoreHealth().primaryValid).toBe(true);
+      writer.remember('decision', 'WAL_SECOND');
+      expect(fs.statSync(dbPath + '-wal').size).toBeGreaterThan(32);
+      expect(reader.query('WAL_SECOND')).toHaveLength(1);
+      const added = reader.remember('decision', 'PROMOTED');
+      expect(reader.query('PROMOTED')[0].id).toBe(added.id);
+      expect(writer.query('PROMOTED')[0].id).toBe(added.id);
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  });
+
+  it('reads restricted WAL and SHM, then writes on the same engine after fixture recovery', () => {
+    const dir = makeTmp();
+    const seed = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    seed.remember('decision', 'KEEP_SIDECARS');
+    seed.close();
+    const file = path.join(dir, '.hypersabmemory', 'memories.db');
+    const paths = [file, file + '-wal', file + '-shm'];
+    const engine = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    try {
+      if (process.getuid?.() !== 0) {
+        try {
+          fs.chmodSync(file, 0o444);
+          expect(engine.query('KEEP_SIDECARS')).toHaveLength(1);
+          for (const sidecar of paths.slice(1)) {
+            expect(fs.existsSync(sidecar)).toBe(true);
+            fs.chmodSync(sidecar, 0o444);
+          }
+          expect(engine.inspectStoreHealth().primaryValid).toBe(true);
+          expect(() => engine.remember('decision', 'DENIED_SIDECARS')).toThrow(MemoryStoreIntegrityError);
+          fs.chmodSync(file, 0o644);
+          expect(engine.inspectStoreHealth().primaryValid).toBe(true);
+          expect(engine.query('KEEP_SIDECARS')).toHaveLength(1);
+        } finally {
+          for (const f of paths) if (fs.existsSync(f)) fs.chmodSync(f, 0o644);
+        }
+      }
+      engine.remember('decision', 'AFTER_RESTORE');
+      expect(engine.getActive().map(r => r.content).sort()).toEqual(['AFTER_RESTORE', 'KEEP_SIDECARS']);
+    } finally {
+      engine.close();
+    }
+  });
+
+  it.each([
+    "UPDATE meta SET value='999' WHERE key='schema_version'",
+    "DELETE FROM meta WHERE key='mutation_seq'",
+    'DROP TABLE term_stats',
+    'DROP TABLE memories_fts',
+    'DROP INDEX idx_memories_status'
+  ])('rejects incompatible schema without repairing it: %s', sql => {
+    const dir = makeTmp();
+    const engine = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    engine.remember('decision', 'ORIGINAL');
+    engine.close();
+    const file = path.join(dir, '.hypersabmemory', 'memories.db');
+    const db = new BetterSqlite3(file);
+    try { db.exec(sql); } finally { db.close(); }
+    const before = fs.readFileSync(file);
+    const check = new TemporalMemoryEngine(dir, { backend: 'fts5' });
+    try {
+      expect(() => check.inspectStoreHealth()).toThrow(MemoryStoreIntegrityError);
+      expect(() => check.getActive()).toThrow(MemoryStoreIntegrityError);
+      expect(() => check.remember('decision', 'REJECT')).toThrow(MemoryStoreIntegrityError);
+      expect(fs.readFileSync(file).equals(before)).toBe(true);
+    } finally { check.close(); }
+  });
+
   it('preserves prior acknowledged FTS5 writes on read-only DB write refusal and across restart/rollback', () => {
     const dir = makeTmp();
     const eng = new TemporalMemoryEngine(dir, { backend: 'fts5' });
@@ -415,16 +497,20 @@ describe('v1.11.0 opt-in SQLite FTS5 backend and differential parity', () => {
     eng.forget(gone.id);
     eng.close();
 
-    // Simulate OS permission failure on memories.db (skipped on privileged root).
+    // Only change permissions inside this disposable fixture.
     const dbPath = path.join(dir, '.hypersabmemory', 'memories.db');
     if (process.getuid?.() !== 0) {
       fs.chmodSync(dbPath, 0o444);
       const roEng = new TemporalMemoryEngine(dir, { backend: 'fts5' });
       try {
+        expect(roEng.inspectStoreHealth().primaryValid).toBe(true);
+        expect(roEng.getActive().map(r => r.id)).toEqual([kept.id]);
         expect(() => roEng.remember('decision', 'MUST_FAIL_READONLY', ['ro'])).toThrow(MemoryStoreIntegrityError);
       } finally {
         roEng.close();
-        fs.chmodSync(dbPath, 0o644);
+        for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) {
+          if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
+        }
       }
     }
 
@@ -1068,13 +1154,7 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
     }
   });
 
-  it('P0-3 & P1: enforces complete ownership identity matrix and strict legacy compatibility across CLI, API, MCP, and Dashboard', async () => {
-    const { classifyBackendState, readBackendMarker, writeBackendMarker, writeMigrationMarker } = await import('../src/memory/storageBackend.js');
-    const { initializeFtsSchema, upsertRecordTx } = await import('../src/memory/ftsStore.js');
-    const { HyperSABMemoryMcpServer } = await import('../src/mcp/server.js');
-    const { createRequire } = await import('node:module');
-    const req = createRequire(import.meta.url);
-    const BetterSqlite3 = req('better-sqlite3') as typeof import('better-sqlite3');
+  describe('P0-3 & P1: backend identity', () => {
     const ftsEnv = { ...process.env, HYPERSABMEMORY_STORAGE: 'fts5' };
 
     const makeFtsWs = (label: string) => {
@@ -1086,7 +1166,7 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
       return { ws, memDir: path.join(ws, '.hypersabmemory'), recId: rec.id };
     };
 
-    const assertAllFtsOpsFail = async (ws: string, memDir: string, checkSurfaces = false) => {
+    const assertAllFtsOpsFail = async (ws: string, memDir: string, surface?: 'CLI' | 'MCP' | 'dashboard') => {
       const snapDb = fs.existsSync(path.join(memDir, 'memories.db')) ? fs.readFileSync(path.join(memDir, 'memories.db')) : null;
       const snapMarker = fs.existsSync(path.join(memDir, 'storage-backend.json')) ? fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8') : null;
       expect(() => new TemporalMemoryEngine(ws, { backend: 'fts5' }).getActive()).toThrow(MemoryStoreIntegrityError);
@@ -1095,34 +1175,38 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
       expect(() => migrateJsonToFts5(ws, { dryRun: true })).toThrow(MemoryStoreIntegrityError);
       expect(() => migrateFts5ToJson(ws)).toThrow(MemoryStoreIntegrityError);
       expect(() => migrateFts5ToJson(ws, { dryRun: true })).toThrow(MemoryStoreIntegrityError);
-      if (checkSurfaces) {
+      if (surface === 'CLI') {
         expect(spawnSync(process.execPath, [cliEntry, 'list'], { cwd: ws, env: ftsEnv, encoding: 'utf-8' }).status).toBe(1);
         expect(spawnSync(process.execPath, [cliEntry, 'remember', 'CLI_MUST_FAIL', '-c', 'decision'], { cwd: ws, env: ftsEnv, encoding: 'utf-8' }).status).toBe(1);
         expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json', '--dry-run'], { cwd: ws, env: ftsEnv, encoding: 'utf-8' }).status).toBe(1);
         expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-fts5', '--dry-run'], { cwd: ws, env: ftsEnv, encoding: 'utf-8' }).status).toBe(1);
         expect(spawnSync(process.execPath, [cliEntry, 'storage', 'migrate', '--to-json'], { cwd: ws, env: ftsEnv, encoding: 'utf-8' }).status).toBe(1);
+      } else if (surface) {
         const prevEnv = process.env.HYPERSABMEMORY_STORAGE;
         process.env.HYPERSABMEMORY_STORAGE = 'fts5';
         try {
-          try {
-            const mcp = new HyperSABMemoryMcpServer(ws);
-            const mcpRes = await mcp.dispatchToolCall('hypersabmemory_remember', { category: 'decision', content: 'MCP_MUST_FAIL' });
-            expect(mcpRes.isError).toBe(true);
-          } catch (mcpErr) {
-            expect(mcpErr).toBeInstanceOf(MemoryStoreIntegrityError);
-          }
-          let srv: DashboardServer | undefined;
-          try {
-            srv = new DashboardServer(0, ws);
-            const port = await srv.start();
-            const st = await fetch(`http://127.0.0.1:${port}/api/status`);
-            expect(st.status).toBe(503);
-            const mr = await fetch(`http://127.0.0.1:${port}/api/memories`);
-            expect(mr.status).toBe(503);
-          } catch (dashErr) {
-            expect(dashErr).toBeInstanceOf(MemoryStoreIntegrityError);
-          } finally {
-            srv?.stop();
+          if (surface === 'MCP') {
+            try {
+              const mcp = new HyperSABMemoryMcpServer(ws);
+              const mcpRes = await mcp.dispatchToolCall('hypersabmemory_remember', { category: 'decision', content: 'MCP_MUST_FAIL' });
+              expect(mcpRes.isError).toBe(true);
+            } catch (mcpErr) {
+              expect(mcpErr).toBeInstanceOf(MemoryStoreIntegrityError);
+            }
+          } else {
+            let srv: DashboardServer | undefined;
+            try {
+              srv = new DashboardServer(0, ws);
+              const port = await srv.start();
+              const st = await fetch(`http://127.0.0.1:${port}/api/status`);
+              expect(st.status).toBe(503);
+              const mr = await fetch(`http://127.0.0.1:${port}/api/memories`);
+              expect(mr.status).toBe(503);
+            } catch (dashErr) {
+              expect(dashErr).toBeInstanceOf(MemoryStoreIntegrityError);
+            } finally {
+              srv?.stop();
+            }
           }
         } finally {
           if (prevEnv === undefined) delete process.env.HYPERSABMEMORY_STORAGE;
@@ -1134,8 +1218,7 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
       if (snapMarker !== null) expect(fs.readFileSync(path.join(memDir, 'storage-backend.json'), 'utf-8')).toBe(snapMarker);
     };
 
-    // === Exact Codex P0-3 reproduction: cross-workspace DB swap + missing ownershipId in marker ===
-    {
+    const swapped = async () => {
       const A = makeFtsWs('WS_A_SECRET');
       const B = makeFtsWs('WS_B_OWNER');
       const origMarkerB = readBackendMarker(B.memDir)!;
@@ -1146,70 +1229,80 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
       fs.copyFileSync(aCopy, path.join(B.memDir, 'memories.db'));
       for (const sfx of ['-wal', '-shm']) { try { fs.unlinkSync(path.join(B.memDir, `memories.db${sfx}`)); } catch { /* ignore */ } }
       // Intact metadata rejects mismatch.
-      await assertAllFtsOpsFail(B.ws, B.memDir, false);
+      await assertAllFtsOpsFail(B.ws, B.memDir);
       // Remove ONLY ownershipId from B's marker -> MUST still fail across CLI, API, MCP, Dashboard!
       const noOwner = { ...origMarkerB } as Record<string, unknown>;
       delete noOwner.ownershipId;
       fs.writeFileSync(path.join(B.memDir, 'storage-backend.json'), JSON.stringify(noOwner, null, 2));
       expect(classifyBackendState(B.memDir).state).toBe('marker_corrupt');
-      await assertAllFtsOpsFail(B.ws, B.memDir, true);
-      expect(fs.readFileSync(path.join(B.memDir, 'memory_store.json'), 'utf-8')).not.toContain('WS_A_SECRET_MEM');
-    }
+      return B;
+    };
 
-    // === Exact Codex P1 reproduction: missing meta.ownership_generation ===
-    {
+    it('rejects cross-workspace adoption even without marker ownershipId', async () => {
+      const B = await swapped();
+      await assertAllFtsOpsFail(B.ws, B.memDir);
+      expect(fs.readFileSync(path.join(B.memDir, 'memory_store.json'), 'utf-8')).not.toContain('WS_A_SECRET_MEM');
+    });
+
+    const missingGeneration = async () => {
       const P1 = makeFtsWs('P1_GEN');
       const db = new BetterSqlite3(path.join(P1.memDir, 'memories.db'));
       db.prepare("DELETE FROM meta WHERE key = 'ownership_generation'").run();
       db.close();
-      await assertAllFtsOpsFail(P1.ws, P1.memDir, true);
-    }
+      return P1;
+    };
 
-    // === Marker identity matrix: missing/invalid/malformed ownershipId & generation ===
-    const badMarkers: Array<Record<string, unknown>> = [
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', updatedAt: new Date().toISOString() }, // missing generation
-      { schemaVersion: 1, backend: 'fts5', updatedAt: new Date().toISOString() }, // missing both
-      { schemaVersion: 1, backend: 'fts5', ownershipId: '', generation: 1, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: '   ', generation: 1, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: ' lead-space', generation: 1, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'bad\0id', generation: 1, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: 0, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: -1, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: 1.5, updatedAt: new Date().toISOString() },
-      { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: '1', updatedAt: new Date().toISOString() }
-    ];
-    for (const bad of badMarkers) {
-      const W = makeFtsWs('BAD_MARKER');
-      fs.writeFileSync(path.join(W.memDir, 'storage-backend.json'), JSON.stringify(bad, null, 2));
-      expect(classifyBackendState(W.memDir).state).toBe('marker_corrupt');
-      await assertAllFtsOpsFail(W.ws, W.memDir, false);
-    }
+    it('rejects missing database generation', async () => {
+      const P1 = await missingGeneration();
+      await assertAllFtsOpsFail(P1.ws, P1.memDir);
+    });
 
-    // === DB meta identity matrix: missing/empty/malformed/mismatched ownership_id, generation, retired ===
-    const dbMutations: Array<(db: import('better-sqlite3').Database) => void> = [
-      (db) => db.prepare("DELETE FROM meta WHERE key = 'ownership_id'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '' WHERE key = 'ownership_id'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '  id  ' WHERE key = 'ownership_id'").run(),
-      (db) => db.prepare("UPDATE meta SET value = 'other-workspace-id' WHERE key = 'ownership_id'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '0' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '-2' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '1.5' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '01' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = 'abc' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("UPDATE meta SET value = '99' WHERE key = 'ownership_generation'").run(),
-      (db) => db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('backend_retired', 'retired-tx')").run()
-    ];
-    for (const mutate of dbMutations) {
-      const W = makeFtsWs('BAD_DB_META');
-      const db = new BetterSqlite3(path.join(W.memDir, 'memories.db'));
-      mutate(db);
-      db.close();
-      await assertAllFtsOpsFail(W.ws, W.memDir, false);
-    }
+    it('rejects invalid marker identities', async () => {
+  const badMarkers: Array<Record<string, unknown>> = [
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', updatedAt: new Date().toISOString() }, // missing generation
+        { schemaVersion: 1, backend: 'fts5', updatedAt: new Date().toISOString() }, // missing both
+        { schemaVersion: 1, backend: 'fts5', ownershipId: '', generation: 1, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: '   ', generation: 1, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: ' lead-space', generation: 1, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'bad\0id', generation: 1, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: 0, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: -1, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: 1.5, updatedAt: new Date().toISOString() },
+        { schemaVersion: 1, backend: 'fts5', ownershipId: 'id-1', generation: '1', updatedAt: new Date().toISOString() }
+      ];
+      for (const bad of badMarkers) {
+        const W = makeFtsWs('BAD_MARKER');
+        fs.writeFileSync(path.join(W.memDir, 'storage-backend.json'), JSON.stringify(bad, null, 2));
+        expect(classifyBackendState(W.memDir).state).toBe('marker_corrupt');
+        await assertAllFtsOpsFail(W.ws, W.memDir);
+      }
+    });
 
-    // === Interrupted forward & reverse migration with incomplete DB generation ===
-    {
+    it('rejects invalid database identities and retirement', async () => {
+  const dbMutations: Array<(db: import('better-sqlite3').Database) => void> = [
+        (db) => db.prepare("DELETE FROM meta WHERE key = 'ownership_id'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '' WHERE key = 'ownership_id'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '  id  ' WHERE key = 'ownership_id'").run(),
+        (db) => db.prepare("UPDATE meta SET value = 'other-workspace-id' WHERE key = 'ownership_id'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '0' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '-2' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '1.5' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '01' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = 'abc' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("UPDATE meta SET value = '99' WHERE key = 'ownership_generation'").run(),
+        (db) => db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('backend_retired', 'retired-tx')").run()
+      ];
+      for (const mutate of dbMutations) {
+        const W = makeFtsWs('BAD_DB_META');
+        const db = new BetterSqlite3(path.join(W.memDir, 'memories.db'));
+        mutate(db);
+        db.close();
+        await assertAllFtsOpsFail(W.ws, W.memDir);
+      }
+    });
+
+    it('rejects interrupted migrations with incomplete ownership', async () => {
       const F = makeFtsWs('INT_FWD');
       const m = readBackendMarker(F.memDir)!;
       const db = new BetterSqlite3(path.join(F.memDir, 'memories.db'));
@@ -1230,10 +1323,9 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
         ownershipId: 'rev-own-1', generation: 2, startedAt: new Date().toISOString()
       });
       expect(() => migrateFts5ToJson(F.ws)).toThrow(MemoryStoreIntegrityError);
-    }
+    });
 
-    // === Genuine legacy unmarked DB vs modern DB with partial metadata ===
-    {
+    it('permits only genuine unmarked legacy databases', async () => {
       const L = makeTmp();
       const lMem = path.join(L, '.hypersabmemory');
       fs.mkdirSync(lMem, { recursive: true });
@@ -1276,6 +1368,15 @@ describe('v1.11.0 storage integrity closure (Codex P0 regressions & recovery aud
 
       // Suppress unused import warning on writeBackendMarker.
       expect(typeof writeBackendMarker).toBe('function');
+    });
+
+    for (const setup of [swapped, missingGeneration]) {
+      for (const surface of ['CLI', 'MCP', 'dashboard'] as const) {
+        it(`rejects ${setup.name} on ${surface}`, async () => {
+          const { ws, memDir } = await setup();
+          await assertAllFtsOpsFail(ws, memDir, surface);
+        });
+      }
     }
   });
 

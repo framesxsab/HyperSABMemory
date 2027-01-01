@@ -48,7 +48,6 @@ import {
   getBackendMarkerPath,
   isValidOwnershipId,
   parsePositiveIntGeneration,
-  readBackendMarker,
   writeBackendMarker
 } from './storageBackend.js';
 
@@ -86,10 +85,10 @@ function mapSqliteError(err: unknown, dbPath: string, operation: 'read' | 'forge
       { cause: err, outcome: 'uncertain', operation, reason: 'held' }
     );
   }
-  if (code === 'SQLITE_READONLY' || code === 'SQLITE_PERM' || code === 'EACCES' || code === 'EROFS') {
+  if (code.startsWith('SQLITE_READONLY') || code === 'SQLITE_PERM' || code === 'EACCES' || code === 'EROFS') {
     return new MemoryStoreIntegrityError(
       'MEMORY_STORE_UNREADABLE',
-      `SQLite FTS5 store "${dbPath}" is not writable/readable (${code}): ${msg}`,
+      `SQLite FTS5 store "${dbPath}" requires access to the directory, database and any -wal and -shm files (${code}): ${msg}`,
       { cause: err, outcome: 'definite_failure', operation, reason: 'permission_denied' }
     );
   }
@@ -185,6 +184,23 @@ export function initializeFtsSchema(db: Database.Database): void {
     INSERT OR IGNORE INTO meta(key, value) VALUES ('total_token_len', '0');
     INSERT OR IGNORE INTO meta(key, value) VALUES ('mutation_seq', '0');
   `);
+}
+
+// Check the v1 query surface without attempting to repair an existing database.
+function validateFtsSchema(db: Database.Database): void {
+  // better-sqlite3 binds numeric increments as doubles, so v1 counters can contain "1.0".
+  const rows = db.prepare('SELECT key, value FROM meta').all() as Array<{ key: string; value: string }>;
+  const meta = new Map(rows.map(row => [row.key, row.value]));
+  if (meta.get('schema_version') !== SCHEMA_VERSION ||
+      ['active_doc_count', 'total_token_len', 'mutation_seq'].some(key => !/^\d+(?:\.0+)?$/.test(meta.get(key) ?? ''))) {
+    throw new Error('Incomplete or incompatible FTS5 schema metadata. Preserve the store and restore a compatible backup.');
+  }
+  const indexes = db.prepare("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='memories' AND name IN ('idx_memories_status','idx_memories_timestamp','idx_memories_dedupe')").pluck().get();
+  if (indexes !== 3) throw new Error('Incomplete FTS5 schema: missing memory indexes.');
+  db.prepare('SELECT rowid, id, status, category, content, timestamp, invalid_at, superseded_by, archived_at, archived_reason, payload_json, search_text, token_len FROM memories LIMIT 0');
+  db.prepare('SELECT id, status, invalid_at, superseded_by FROM tombstones LIMIT 0');
+  db.prepare('SELECT term, df FROM term_stats LIMIT 0');
+  db.prepare('SELECT rowid, search_text FROM memories_fts WHERE memories_fts MATCH ? ORDER BY rank LIMIT 0');
 }
 
 function uniqueTokensAndLen(rec: MemoryRecord): { searchText: string; tokenLen: number; uniqueTerms: string[] } {
@@ -339,7 +355,8 @@ export class FtsStore {
     try {
       const st = fs.statSync(this.dbPath);
       return `${st.dev}:${st.ino}`;
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       return null;
     }
   }
@@ -441,147 +458,62 @@ export class FtsStore {
     const operation: 'read' | 'setAndSupersede' = writeMode ? 'setAndSupersede' : 'read';
     if (this.db && this.db.open) {
       this.assertOwnershipAndFile(this.db, operation);
-      return this.db;
+      if (!writeMode || !this.db.readonly) return this.db;
+      // Keep the file identity fence across the read-to-write transition.
+      this.db.close();
+      this.db = null;
     }
 
     const doBootstrapOrOpen = (): Database.Database => {
-      assertBackendOwned(this.memoryDir, 'fts5', this.boundOwnershipId, operation);
-      const existedBeforeOpen = fs.existsSync(this.dbPath);
-      if (!existedBeforeOpen) {
-        if (!writeMode && !this.createIfMissing) {
-          throw new MemoryStoreIntegrityError(
-            'MEMORY_STORE_UNREADABLE',
-            `SQLite FTS5 store "${this.dbPath}" does not exist.`,
-            { outcome: 'definite_failure', operation: 'read' }
-          );
-        }
-        if (!writeMode && !fs.existsSync(this.memoryDir)) {
-          throw new MemoryStoreIntegrityError(
-            'MEMORY_STORE_UNREADABLE',
-            `SQLite FTS5 directory "${this.memoryDir}" does not exist.`,
-            { outcome: 'definite_failure', operation: 'read' }
-          );
+      const marker = assertBackendOwned(this.memoryDir, 'fts5', this.boundOwnershipId, operation);
+      const existing = this.fileIdentity();
+      if (existing === null) {
+        if (!writeMode || !this.createIfMissing || marker || this.openedFileId !== null || fs.existsSync(this.dbPath)) {
+          throw new MemoryStoreIntegrityError('MEMORY_STORE_UNREADABLE', 'Cannot verify the existing SQLite FTS5 database file.',
+            { outcome: 'definite_failure', operation });
         }
         fs.mkdirSync(this.memoryDir, { recursive: true });
       }
+
       let db: Database.Database | undefined;
       try {
         const BetterSqlite3 = loadBetterSqlite3();
-        // Verify identity on any EXISTING DB strictly read-only BEFORE running journal_mode/DDL,
-        // so a refused/foreign/incomplete DB is never mutated by a single byte!
-        if (existedBeforeOpen) {
-          const probe = new BetterSqlite3(this.dbPath, { readonly: true, timeout: DEFAULT_BUSY_TIMEOUT_MS });
-          try {
-            const hasMeta = Boolean(probe.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get());
-            const existingMarker = readBackendMarker(this.memoryDir);
-            const retired = hasMeta
-              ? (probe.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined)
-              : undefined;
-            const dbOwner = hasMeta
-              ? (probe.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined)
-              : undefined;
-            const dbGenRow = hasMeta
-              ? (probe.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined)
-              : undefined;
-            if (retired) {
-              throw new MemoryStoreIntegrityError(
-                'STORAGE_BACKEND_STALE',
-                `SQLite FTS5 database "${this.dbPath}" has been retired by migration (${retired.value}); refusing stale ${operation}.`,
-                { outcome: 'definite_failure', operation }
-              );
-            }
-            if (existingMarker !== null) {
-              if (!isValidOwnershipId(existingMarker.ownershipId) || parsePositiveIntGeneration(existingMarker.generation) === null) {
-                throw new MemoryStoreIntegrityError(
-                  'MEMORY_STORE_UNREADABLE',
-                  `Storage backend marker in "${this.memoryDir}" has incomplete or invalid ownership identity.`,
-                  { outcome: 'definite_failure', operation }
-                );
-              }
-              if (!isValidOwnershipId(dbOwner?.value) || dbOwner.value !== existingMarker.ownershipId) {
-                throw new MemoryStoreIntegrityError(
-                  'MEMORY_STORE_UNREADABLE',
-                  `SQLite FTS5 ownership mismatch between marker (${existingMarker.ownershipId}) and DB (${dbOwner?.value ?? 'missing'}). Refusing to trust potentially restored or stale database.`,
-                  { outcome: 'definite_failure', operation, recoveryGuidance: 'Preserve all files and restore the matching memories.db backup for the current storage-backend.json ownershipId/generation.' }
-                );
-              }
-              const dbGen = parsePositiveIntGeneration(dbGenRow?.value);
-              if (dbGen === null || dbGen !== existingMarker.generation) {
-                throw new MemoryStoreIntegrityError(
-                  'MEMORY_STORE_UNREADABLE',
-                  `SQLite FTS5 generation mismatch or missing metadata between marker (gen ${existingMarker.generation}) and DB (${dbGenRow?.value ?? 'missing'}). Refusing to trust potentially restored or incomplete database.`,
-                  { outcome: 'definite_failure', operation, recoveryGuidance: 'Preserve all files and restore the matching memories.db backup for the current generation.' }
-                );
-              }
-            } else if (dbOwner !== undefined || dbGenRow !== undefined) {
-              throw new MemoryStoreIntegrityError(
-                'MEMORY_STORE_UNREADABLE',
-                `Existing SQLite FTS5 database "${this.dbPath}" carries partial or unmarked ownership metadata without storage-backend.json; refusing to treat it as a legacy database or auto-repair ownership.`,
-                { outcome: 'definite_failure', operation }
-              );
-            }
-          } finally {
-            probe.close();
+        if (existing !== null) {
+          this.openedFileId ??= existing;
+          db = new BetterSqlite3(this.dbPath, { readonly: true, fileMustExist: true, timeout: DEFAULT_BUSY_TIMEOUT_MS });
+          this.assertOwnershipAndFile(db, operation);
+          validateFtsSchema(db);
+          if (writeMode) {
+            db.close();
+            db = new BetterSqlite3(this.dbPath, { fileMustExist: true, timeout: DEFAULT_BUSY_TIMEOUT_MS });
+            this.assertOwnershipAndFile(db, operation);
           }
+        } else {
+          db = new BetterSqlite3(this.dbPath, { timeout: DEFAULT_BUSY_TIMEOUT_MS });
         }
-
-        db = new BetterSqlite3(this.dbPath, { timeout: DEFAULT_BUSY_TIMEOUT_MS });
-        db.pragma('journal_mode = WAL');
-        db.pragma('synchronous = FULL');
-        db.pragma('foreign_keys = ON');
-        db.pragma(`busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+        if (writeMode) {
+          db.pragma('journal_mode = WAL');
+          db.pragma('synchronous = FULL');
+          db.pragma('foreign_keys = ON');
+        }
         db.pragma(`cache_size = -${DEFAULT_CACHE_KB}`);
         db.pragma('temp_store = MEMORY');
-        initializeFtsSchema(db);
-
-        if (writeMode) {
-          const existingMarker = readBackendMarker(this.memoryDir);
-          if (!existingMarker) {
-            const dbOwner = db.prepare("SELECT value FROM meta WHERE key = 'ownership_id'").get() as { value: string } | undefined;
-            const dbGenRow = db.prepare("SELECT value FROM meta WHERE key = 'ownership_generation'").get() as { value: string } | undefined;
-            const retiredRow = db.prepare("SELECT value FROM meta WHERE key = 'backend_retired'").get() as { value: string } | undefined;
-            if (retiredRow) {
-              throw new MemoryStoreIntegrityError(
-                'STORAGE_BACKEND_STALE',
-                `SQLite FTS5 database "${this.dbPath}" is retired (${retiredRow.value}) and cannot be re-adopted without a marker.`,
-                { outcome: 'definite_failure', operation: 'setAndSupersede' }
-              );
-            }
-            if (existedBeforeOpen) {
-              if (dbOwner !== undefined || dbGenRow !== undefined) {
-                throw new MemoryStoreIntegrityError(
-                  'MEMORY_STORE_UNREADABLE',
-                  `Existing SQLite FTS5 database "${this.dbPath}" carries ownership metadata without storage-backend.json; refusing to generate replacement ownership metadata.`,
-                  { outcome: 'definite_failure', operation: 'setAndSupersede' }
-                );
-              }
-            } else {
-              const ownershipId = crypto.randomUUID();
-              db.prepare("INSERT INTO meta(key, value) VALUES ('ownership_id', ?)").run(ownershipId);
-              db.prepare("INSERT INTO meta(key, value) VALUES ('ownership_generation', '1')").run();
-              writeBackendMarker(this.memoryDir, {
-                schemaVersion: 1,
-                backend: 'fts5',
-                generation: 1,
-                ownershipId,
-                updatedAt: new Date().toISOString()
-              });
-              this.boundOwnershipId = ownershipId;
-            }
-          } else {
-            this.boundOwnershipId = existingMarker.ownershipId;
-          }
+        if (existing === null) {
+          initializeFtsSchema(db);
+          const ownershipId = crypto.randomUUID();
+          db.prepare("INSERT INTO meta(key, value) VALUES ('ownership_id', ?)").run(ownershipId);
+          db.prepare("INSERT INTO meta(key, value) VALUES ('ownership_generation', '1')").run();
+          writeBackendMarker(this.memoryDir, {
+            schemaVersion: 1, backend: 'fts5', generation: 1, ownershipId, updatedAt: new Date().toISOString()
+          });
+          this.boundOwnershipId = ownershipId;
+          this.openedFileId = this.fileIdentity();
+          this.assertOwnershipAndFile(db, operation);
         }
         this.db = db;
-        this.openedFileId = this.fileIdentity();
-        this.assertOwnershipAndFile(db, operation);
         return db;
       } catch (err) {
-        if (db?.open) {
-          try { db.close(); } catch { /* ignore cleanup error */ }
-        }
-        this.db = null;
-        this.openedFileId = null;
+        if (db?.open) db.close();
         throw mapSqliteError(err, this.dbPath, operation);
       }
     };
@@ -593,6 +525,16 @@ export class FtsStore {
       return withFileLock(lockPath, () => doBootstrapOrOpen());
     }
     return doBootstrapOrOpen();
+  }
+
+  private writeError(err: unknown, operation: 'setAndSupersede' | 'forget' | 'supersede' | 'recovery'): MemoryStoreIntegrityError {
+    const error = mapSqliteError(err, this.dbPath, operation);
+    // SQLite can fall back to a read-only descriptor on a requested writable open.
+    if (error.reason === 'permission_denied' && this.db?.open) {
+      this.db.close();
+      this.db = null;
+    }
+    return error;
   }
 
   public close(): void {
@@ -834,7 +776,7 @@ export class FtsStore {
       const db = this.openDb(true);
       db.pragma('wal_checkpoint(PASSIVE)');
     } catch (err) {
-      throw mapSqliteError(err, this.dbPath, 'read');
+      throw this.writeError(err, 'recovery');
     }
   }
 
@@ -854,7 +796,7 @@ export class FtsStore {
       });
       return cloneMemoryRecord(tx.immediate(full));
     } catch (err) {
-      throw mapSqliteError(err, this.dbPath, 'setAndSupersede');
+      throw this.writeError(err, 'setAndSupersede');
     }
   }
 
@@ -968,7 +910,7 @@ export class FtsStore {
       if (err instanceof Error && (err.message.startsWith('Cannot supersede') || err.message.startsWith('Memory ID') || err.message.startsWith('Memory record'))) {
         throw err;
       }
-      throw mapSqliteError(err, this.dbPath, 'setAndSupersede');
+      throw this.writeError(err, 'setAndSupersede');
     }
   }
 
@@ -991,7 +933,7 @@ export class FtsStore {
       const result = tx.immediate();
       return result ? cloneMemoryRecord(result) : undefined;
     } catch (err) {
-      throw mapSqliteError(err, this.dbPath, 'forget');
+      throw this.writeError(err, 'forget');
     }
   }
 
@@ -1024,7 +966,7 @@ export class FtsStore {
       const result = tx.immediate();
       return result ? cloneMemoryRecord(result) : undefined;
     } catch (err) {
-      throw mapSqliteError(err, this.dbPath, 'supersede');
+      throw this.writeError(err, 'supersede');
     }
   }
 
@@ -1055,7 +997,7 @@ export class FtsStore {
       return result ? cloneMemoryRecord(result) : undefined;
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('Cannot archive')) throw err;
-      throw mapSqliteError(err, this.dbPath, 'setAndSupersede');
+      throw this.writeError(err, 'setAndSupersede');
     }
   }
 
@@ -1082,7 +1024,7 @@ export class FtsStore {
       return result ? cloneMemoryRecord(result) : undefined;
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('Cannot unarchive')) throw err;
-      throw mapSqliteError(err, this.dbPath, 'setAndSupersede');
+      throw this.writeError(err, 'setAndSupersede');
     }
   }
 
@@ -1159,7 +1101,7 @@ export class FtsStore {
         `);
       }).immediate();
     } catch (err) {
-      throw mapSqliteError(err, this.dbPath, 'read');
+      throw this.writeError(err, 'recovery');
     }
   }
 }
