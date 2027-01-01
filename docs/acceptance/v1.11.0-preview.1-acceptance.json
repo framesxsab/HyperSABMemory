@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.11.0-preview.1",
+  "evaluatedAt": "2027-01-01T16:26:00.000Z",
+  "qualifiedArtifactRunId": "53162594240",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53162594240",
+  "candidateCommit": "7f7dd19a6809cbe0ea6b6fa717dcb873769c67bc",
+  "artifactId": "sha256:f9e24ebebc27c57b16ce77f4671641c0c438d20a3211f1a1c32b4b909070a210",
+  "tarballSha256": "f9e24ebebc27c57b16ce77f4671641c0c438d20a3211f1a1c32b4b909070a210",
+  "tarballIntegrity": "sha512-dzHFabhMvV88E966uKzSwVNK3CoHyk1t93z2numh9zgdssxruOMwS6IpmPZKf2IgITY1KIboyKKcP5K3LXfn4g==",
+  "contentManifestSha256": "f700fb73de88c88e9ee49b94fa8ef8d16fc08eaab41117b6b6feabfaf0de727f",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 83,
+  "srcTreeSha256": "7902a3adb769d8784b56d6dc3d8327fec4c96d0ac42ec75b723eb7614e32e20b",
+  "srcTreeFormat": "git-ls-tree-sha256",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "53162594411",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53162594411",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "releaseWorkflowAttempt": 2,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ],
+      "priorFailuresDisclosed": [
+        "4459ca8: CI 53151128824 (3/9) and Release 53151127966 (0/3) reproduced POSIX SQLITE_READONLY inside initializeFtsSchema() on openDb(false) after chmod 0444->0644 DB-only restoration and Windows P0-3 & P1 20s timeout; fixed in 5d5cf90 and documented in 7f7dd19.",
+        "7f7dd19: Release 53162594240 attempt 1 passed ubuntu-latest (uploading canonical npm-candidate) and macos-latest; windows-latest hit a single 20s Vitest timeout in tests/relayLaunch.test.ts:278 (949/950 passed). One --failed rerun (attempt 2) passed cleanly without modifying code or repacking the canonical artifact."
+      ],
+      "note": "Clean first-try 9/9 CI matrix pass (53162594411) and 3/3 Release qualification pass (53162594240 attempt 2) on 7f7dd19a6809cbe0ea6b6fa717dcb873769c67bc. All 5 README dashboard screenshot URLs verified HTTP 200 image/png matching git blobs byte-for-byte."
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "91/91 files, 949 passed | 1 skipped (950) on ubuntu-latest (97.78s) and macos-latest (142.90s) node 24; 91/91 files, 950/950 passed locally on Windows (node 22.14.0, 397.93s) and hosted Windows node 24 (325.49s)",
+      "memoryBench": "8/8 tests (1/1 file passed, 600ms ubuntu, 1.06s macos, 3.15s windows hosted; 5.85s local)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.108 ms, p95 0.193 ms, estimatedTokens 276/1500 (hosted ubuntu node 24); p50 0.943 ms, p95 1.742 ms local Windows",
+      "packageSmoke": "hypersabmemory@1.11.0-preview.1 (611,109 bytes canonical Linux tarball, 164 entries, 76 JS, 9 docs, 2 PNGs, 0 .map files, 0 internal eval fixtures)"
+    },
+    "canonicalTarballVerification": {
+      "passed": true,
+      "tarballBytes": 611109,
+      "tarballEntries": 164,
+      "mapFiles": 0,
+      "jsFiles": 76,
+      "packagedDocs": 9,
+      "packagedImages": 2,
+      "sourceAndDocParity": "PASS (exact match vs git commit 7f7dd19 and pack.json; 8 Windows-local dist/ CRLF/LF normalizedOnly diffs)",
+      "packageSmoke": "PASS (installed MCP handoff passed; implementation latency code p50 9.39 ms / p95 14.89 ms)",
+      "installedFaultInjection": "PASS (7/7 child-process isolated checks, teardownClean: true: fencing, snapshot lock, authority P0-1/P0-2, ENOSPC + CLI recovery, identity P0-3/P1)",
+      "installedPreviewGuideWalkthrough": "PASS (--version 1.11.0-preview.1, Minutes 1-4, Minute 5 Dashboard Inspector + MCP full 18 / relay 4 / inspect 19 tools, Minute 6 code+policy pinning, Minutes 7-8 archival + FTS5 round-trip, remove preserves data)",
+      "screenshotUrlsVerified": 5
+    },
+    "retrievalAndStorageVerification": {
+      "passed": true,
+      "jsonDefault": true,
+      "fts5OptInExperimental": true,
+      "vocabularyExpansionEnabledByDefault": false,
+      "heldOutExactTop5Parity": "120/120 exact top-5 match JSON vs FTS5 with 0 forgotten/superseded/archived leaks",
+      "readOnlyAndSidecarRecovery": "PASS on unprivileged Ubuntu, hosted Linux/macOS (Node 20/22/24), and Windows: existing FTS5 reads/health checks skip schema DDL and journal-mode changes; restricted DB/WAL/SHM recovery verified without chmod/unlink bypass",
+      "synchronizedOpenHandleMigration": "PASS on all 9/9 CI lanes (POSIX ghost inode STORAGE_BACKEND_STALE; Windows cleanup_pending STORAGE_MIGRATION_IN_PROGRESS + clean recovery)",
+      "pairedBenchmarkSummary": "5d5cf90 Windows Node 22.14.0 (4 AB/BA trials/size, 0 leaks): 50k FTS5 81.0 ms cold / 27.2/47.5 ms warm / 5.9 ms write p50 / 70.1 KB IO / 76.4 MB RSS vs JSON 1,778.6 ms / 107.3/258.5 ms / 381.2 ms / 46.27 MB / 488.6 MB (+25% disk); 100k FTS5 129.7 ms / 50.5/84.3 ms / 5.8 ms / 61.8 KB / 80.7 MB vs JSON 3,891.6 ms / 306.3/482.6 ms / 948.6 ms / 92.54 MB / 862.6 MB"
+    },
+    "packagedDashboardVerification": {
+      "passed": true,
+      "standaloneNoWatcher": true,
+      "browserVerification": "PASS via headless Chromium on desktop 1440x900 and mobile 390x844 (JSON & FTS5, 0 console errors, 0 overflow, Archived filter, list_ranked Inspector route, Storage row) plus installed guide-ui.mjs Inspector privacy and HTTP/API checks"
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.9.1",
+        "1.10.0-preview.1",
+        "1.10.0-preview.2",
+        "1.10.0"
+      ],
+      "note": "Verified locally against all four published npm releases (published task ledger fixtures)."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 84,
+      "note": "Verified locally on clean build (2/2 iterations, 84/84 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "production": "npm audit --omit=dev: 0 vulnerabilities",
+      "all": "npm audit: 0 vulnerabilities"
+    },
+    "hostedReleasePreflight": {
+      "passed": true,
+      "verdict": "RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)",
+      "gatesPassed": 5,
+      "gatesTotal": 5
+    }
+  }
+}
