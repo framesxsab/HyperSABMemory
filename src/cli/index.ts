@@ -10,6 +10,12 @@
 
 const rawArgs = process.argv.slice(2);
 
+if (rawArgs.length === 1 && (rawArgs[0] === '-V' || rawArgs[0] === '--version')) {
+  const { getPackageVersion } = await import('../version.js');
+  process.stdout.write(`${getPackageVersion()}\n`);
+  process.exit(0);
+}
+
 function parseFastMcpProfile(args: string[]): 'full' | 'relay' | null {
   let profile: 'full' | 'relay' = 'full';
   for (let i = 0; i < args.length; i += 1) {

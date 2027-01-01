@@ -12,30 +12,23 @@ import * as path from 'path';
 import * as readline from 'readline/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { FileWatcherHook } from '../hooks/fileWatcher.js';
-import { AutoCommitEngine } from '../hooks/autoCommit.js';
-import { createCodexAdapter, readHostChannelSecret, RelayLifecycleEngine } from '../hooks/relayLifecycle.js';
-import { appendPersistedTaskTrace } from '../harness/relay.js';
-import { TaskLedger } from '../memory/taskLedger.js';
-import { HyperSABMemoryMcpServer } from '../mcp/server.js';
-import { parseMcpProfile } from '../mcp/toolSchemas.js';
-import { TemporalMemoryEngine } from '../memory/temporalMemory.js';
-import { MemoryStoreIntegrityError } from '../memory/sqliteStore.js';
-import { OneShotSetupEngine, printSetupOutcome } from './oneShotSetup.js';
-import { DashboardServer } from '../server/dashboardServer.js';
-import { UniversalAdaptersEngine } from '../harness/universalAdapters.js';
-import { inspectMcpConfigFile, McpAccessEngine, MCP_HOST_TARGETS, MCP_TOOL_FLOW } from '../harness/mcpAccess.js';
-import { formatCliInvocation, getPackageVersion } from '../version.js';
-import { parseIntervalMinutes, readActiveTasks, readStoreRecords } from './cliUtils.js';
+import type { RecoverFormat } from './recoverCommand.js';
+import { getPackageVersion, formatCliInvocation } from '../version.js';
 import { registerMemoryCommands } from './memoryCommands.js';
 import { registerTaskCommands } from './taskCommands.js';
-import { runDoctor } from './doctor.js';
-import { runEvalCommand } from './evalCommand.js';
-import { buildHandoffBrief } from './handoffCommand.js';
-import { runRecover, type RecoverFormat } from './recoverCommand.js';
-import { captureSessionRecovery } from '../harness/sessionRecovery.js';
-import { removeInjection } from './removeCommand.js';
 import { setupNextStepsFlow } from './setupOutput.js';
+
+function parseIntervalMinutesLocal(raw: string): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 1) return null;
+  return Math.floor(value);
+}
+
+async function formatIntegrityCode(err: unknown): Promise<string> {
+  const { MemoryStoreIntegrityError } = await import('../memory/sqliteStore.js');
+  return err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -74,7 +67,11 @@ program
       '                              Task-scoped session recovery & cross-agent handoff (never overwrites without --force)\n' +
       '  handoff --task <id> --surgical [--slice-mode full|framing-only]\n' +
       '                              Opt-in <=600-token verified AST edit slice (default: full)\n' +
-      '  remove --purge-data         Explicitly delete .hypersabmemory/ task and memory data (preserved by default)\n'
+      '  remove --purge-data         Explicitly delete .hypersabmemory/ task and memory data (preserved by default)\n' +
+      '  storage status|migrate      Inspect or explicitly migrate between json (default) and fts5 (experimental)\n' +
+      '\nRemember signature difference:\n' +
+      '  CLI:    hypersabmemory remember <content> -c <category>\n' +
+      '  JS API: TemporalMemoryEngine.remember(category, content)\n'
   );
 
 // Command: dashboard
@@ -83,6 +80,7 @@ program
   .description('Launch live web visualizer dashboard at http://localhost:4321')
   .option('-p, --port <port>', 'Dashboard port', '4321')
   .action(async (options) => {
+    const { DashboardServer } = await import('../server/dashboardServer.js');
     const port = parseInt(options.port, 10);
     const server = new DashboardServer(port, process.cwd());
     await server.start();
@@ -101,6 +99,10 @@ program
   .option('--targets <csv>', 'Comma-separated targets to configure (mcp,agents,cursor,vscode,claude,windsurf,copilot,codex,antigravity,cline)')
   .option('--all', 'Configure all supported IDE adapters and MCP hosts', false)
   .action(async (options) => {
+    const [{ OneShotSetupEngine, printSetupOutcome }, { parseMcpProfile }] = await Promise.all([
+      import('./oneShotSetup.js'),
+      import('../mcp/toolSchemas.js')
+    ]);
     console.log(picocolors.cyan('\n[HyperSABMemory :: One-Shot Setup] Deploying complete ecosystem...'));
     const setupEngine = new OneShotSetupEngine(process.cwd());
     const result = await setupEngine.executeSetup({
@@ -124,14 +126,15 @@ program
 program
   .command('init')
   .description('Initialize HyperSABMemory environment and core blueprint docs in current directory')
-  .action(() => {
+  .action(async () => {
     try {
+      const { TemporalMemoryEngine } = await import('../memory/temporalMemory.js');
       console.log(picocolors.cyan('[HyperSABMemory] Initializing IDE context harness & temporal memory store...'));
       const engine = new TemporalMemoryEngine(process.cwd());
       engine.remember('architecture', 'Initialized HyperSABMemory workspace environment.');
       console.log(picocolors.green('✔ Initialized .hypersabmemory/ authoritative store (query hypersabmemory://context-block; automatic Memory.md projection is retired).'));
     } catch (err) {
-      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      const code = await formatIntegrityCode(err);
       console.error(picocolors.red(`✖ Init failed${code}: ${err instanceof Error ? err.message : String(err)}`));
       process.exitCode = 1;
     }
@@ -146,12 +149,13 @@ program
   .option('-d, --dashboard', 'Also launch the live web dashboard at http://localhost:4321')
   .option('-p, --port <port>', 'Dashboard port (with --dashboard)', '4321')
   .action(async (options) => {
-    const minutes = parseIntervalMinutes(options.interval);
+    const minutes = parseIntervalMinutesLocal(options.interval);
     if (minutes === null) {
       console.log(picocolors.red('✖ Invalid --interval: use a number of minutes >= 1 (e.g. --interval 3).'));
       process.exitCode = 1;
       return;
     }
+    const { FileWatcherHook } = await import('../hooks/fileWatcher.js');
     console.log(picocolors.cyan(`[HyperSABMemory] Starting watcher & hyperfrequent auto-commit engine (${minutes}m interval)...`));
     const hook = new FileWatcherHook({
       workspaceDir: process.cwd(),
@@ -159,6 +163,7 @@ program
     });
     hook.start();
     if (options.dashboard) {
+      const { DashboardServer } = await import('../server/dashboardServer.js');
       const port = parseInt(options.port, 10);
       const server = new DashboardServer(port, process.cwd());
       await server.start();
@@ -171,6 +176,7 @@ program
   .description('Create an instant git checkpoint commit')
   .argument('[reason]', 'Optional summary of changes being checkpointed', 'Manual CLI Checkpoint')
   .action(async (reason) => {
+    const { AutoCommitEngine } = await import('../hooks/autoCommit.js');
     const autoCommit = new AutoCommitEngine({
       workspaceDir: process.cwd()
     });
@@ -193,6 +199,7 @@ program
   .description('List recent checkpoints')
   .option('-n, --limit <count>', 'How many checkpoints to show', '10')
   .action(async (options) => {
+    const { AutoCommitEngine } = await import('../hooks/autoCommit.js');
     const autoCommit = new AutoCommitEngine({ workspaceDir: process.cwd() });
     const entries = await autoCommit.getHistory(parseInt(options.limit, 10));
     if (entries.length === 0) {
@@ -222,7 +229,7 @@ program
   .option('--write <path>', 'Also write a portable human-readable handoff Markdown file inside the workspace (refuses overwrite unless --force)')
   .option('--force', 'Allow overwriting an existing --write target file atomically', false)
   .option('--explain', 'Include retained vs excluded data transparency policy (not a complete retrieval trace)', false)
-  .action((options: {
+  .action(async (options: {
     task?: string;
     agent?: string;
     session?: string;
@@ -262,6 +269,7 @@ program
         }
         budget = Math.floor(parsedBudget);
       }
+      const { runRecover } = await import('./recoverCommand.js');
       const result = runRecover(targetDir, {
         taskId: options.task,
         agent: options.agent,
@@ -314,6 +322,7 @@ program
   .option('--experimental-ast', 'Deprecated compatibility flag (verified AST discovery is now enabled by default in --surgical)', false)
   .action(async (options) => {
     try {
+      const { buildHandoffBrief } = await import('./handoffCommand.js');
       const brief = await buildHandoffBrief(process.cwd(), {
         story: options.story === true,
         surgical: options.surgical === true,
@@ -323,7 +332,7 @@ program
       });
       console.log(brief);
     } catch (err) {
-      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      const code = await formatIntegrityCode(err);
       console.error(picocolors.red(`✖ Handoff failed${code}: ${err instanceof Error ? err.message : String(err)}`));
       process.exitCode = 1;
     }
@@ -336,6 +345,7 @@ program
   .argument('<hashA>', 'Base commit hash')
   .argument('[hashB]', 'Target commit hash (defaults to HEAD)')
   .action(async (hashA, hashB) => {
+    const { AutoCommitEngine } = await import('../hooks/autoCommit.js');
     const autoCommit = new AutoCommitEngine({ workspaceDir: process.cwd() });
     const result = await autoCommit.getDiffBetween(hashA, hashB);
     if (!result) {
@@ -358,6 +368,7 @@ program
   .argument('<hash>', 'Commit hash to revert to')
   .option('--yes', 'Skip interactive confirmation', false)
   .action(async (hash, options) => {
+    const { AutoCommitEngine } = await import('../hooks/autoCommit.js');
     const autoCommit = new AutoCommitEngine({ workspaceDir: process.cwd() });
 
     const preview = await autoCommit.getDiffBetween(hash);
@@ -403,8 +414,12 @@ program
   .option('--inject-tracked', 'Allow injecting HyperSABMemory sections into Git-tracked instruction files', false)
   .option('--targets <csv>', 'Comma-separated targets to inject (agents,cursor,claude,windsurf,copilot,codex,antigravity,cline)')
   .option('--all', 'Inject into all supported IDE adapter targets', false)
-  .action((options) => {
+  .action(async (options) => {
     try {
+      const [{ TemporalMemoryEngine }, { UniversalAdaptersEngine }] = await Promise.all([
+        import('../memory/temporalMemory.js'),
+        import('../harness/universalAdapters.js')
+      ]);
       const engine = new TemporalMemoryEngine(process.cwd());
       const adapters = new UniversalAdaptersEngine(process.cwd());
       const result = adapters.syncAllAdapters({
@@ -421,7 +436,7 @@ program
         console.log(picocolors.yellow(`ℹ Preserved tracked files: ${result.skippedTrackedFiles.join(', ')} (pass --inject-tracked to opt in).`));
       }
     } catch (err) {
-      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      const code = await formatIntegrityCode(err);
       console.error(picocolors.red(`✖ Inject failed${code}: ${err instanceof Error ? err.message : String(err)}`));
       process.exitCode = 1;
     }
@@ -431,7 +446,8 @@ program
 program
   .command('connect')
   .description('Write Cursor / Claude Code / VS Code MCP config so agents get HyperSABMemory tools directly')
-  .action(() => {
+  .action(async () => {
+    const { McpAccessEngine } = await import('../harness/mcpAccess.js');
     const access = new McpAccessEngine(process.cwd());
     const result = access.connect();
     console.log(picocolors.green('✔ HyperSABMemory MCP access installed.'));
@@ -445,13 +461,18 @@ program
 program
   .command('status')
   .description('Show whether MCP access files exist and which tools agents can call')
-  .action(() => {
+  .action(async () => {
+    const [{ readActiveTasks, readStoreRecords }, { inspectMcpConfigFile, MCP_HOST_TARGETS, MCP_TOOL_FLOW }, { captureSessionRecovery }] = await Promise.all([
+      import('./cliUtils.js'),
+      import('../harness/mcpAccess.js'),
+      import('../harness/sessionRecovery.js')
+    ]);
     const root = process.cwd();
     let activeRecords: number;
     try {
       activeRecords = readStoreRecords(root).filter((r) => (r.status ?? 'active') === 'active').length;
     } catch (err) {
-      const code = err instanceof MemoryStoreIntegrityError ? ` [${err.code}]` : '';
+      const code = await formatIntegrityCode(err);
       console.error(picocolors.red(`✖ Status failed${code}: ${err instanceof Error ? err.message : String(err)}`));
       process.exitCode = 1;
       return;
@@ -511,7 +532,8 @@ program
   .command('eval')
   .description('Run local MemoryBench recall eval (no AWS). Exit 1 if recall < 0.8 or forgotten facts leak.')
   .option('--json', 'Print machine-readable benchmark report + token-efficiency JSON', false)
-  .action((options: { json?: boolean }) => {
+  .action(async (options: { json?: boolean }) => {
+    const { runEvalCommand } = await import('./evalCommand.js');
     runEvalCommand({ json: options.json });
   });
 
@@ -521,6 +543,10 @@ program
   .description('Launch MCP stdio. In full mode, supply the original sessionId and generation to renew a swarm file lock.')
   .option('--mcp-profile <profile>', 'Tool profile: full (18 tools, default) or relay (4 surgical tools, <750 est. tokens)', 'full')
   .action(async (options) => {
+    const [{ parseMcpProfile }, { HyperSABMemoryMcpServer }] = await Promise.all([
+      import('../mcp/toolSchemas.js'),
+      import('../mcp/server.js')
+    ]);
     const profile = parseMcpProfile(options.mcpProfile, 'full');
     const server = new HyperSABMemoryMcpServer(process.cwd(), { profile });
     await server.start();
@@ -602,6 +628,7 @@ program
   .command('doctor')
   .description('Read-only health check: git, work tree, memory store, MCP configs, dashboard port')
   .action(async () => {
+    const { runDoctor } = await import('./doctor.js');
     const report = await runDoctor(process.cwd());
     console.log(picocolors.cyan('\nHyperSABMemory doctor\n'));
     for (const check of report.checks) {
@@ -636,7 +663,8 @@ program
   .command('remove')
   .description('Clean uninstall: strips injected HyperSABMemory sections and MCP entries (preserves .hypersabmemory/ data unless --purge-data is passed)')
   .option('--purge-data', 'Explicitly delete .hypersabmemory/ task and memory data (destructive)', false)
-  .action((options) => {
+  .action(async (options) => {
+    const { removeInjection } = await import('./removeCommand.js');
     const result = removeInjection(process.cwd(), { purgeData: options.purgeData === true });
     if (result.cleanedFiles.length > 0) {
       console.log(picocolors.green(`✔ Cleaned injected sections from ${result.cleanedFiles.length} file(s):`));
@@ -692,6 +720,11 @@ program
       process.exitCode = 1;
       return;
     }
+    const [{ TaskLedger }, { createCodexAdapter, readHostChannelSecret, RelayLifecycleEngine }, { appendPersistedTaskTrace }] = await Promise.all([
+      import('../memory/taskLedger.js'),
+      import('../hooks/relayLifecycle.js'),
+      import('../harness/relay.js')
+    ]);
     const workspaceDir = process.cwd();
     const channelId = String(options.hsmHookChannel);
     const channelToken = readHostChannelSecret(workspaceDir, channelId);
@@ -753,7 +786,7 @@ program
 registerMemoryCommands(program);
 
 program.command('explain <route> [query]')
-  .description('Inspect a current query, memory, graph, idle, full, query_evidence, task_grounded_query, list, dashboard or handoff read')
+  .description('Inspect a current query, memory, graph, idle, full, query_evidence, task_grounded_query, list, list_ranked, dashboard or handoff read')
   .option('--expected <id>', 'Check an active memory ID')
   .option('--task-id <id>', 'Only for task_grounded_query (handoff is workspace-wide)')
   .option('--json', 'Print only diagnostic JSON')

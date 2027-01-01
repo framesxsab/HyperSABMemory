@@ -48,6 +48,7 @@ describe('published package metadata', () => {
       files: string[];
     };
     expect(fullManifest.files).toContain('dist');
+    expect(fullManifest.files).toContain('!dist/**/*.map');
     expect(fullManifest.files).toContain('!dist/eval/repositoryBaseline.*');
     expect(fullManifest.files).toContain('!dist/eval/repositoryTaskEvaluation.*');
     expect(fullManifest.files).toContain('!dist/eval/repositoryTaskFixture.*');
