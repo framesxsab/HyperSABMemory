@@ -45,6 +45,7 @@ export class AutoCommitEngine {
   private timer: NodeJS.Timeout | null = null;
   private isRunning: boolean = false;
   private checkpointInFlight: Promise<CheckpointResult> | null = null;
+  private heldCheckpointLock?: { lockPath: string; lease: FileLockLease };
   private onCommit?: (hash: string, message: string) => void;
   private onError?: (error: Error) => void;
 
@@ -132,14 +133,19 @@ export class AutoCommitEngine {
 
       const gitDir = verified.worktree.gitDir;
       const lockPath = path.join(gitDir, 'hypersabmemory-checkpoint.lock');
-      heldLease = await acquireFileLockAsync(lockPath, 30_000);
-      heldLock = lockPath;
+      const reusingLock = this.heldCheckpointLock?.lockPath === lockPath;
+      if (!reusingLock) {
+        heldLease = await acquireFileLockAsync(lockPath, 30_000);
+        heldLock = lockPath;
+      }
 
-      // Safety: staging mid-merge/rebase concludes the user's operation with conflict markers baked in.
+      // Safety: staging mid-merge/rebase/cherry-pick/revert concludes the user's operation with conflict markers baked in.
       if (
         fs.existsSync(path.join(gitDir, 'MERGE_HEAD')) ||
         fs.existsSync(path.join(gitDir, 'rebase-merge')) ||
-        fs.existsSync(path.join(gitDir, 'rebase-apply'))
+        fs.existsSync(path.join(gitDir, 'rebase-apply')) ||
+        fs.existsSync(path.join(gitDir, 'CHERRY_PICK_HEAD')) ||
+        fs.existsSync(path.join(gitDir, 'REVERT_HEAD'))
       ) {
         return { committed: false, status: 'operation-in-progress' };
       }
@@ -268,6 +274,16 @@ export class AutoCommitEngine {
     };
   }
 
+  private hasUnresolvedGitOperation(gitDir: string): boolean {
+    return (
+      fs.existsSync(path.join(gitDir, 'MERGE_HEAD')) ||
+      fs.existsSync(path.join(gitDir, 'rebase-merge')) ||
+      fs.existsSync(path.join(gitDir, 'rebase-apply')) ||
+      fs.existsSync(path.join(gitDir, 'CHERRY_PICK_HEAD')) ||
+      fs.existsSync(path.join(gitDir, 'REVERT_HEAD'))
+    );
+  }
+
   public async rollback(hash: string): Promise<boolean> {
     if (!/^[0-9a-f]{4,40}$/i.test(hash)) {
       console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: invalid hash');
@@ -278,26 +294,187 @@ export class AutoCommitEngine {
       console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: not a verified git worktree');
       return false;
     }
+    const gitDir = verified.worktree.gitDir;
+    const lockPath = path.join(gitDir, 'hypersabmemory-checkpoint.lock');
+    let heldLease: FileLockLease | undefined;
     try {
-      await execFileAsync('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd: this.workspaceDir });
-    } catch {
-      console.error(`[HyperSABMemory :: AutoCommit] Rejected rollback: unknown commit ${hash}`);
-      return false;
-    }
-    try {
-      // Safety checkpoint runs BEFORE the destructive reset so uncommitted work
-      // stays recoverable via the dangling commit (reflog/objects).
-      try {
-        await this.createCheckpoint('safety: pre-rollback snapshot');
-      } catch (safetyErr) {
-        console.warn('[HyperSABMemory :: AutoCommit] Safety checkpoint failed — proceeding with rollback.', safetyErr);
+      // Hold exclusive checkpoint/rollback lock continuously across validation,
+      // safety checkpoint creation, checkpoint verification, and git reset --hard.
+      heldLease = await acquireFileLockAsync(lockPath, 30_000);
+      this.heldCheckpointLock = { lockPath, lease: heldLease };
+
+      if (this.hasUnresolvedGitOperation(gitDir)) {
+        console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: unresolved git operation in progress');
+        return false;
       }
+      try {
+        await execFileAsync('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd: this.workspaceDir });
+      } catch {
+        console.error(`[HyperSABMemory :: AutoCommit] Rejected rollback: unknown commit ${hash}`);
+        return false;
+      }
+
+      // Comprehensive NUL-delimited collision detection against ignored files/dirs/symlinks:
+      // covers exact paths, target-file vs ignored-directory descendant (e.g. `cache` vs `cache/local.txt`),
+      // target-descendant vs ignored-file/symlink (e.g. `cache/a.txt` vs `cache`), unusual filenames,
+      // and platform-appropriate case folding. Runs BEFORE creating any checkpoint or modifying refs/index.
+      const [{ stdout: ignoredFilesOut }, { stdout: ignoredDirsOut }, { stdout: targetTreeOut }] = await Promise.all([
+        execFileAsync('git', ['ls-files', '-z', '--others', '--ignored', '--exclude-standard'], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        }),
+        execFileAsync('git', ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        }),
+        execFileAsync('git', ['ls-tree', '-z', '-r', '--name-only', hash], {
+          cwd: this.workspaceDir,
+          maxBuffer: 16 * 1024 * 1024
+        })
+      ]);
+      const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+      const normGitPath = (raw: string): string => {
+        const cleaned = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        return foldCase ? cleaned.toLowerCase() : cleaned;
+      };
+      const addAncestors = (p: string, out: Set<string>): void => {
+        let idx = p.indexOf('/');
+        while (idx > 0) {
+          out.add(p.slice(0, idx));
+          idx = p.indexOf('/', idx + 1);
+        }
+      };
+
+      const targetFiles = new Set<string>();
+      const targetAncestors = new Set<string>();
+      for (const raw of targetTreeOut.split('\0')) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (!p) continue;
+        targetFiles.add(p);
+        addAncestors(p, targetAncestors);
+      }
+
+      const ignoredCollisions: string[] = [];
+      const seenIgnored = new Set<string>();
+      const ignoredAncestors = new Set<string>();
+      for (const raw of [...ignoredFilesOut.split('\0'), ...ignoredDirsOut.split('\0')]) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (!p || seenIgnored.has(p)) continue;
+        seenIgnored.add(p);
+        addAncestors(p, ignoredAncestors);
+        if (targetFiles.has(p) || targetAncestors.has(p)) {
+          ignoredCollisions.push(raw.replace(/\/+$/, ''));
+        }
+      }
+      for (const raw of targetTreeOut.split('\0')) {
+        if (!raw) continue;
+        const p = normGitPath(raw);
+        if (p && ignoredAncestors.has(p)) {
+          ignoredCollisions.push(raw);
+        }
+      }
+      if (ignoredCollisions.length > 0) {
+        console.error(
+          `[HyperSABMemory :: AutoCommit] Rejected rollback: ignored path collision(s) with ${hash}: ${ignoredCollisions.slice(0, 5).join(', ')}`
+        );
+        return false;
+      }
+
+      // Preserve exact staged-index distinction before safety checkpoint runs `git add -A`.
+      const [{ stdout: stagedNames }, { stdout: unstagedNames }] = await Promise.all([
+        execFileAsync('git', ['diff', '--cached', '--name-only'], { cwd: this.workspaceDir }),
+        execFileAsync('git', ['diff', '--name-only'], { cwd: this.workspaceDir })
+      ]);
+      if (stagedNames.trim().length > 0 && unstagedNames.trim().length > 0) {
+        const [{ stdout: indexTreeOut }, { stdout: baseHeadOut }] = await Promise.all([
+          execFileAsync('git', ['write-tree'], { cwd: this.workspaceDir }),
+          execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: this.workspaceDir })
+        ]);
+        const { stdout: indexCommitOut } = await execFileAsync(
+          'git',
+          [
+            '-c', `user.name=${this.authorName}`,
+            '-c', `user.email=${this.authorEmail}`,
+            'commit-tree', indexTreeOut.trim(),
+            '-p', baseHeadOut.trim(),
+            '-m', 'safety: pre-rollback staged index'
+          ],
+          { cwd: this.workspaceDir }
+        );
+        await execFileAsync(
+          'git',
+          ['update-ref', 'refs/hypersabmemory/last-pre-rollback-index', indexCommitOut.trim()],
+          { cwd: this.workspaceDir }
+        );
+      }
+
+      // Safety checkpoint MUST succeed before any destructive reset.
+      let safety: CheckpointResult;
+      try {
+        safety = await this.createCheckpoint('safety: pre-rollback snapshot');
+      } catch (safetyErr) {
+        console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: safety checkpoint threw an error.', safetyErr);
+        return false;
+      }
+      const isValidClean = safety?.status === 'clean' && safety.committed === false;
+      const isValidCommitted =
+        safety?.status === 'committed' &&
+        safety.committed === true &&
+        typeof safety.hash === 'string' &&
+        /^[0-9a-f]{4,40}$/i.test(safety.hash.trim());
+      if (!isValidClean && !isValidCommitted) {
+        console.error(
+          `[HyperSABMemory :: AutoCommit] Rejected rollback: safety checkpoint did not succeed (status=${String(safety?.status)})`
+        );
+        return false;
+      }
+
+      // Re-verify unresolved ops, checkpoint object existence/reachability, and clean tree while still locked.
+      if (this.hasUnresolvedGitOperation(gitDir)) {
+        console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: git operation started during safety checkpoint');
+        return false;
+      }
+      if (isValidCommitted) {
+        const safetyHash = safety.hash!.trim();
+        await execFileAsync('git', ['cat-file', '-e', `${safetyHash}^{commit}`], { cwd: this.workspaceDir });
+        const [{ stdout: safetyFull }, { stdout: headFull }] = await Promise.all([
+          execFileAsync('git', ['rev-parse', `${safetyHash}^{commit}`], { cwd: this.workspaceDir }),
+          execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: this.workspaceDir })
+        ]);
+        if (safetyFull.trim() !== headFull.trim()) {
+          console.error(
+            `[HyperSABMemory :: AutoCommit] Rejected rollback: safety checkpoint ${safetyHash} does not match current HEAD`
+          );
+          return false;
+        }
+        await execFileAsync('git', ['update-ref', 'refs/hypersabmemory/last-pre-rollback', safetyFull.trim()], {
+          cwd: this.workspaceDir
+        });
+      }
+
+      const { stdout: postStatus } = await execFileAsync(
+        'git',
+        ['status', '--porcelain', '--untracked-files=all'],
+        { cwd: this.workspaceDir }
+      );
+      if (postStatus.trim().length > 0) {
+        console.error('[HyperSABMemory :: AutoCommit] Rejected rollback: workspace changed after safety checkpoint');
+        return false;
+      }
+
       await execFileAsync('git', ['reset', '--hard', hash], { cwd: this.workspaceDir });
       console.error(`[HyperSABMemory :: AutoCommit] Successfully rolled back to ${hash}`);
       return true;
     } catch (err) {
       console.error(`[HyperSABMemory :: AutoCommit] Failed rollback to ${hash}:`, err);
       return false;
+    } finally {
+      this.heldCheckpointLock = undefined;
+      if (heldLease) {
+        releaseFileLock(lockPath, heldLease);
+      }
     }
   }
 }

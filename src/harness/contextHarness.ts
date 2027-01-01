@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Context State Harness Engine
  * Formats terminal/IDE context state headers into rich, compressed prompts for AI agents.
@@ -100,24 +101,39 @@ export class ContextHarness {
     // Priority-based assembly: shed optional read excerpt and diff detail before touching
     // protected objective, constraints, ghost paths, or state delimiters.
     const full = buildRaw(compactDiff, summarizedFocus, true, memorySection);
+    const finish = (text: string, mode: string, memoryLength = memorySection.length) => {
+      observe('header', t => {
+        // Minimal rendering reorders individual lines and loses fact boundaries.
+        const ranges = mode === 'minimal' ? undefined : t.facts;
+        t.rendered = ranges?.filter(f => f.end <= memoryLength).map(f => f.member);
+        return { mode, members: t.rendered,
+          clipped: ranges?.filter(f => f.start < memoryLength && f.end > memoryLength).map(f => f.member),
+          omitted: ranges?.filter(f => f.start >= memoryLength).map(f => f.member), budget: this.tokenCeiling, original: TokenCompressor.estimateTokens(full),
+        used: TokenCompressor.estimateTokens(text), droppedRead: !!summarizedFocus && mode !== 'full',
+        clippedMemory: mode === 'minimal' || memoryLength < memorySection.length, shortenedDiff: mode !== 'full' && mode !== 'noRead', omittedStructure: mode === 'slimmed' || mode === 'minimal' };
+      });
+      return text;
+    };
     if (TokenCompressor.estimateTokens(full) <= this.tokenCeiling) {
-      return full;
+      return finish(full, 'full');
     }
 
     const noRead = buildRaw(compactDiff, '', true, memorySection);
     if (TokenCompressor.estimateTokens(noRead) <= this.tokenCeiling) {
-      return noRead;
+      return finish(noRead, 'noRead');
     }
 
     const shortDiff = TokenCompressor.formatCompactDiff(state.recentDiff || '', 4);
     const trimmedDiff = buildRaw(shortDiff, '', true, memorySection);
     if (TokenCompressor.estimateTokens(trimmedDiff) <= this.tokenCeiling) {
-      return trimmedDiff;
+      return finish(trimmedDiff, 'trimmedDiff');
     }
 
+    let retainedLength = memorySection.length;
     const compressedMemory = TokenCompressor.compressText(
       memorySection,
-      Math.max(40, Math.floor(this.tokenCeiling * 0.35))
+      Math.max(40, Math.floor(this.tokenCeiling * 0.35)),
+      length => { retainedLength = length; }
     );
     const slimmed = buildRaw(
       state.recentDiff ? '[diff omitted to preserve state delimiters]' : 'No uncommitted changes',
@@ -126,11 +142,11 @@ export class ContextHarness {
       compressedMemory
     );
     if (TokenCompressor.estimateTokens(slimmed) <= this.tokenCeiling) {
-      return slimmed;
+      return finish(slimmed, 'slimmed', retainedLength);
     }
 
     // Ultra-tiny ceiling fallback: keep structural identity + ghost warning + hard ceiling.
-    return TokenCompressor.compressStructuredSections([
+    return finish(TokenCompressor.compressStructuredSections([
       {
         id: 'identity',
         protect: true,
@@ -153,6 +169,6 @@ export class ContextHarness {
         footer: '</STATE_FOCUS>',
         items: ['Rely on live Context Block; Memory.md is historical.']
       }
-    ], this.tokenCeiling);
+    ], this.tokenCeiling), 'minimal');
   }
 }

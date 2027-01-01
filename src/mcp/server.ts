@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Model Context Protocol (MCP) Server
  * Exposes the HyperSABMemory context harness and temporal memory tools to AI coding agents via MCP standard.
@@ -129,6 +130,7 @@ export function selectQueryRecords(
   limit: number,
   source: QuerySource
 ): MemoryRecord[] {
+  observe('route', () => ({ strategy: source, limit }));
   if (source === 'graph') {
     return mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   }
@@ -137,6 +139,7 @@ export function selectQueryRecords(
   if (source === 'memory') return memoryLeg;
 
   const remaining = Math.max(0, limit - memoryLeg.length);
+  observe('memory first', () => ({ remaining, graphSkipped: remaining === 0 }));
   if (remaining === 0) return memoryLeg;
   const graphLeg = mapGraphHitsToRecords(hybrid.searchGraph(query, limit));
   return [...memoryLeg, ...graphLeg.slice(0, remaining)];
@@ -312,6 +315,11 @@ export class HyperSABMemoryMcpServer {
         };
       }
       try {
+        if (name === 'hypersabmemory_inspect' && process.env.HYPERSABMEMORY_INSPECT === '1') {
+          const { inspectRequest } = await import('../harness/inspectRequest.js');
+          const report = await inspectRequest(this.workspaceDir, args, this);
+          return { content: [{ type: 'text', text: JSON.stringify(report) }] };
+        }
         const taskResult = executeTaskTool(this.workspaceDir, this.tasks, name, args);
         if (taskResult) {
           if (
@@ -425,7 +433,20 @@ export class HyperSABMemoryMcpServer {
             const records = TemporalMemoryEngine.hasStoreArtifacts(this.workspaceDir) ? this.memory.getActive() : [];
             const phrase = query.toLowerCase();
             const matches = specific ? records.filter(record => record.content.toLowerCase().includes(phrase)) : [];
-            const text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            let text = matches.length === 1 && matches[0].content.length <= 400 ? matches[0].content : '';
+            if (text && matches[0].evidence?.length) {
+              const checked = inspectTaskSourceContents(this.workspaceDir, matches[0].evidence);
+              const stalePaths = checked.filter(item => item.status !== 'current').map(item => `${item.path} (${item.status})`);
+              if (stalePaths.length > 0) {
+                text = `${text}\n[WARNING: backed evidence stale/changed: ${stalePaths.join(', ')}]`;
+              }
+            }
+            observe('idle', t => {
+              t.rendered = text ? [t.member(matches[0].id)] : [];
+              return { matches: matches.length, reason: !specific ? 'QUERY_TOO_BROAD' :
+              matches.length > 1 ? 'AMBIGUOUS_IDLE_MATCH' : !matches.length ? 'NO_LEXICAL_MATCH' : !text ? 'CONTENT_LIMIT' : 'SELECTED',
+              member: t.rendered[0] };
+            });
             return { content: [{ type: 'text', text }] };
           }
 
@@ -441,6 +462,7 @@ export class HyperSABMemoryMcpServer {
 
           const snapshot = await this.autoCommit.getSnapshot();
           const memSnapshot = this.memory.getContextSnapshot();
+          observe('full', () => ({ strategy: 'workspace header' }));
           const header = this.harness.generateHeader({
             workspaceName: path.basename(this.workspaceDir),
             activeFile: activeFile || undefined,
@@ -470,11 +492,19 @@ export class HyperSABMemoryMcpServer {
         if (name === 'hypersabmemory_checkpoint') {
           const reason = (args?.reason as string) || 'Manual MCP Checkpoint';
           const result = await this.autoCommit.createCheckpoint(reason);
+          if (result.committed) {
+            return {
+              content: [{ type: 'text', text: `Checkpoint created: ${result.hash}` }]
+            };
+          }
+          if (result.status === 'clean') {
+            return {
+              content: [{ type: 'text', text: 'No uncommitted changes to checkpoint.' }]
+            };
+          }
           return {
-            content: [{ 
-              type: 'text', 
-              text: result.committed ? `Checkpoint created: ${result.hash}` : 'No uncommitted changes to checkpoint.' 
-            }]
+            content: [{ type: 'text', text: `Checkpoint failed (status: ${result.status}). Workspace was not committed.` }],
+            isError: true
           };
         }
 
@@ -496,6 +526,9 @@ export class HyperSABMemoryMcpServer {
           const inspectEvidence = createTaskSourceContentInspector(this.workspaceDir, undefined, sharedParentRealCache);
           const records = ranked.slice(0, limit).map(({ record, score }) => {
             const assessment = evaluateMemoryEvidence(this.workspaceDir, record, inspectEvidence);
+            observe('saved reference', t => ({ member: t.member(record.id), state: assessment.evidenceState,
+              references: assessment.evidenceSources?.slice(0, 8).map(s => s.status),
+              replacements: record.supersedesIds?.length ?? (record.supersedes ? 1 : 0) }));
             const recordArtifacts = [
               ...new Set([
                 ...(record.artifacts ?? []),
@@ -725,7 +758,8 @@ export class HyperSABMemoryMcpServer {
           if (!message.trim()) {
             return { content: [{ type: 'text', text: 'Error: message is required' }], isError: true };
           }
-          const broadcast = this.swarm.broadcast(undefined, message, (args?.category as string) || undefined);
+          const sessionId = args?.sessionId as string | undefined;
+          const broadcast = this.swarm.broadcast(sessionId, message, (args?.category as string) || undefined);
           return {
             content: [{
               type: 'text',
@@ -735,27 +769,33 @@ export class HyperSABMemoryMcpServer {
         }
 
         if (name === 'hypersabmemory_claim_task') {
-          const filePath = (args?.filePath as string) || '';
-          if (!filePath) {
-            return { content: [{ type: 'text', text: 'Error: filePath is required' }], isError: true };
-          }
-          const action = (args?.action as string) || 'acquire';
-          const ttlMs = Number.isFinite(args?.ttlMinutes) ? (args?.ttlMinutes as number) * 60_000 : undefined;
+          const { filePath, action = 'acquire', generation: expectedGeneration, ttlMinutes } = args ?? {};
+          if (typeof filePath !== 'string' || !filePath.trim()) throw new Error('filePath is required');
+          if (action !== 'acquire' && action !== 'release') throw new Error('Invalid claim action');
+          if (expectedGeneration !== undefined && (typeof expectedGeneration !== 'number' ||
+              !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1)) throw new Error('Invalid generation');
+          if (args && 'expectedGeneration' in args) throw new Error('Use generation for a bound request');
+          if (ttlMinutes !== undefined && (typeof ttlMinutes !== 'number' || !Number.isFinite(ttlMinutes) ||
+              ttlMinutes * 60_000 < 1)) throw new Error('Invalid ttlMinutes');
+          const ttlMs = ttlMinutes === undefined ? undefined : ttlMinutes * 60_000;
+          const sessionId = this.swarm.getOrCreateSessionId(args?.sessionId as string | undefined);
           const result = action === 'release'
-            ? this.swarm.releaseFile(undefined, filePath)
-            : this.swarm.claimFile(undefined, filePath, ttlMs);
+            ? this.swarm.releaseFile(sessionId, filePath, expectedGeneration)
+            : this.swarm.claimFile(sessionId, filePath, ttlMs, expectedGeneration);
           return {
+            ...(!result.ok ? { isError: true } : {}),
+            structuredContent: { ok: result.ok, sessionId, generation: result.ok ? result.lock?.generation ?? expectedGeneration : expectedGeneration, reason: result.reason },
             content: [{
               type: 'text',
               text: result.ok
-                ? `Lock ${action === 'release' ? 'released' : 'acquired'} on ${filePath}`
+                ? `Lock ${action === 'release' ? 'released' : 'acquired'} on ${filePath}${result.lock?.generation ? ` (gen=${result.lock.generation})` : ''}`
                 : `Lock denied on ${filePath}: ${result.reason}${result.heldBy ? ` (held by ${result.heldBy})` : ''}`
             }]
           };
         }
 
         if (name === 'hypersabmemory_sync_swarm') {
-          const snapshot = this.swarm.sync((args?.sessionId as string) || undefined);
+          const snapshot = this.swarm.sync(args?.sessionId as string | undefined);
           return {
             content: [{
               type: 'text',

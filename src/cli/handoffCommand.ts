@@ -4,9 +4,10 @@
  * captain's-log retrospective rendered purely from local ledgers (no LLM/network).
  */
 
+import { observe } from '../harness/requestTrace.js';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { readActiveTasks, readStoreRecords } from './cliUtils.js';
+import { readActiveTasks, readStoreRecords, readTaskLedgerState } from './cliUtils.js';
 import { formatRelay, restoreTaskContext, type RestoredTaskContext } from '../harness/taskContext.js';
 import { projectTask, splitStatementUnits, type StatementUnit } from '../harness/taskProjection.js';
 import { buildSurgicalEditSlice, resolveTaskReference, type SurgicalSliceMode } from '../harness/surgicalSlice.js';
@@ -432,7 +433,9 @@ function openNextSteps(
 
 async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BUDGET): Promise<string> {
   const records = readStoreRecords(workspaceDir);
-  const allActiveTasks = sortActiveTasks(readActiveTasks(workspaceDir));
+  const ledgerState = readTaskLedgerState(workspaceDir);
+  const ledgerUntrusted = ledgerState.state === 'CORRUPT' || ledgerState.state === 'UNCERTAIN' || ledgerState.state === 'RECOVERABLE';
+  const allActiveTasks = sortActiveTasks(ledgerState.tasks);
   const projections = buildTaskScopeProjections(allActiveTasks);
   const activeTasks: ActiveTaskWithFreshness[] = allActiveTasks.slice(0, TASK_LIMIT).map(task => {
     const context = restoreTaskContext(workspaceDir, task);
@@ -442,9 +445,15 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
     focusLines(workspaceDir),
     checkpointLines(workspaceDir, CHECKPOINT_LIMIT)
   ]);
-  const projectedFacts = projectFactsForTasks(records, projections);
+  // Never surface un-scoped workspace facts as active when the task ledger cannot be trusted,
+  // because retired task decisions may otherwise reappear without their supersession scope.
+  const projectedFacts = ledgerUntrusted ? [] : projectFactsForTasks(records, projections);
   const facts = topFacts(projectedFacts);
-  const nextSteps = openNextSteps(records, activeTasks, projections);
+  observe('projected facts', t => {
+    t.handoffFacts = facts.map(f => t.member(f.record.id));
+    return { candidates: projectedFacts.length, selected: t.handoffFacts };
+  });
+  const nextSteps = ledgerUntrusted ? [] : openNextSteps(records, activeTasks, projections);
 
   // Priority-based section selection: protect active focus, tasks, warnings, and next steps
   // so unrelated facts or long checkpoint lists cannot displace essential continuation state.
@@ -452,6 +461,13 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
     formatTaskLine(entry),
     formatRelay(entry.context)
   ]);
+  if (ledgerState.warning) {
+    taskItems.unshift(`Warning [${ledgerState.state}]: ${ledgerState.warning} Workspace facts withheld until task state is inspected or recovered.`);
+  }
+  const omittedTaskCount = allActiveTasks.length - activeTasks.length;
+  if (omittedTaskCount > 0) {
+    taskItems.push(`(+${omittedTaskCount} more active task${omittedTaskCount === 1 ? '' : 's'} omitted; run \`hypersabmemory task list\` to view all.)`);
+  }
 
   return TokenCompressor.compressStructuredSections([
     {
@@ -472,7 +488,7 @@ async function buildForwardBrief(workspaceDir: string, budget: number = TOKEN_BU
           id: 'tasks',
           protect: true,
           priority: 90,
-          heading: '## Active tasks',
+          heading: '## Active tasks (task-scoped)',
           items: taskItems
         }]
       : []),

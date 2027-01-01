@@ -136,11 +136,53 @@ function select(id,label,items,current){
 function pager(start,len,total,size){
  return '<div class="between pad"><small>'+ (len? (start+1)+'–'+(start+len)+' of ':'')+total+' results</small><div class="actions">'+(start?'<button data-page="'+Math.max(0,start-size)+'">Previous</button>':'')+(start+len<total?'<button data-page="'+(start+size)+'">Next</button>':'')+'</div></div>';
 }
+function evidenceStatusText(s){
+ return s==='current'?'Current':s==='modified'?'Modified':s==='missing'?'Missing':s==='unavailable'?'Unavailable':s==='omitted'?'Status omitted':'No captured digest';
+}
+function evidenceStatusClass(s){
+ return s==='current'?'ev-current':s==='modified'||s==='missing'?'ev-alert':'ev-muted';
+}
+function applicabilityNote(x){
+ if(x.freshness==='unknown')return 'No captured evidence. Decision applicability has not been assessed.';
+ if(x.freshness==='current')return 'Supporting evidence bytes match. Decision applicability has not been assessed.';
+ const checks=Array.isArray(x.fileChecks)?x.fileChecks:[];
+ const reasons=[];
+ if(checks.some(c=>c.status==='modified')||((!checks.length||x.checksTruncated)&&x.freshness==='modified'))reasons.push('changed');
+ if(checks.some(c=>c.status==='missing')||((!checks.length||x.checksTruncated)&&x.freshness==='missing'))reasons.push('is missing');
+ if(checks.some(c=>c.status==='unavailable')||((!checks.length||x.checksTruncated)&&x.freshness==='unavailable'))reasons.push('is unavailable');
+ if(!reasons.length)return 'Requires review because supporting evidence changed or is unavailable.';
+ const summary=reasons.length===1?reasons[0]:reasons.length===2?reasons[0]+' or '+reasons[1]:reasons.slice(0,-1).join(', ')+', or '+reasons[reasons.length-1];
+ return 'Requires review because supporting evidence '+summary+'.';
+}
+function memoryEvidence(x){
+ const paths=Array.isArray(x.paths)?x.paths:[];
+ const checks=Array.isArray(x.fileChecks)?x.fileChecks:null;
+ const isDecision=x.tag==='decision';
+ let evidenceHtml='';
+ if(checks&&checks.length){
+  const byIdx=new Map(checks.map(c=>[c.pathIndex,c.status]));
+  const rows=paths.map((p,i)=>{
+   const st=byIdx.has(i)?byIdx.get(i):(x.checksTruncated?'omitted':'unpinned');
+   return '<li class="ev-row"><code>'+esc(p)+'</code><span class="ev-state '+evidenceStatusClass(st)+'">'+esc(evidenceStatusText(st))+'</span></li>';
+  });
+  evidenceHtml='<ul class="ev-list" aria-label="Supporting evidence">'+rows.join('')+'</ul>';
+  if(x.checksTruncated)evidenceHtml+='<p class="ev-note">Partial per-file coverage: some evidence references could not be shown unambiguously. Aggregate state covers all references.</p>';
+ }else if(x.checksTruncated){
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">Per-file coverage incomplete: evidence references could not be mapped unambiguously. Aggregate state: '+esc(evidenceStatusText(x.freshness))+'.</p>';
+ }else if(x.freshness==='unknown'){
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">No captured evidence.</p>';
+ }else{
+  evidenceHtml=(paths.length?facts(paths):'')+'<p class="ev-note">Per-file status unavailable from this response (aggregate: '+esc(evidenceStatusText(x.freshness))+').</p>';
+ }
+ return '<h3>'+(isDecision?'Decision':'Record')+'</h3><p>'+esc(x.text)+'</p>'+
+  '<h3>Supporting evidence</h3>'+evidenceHtml+
+  '<h3>'+(isDecision?'Decision applicability':'Evidence review')+'</h3><p class="ev-note">'+esc(applicabilityNote(x))+'</p>';
+}
 function memories(){
  const m=data.memories;
  if(!m)return empty('Memory history unavailable.');
  return '<div class="filters"><input type="search" id="query" placeholder="Search memories and paths" aria-label="Search memories" value="'+esc(query)+'">'+select('category','Category',[['','All categories'],...m.categories.map(c=>[c,c])],category)+select('state','Memory state',[['','All states'],['active','Active'],['superseded','Superseded']],state)+'</div>'+
- panel('Memory history',m.records.map(x=>'<details data-key="'+esc(x.id)+'"><summary>'+icon(x.tag)+'<div style="flex:1"><div class="between">'+tag(x.tag)+time(x.timestamp)+'</div><p>'+esc(x.text)+'</p><small>'+esc(cap(x.state))+' · Evidence '+esc(x.freshness)+'</small></div></summary><div class="details">'+code(x.id)+facts(x.paths)+facts(x.tags)+'</div></details>').join('')||empty(query||category||state?'No matches. Try another search or filter.':'No saved memories yet. Use hypersabmemory remember --help to get started.'),'')+pager(offset,m.records.length,m.total,24);
+ panel('Memory history',m.records.map(x=>'<details data-key="'+esc(x.id)+'"><summary>'+icon(x.tag)+'<div style="flex:1"><div class="between">'+tag(x.tag)+time(x.timestamp)+'</div><p>'+esc(x.text)+'</p><small>'+esc(cap(x.state))+' · Evidence '+esc(x.freshness)+(x.freshness==='unknown'?'':' (bytes only)')+'</small></div></summary><div class="details">'+memoryEvidence(x)+'<h3>Metadata</h3><p>'+code(x.id)+'</p>'+facts(x.tags)+'</div></details>').join('')||empty(query||category||state?'No matches. Try another search or filter.':'No saved memories yet. Use hypersabmemory remember --help to get started.'),'')+pager(offset,m.records.length,m.total,24);
 }
 function files(t){
  return (t.alerts||[]).map(a=>'<p>'+tag(a.status==='DRIFTED'?'Changed':a.status)+' '+code(a.path)+'</p>').join('')||'<p>No captured sources.</p>';
@@ -173,11 +215,37 @@ function continuity(){
 function historyView(){
  return panel('Recent Git checkpoints',(data.history||[]).map((h,i)=>'<details data-key="'+esc(h.hash)+'"><summary>'+icon('branch')+'<div><h3>'+esc(h.message)+'</h3><small>'+esc(h.date)+' · '+code(h.hash)+'</small></div></summary><div class="details"><div class="actions"><button data-diff="'+esc(h.hash)+'">Compare with HEAD</button><button class="danger" data-reset="'+esc(h.hash)+'">Roll back…</button></div><pre hidden></pre></div></details>').join('')||empty('No Git checkpoints available. Open a repository with commits to inspect its history.'));
 }
+function inspector(){
+ return '<section class="panel pad" id="inspector"><h2>Context inspector</h2><p>Run a current read. Only counts and local result numbers appear here.</p>'+
+ '<form id="inspect"><label>Read<select name="route">'+['dashboard','query','memory','graph','query_evidence','task_grounded_query','idle','full','list','handoff'].map(r=>'<option>'+r+'</option>').join('')+'</select></label>'+
+ '<label>Query<input name="query" maxlength="512" autocomplete="off"></label><label>Task ID<input name="taskId" maxlength="512" autocomplete="off"></label><label>Expected ID<input name="expected" maxlength="512" autocomplete="off"></label><button type="submit">Inspect</button></form>'+
+ '<div id="inspection" role="status">Choose a read and enter a query. Full and handoff need no query.</div></section>';
+}
+$('body').addEventListener('submit',async e=>{
+ if(e.target.id!=='inspect')return;
+ e.preventDefault();
+ const out=$('inspection'),btn=e.target.querySelector('button');
+ btn.disabled=true;out.textContent='Inspecting current workspace...';
+ try{
+  const body=Object.fromEntries(Array.from(new FormData(e.target)).filter(pair=>pair[1]));
+  const response=await fetch('/api/inspect',{method:'POST',headers:{'Content-Type':'application/json','x-hypersabmemory':'dashboard'},body:JSON.stringify(body)});
+  const r=await response.json();
+  if(!response.ok){out.textContent=r.delivered?.next||'Check the query and task ID for this read.';return}
+  if(r.outcome==='READ_FAILED'){out.textContent='Read unavailable. Check workspace health and task ID.';return}
+  const d=r.delivered;
+  out.innerHTML='<div class="between"><strong>'+esc(r.outcome)+'</strong><small>'+r.durationMs.toFixed(2)+' ms &middot; '+d.estimatedTokens+' estimated tokens</small></div><p>'+esc(d.next)+'</p>'+
+   r.stages.map(s=>'<details><summary>'+esc(s.stage)+' &middot; '+s.atMs.toFixed(2)+' ms'+(s.candidates!=null?' &middot; '+s.candidates+' candidates':'')+(s.reason?' &middot; '+esc(s.reason):'')+'</summary>'+
+   (s.rows?'<p>'+esc(s.precedence)+'</p><table><thead><tr><th>Rank</th><th>Member</th><th>Path hit</th><th>Raw</th><th>Adjusted</th></tr></thead><tbody>'+s.rows.map(row=>'<tr><td>'+row.rank+'</td><td>'+row.member+'</td><td>'+(row.exactPath?'Yes':'No')+'</td><td>'+row.raw.toFixed(3)+'</td><td>'+row.adjusted.toFixed(3)+'</td></tr>').join('')+'</tbody></table>':'')+
+   '<pre>'+esc(JSON.stringify(s,null,2))+'</pre></details>').join('')+
+   '<details><summary>Output membership</summary><pre>'+esc(JSON.stringify(d,null,2))+'</pre></details>'+(r.truncated?'<small>Details truncated</small>':'');
+ }catch{out.textContent='Inspector unavailable. Retry after checking the dashboard connection.'}
+ finally{btn.disabled=false}
+});
 function diagnostics(){
  const g=data.graph,s=data.swarm;
  const traces=data.traces?.traces||[];
  const picker=select('trace','Filter traces',[['','All recent tasks'],...traces.map(t=>[t.shortId,t.shortId])],traceId);
- return '<div class="stack">'+budget()+'<details class="panel" data-key="context"><summary>Context header</summary><div class="details"><pre>'+esc(data.context?.header||'Unavailable')+'</pre></div></details>'+
+ return '<div class="stack">'+inspector()+budget()+'<details class="panel" data-key="context"><summary>Context header</summary><div class="details"><pre>'+esc(data.context?.header||'Unavailable')+'</pre></div></details>'+
  panel('Task measurements',(data.tasks?.tasks||[]).map(t=>entry('Tasks',code(t.shortId)+'<p>'+t.estimatedTokens+' capsule tokens · '+plural(t.receipt.verifiedPins,'verified pin')+' · '+t.staleSourceCount+' changed</p><small>'+t.receipt.estimatedColdReadTokensAvoided+' estimated tokens avoided · '+t.receipt.recoveryMs+' ms recovery</small>')).join('')||empty('No task measurements.'))+
  '<section class="panel pad" id="relay-trace-timeline"><div class="between"><h2>Execution traces</h2>'+picker+'</div>'+renderTraceTimeline(data.traces,traceId)+'</section>'+
  panel('Structural graph',g?.nodes.length?'<div class="details">'+g.nodes.map(n=>'<p>'+code(n.name)+' · '+esc(n.type)+' '+esc((n.dependencies||[]).join(', '))+'</p>').join('')+'</div>':empty('No indexed graph available.'),g?'<small>'+g.nodes.length+' nodes · '+g.edges.length+' edges</small>':'')+
@@ -197,8 +265,10 @@ function render(){
  $('error').hidden=!errors.length;
  $('error').textContent=errors.length?'Unable to update '+errors.join(', ')+'. Use Refresh to retry.':'';
  $('branch').textContent=r?.observed?.git?.branch||'';
+ const existing=tab==='Diagnostics'&&$('inspector');
  area.innerHTML=({Overview:overview,Memories:memories,Tasks:tasks,Continuity:continuity,History:historyView,Diagnostics:diagnostics,Settings:settings})[tab]();
- for(const el of area.querySelectorAll('details')){
+ if(existing){$('inspector').replaceWith(existing);if(existing.contains(active))active.focus({preventScroll:true})}
+ for(const el of area.querySelectorAll('details[data-key]')){
   el.open=opened.has(el.dataset.key);
   if(focused===el.dataset.key)el.querySelector('summary').focus({preventScroll:true});
  }
@@ -233,7 +303,7 @@ $('rollback').onclick=async()=>{
  $('rollback').disabled=true;
  try{
   const res=await fetch('/api/rollback',{method:'POST',headers:{'Content-Type':'application/json','x-hypersabmemory':'dashboard'},body:JSON.stringify({hash})});
-  if(!(await res.json()).ok)throw Error();
+  const result=await res.json();if(!result.ok){notify(result.error||"Rollback refused. Check the Git workspace.");return}
   notify('Restored '+hash);await refresh();
  }catch{notify('Rollback failed. Check the Git workspace.')}
  finally{$('rollback').disabled=false;$('confirm').close()}

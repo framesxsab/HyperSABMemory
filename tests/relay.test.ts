@@ -540,3 +540,103 @@ it('uses deterministic word-boundary matching without semantic inference', () =>
   expect(projection.allowsStatement('Rationale: Keep v10')).toBe(true);
   expect(projection.allowsStatement('Rationale: Migrate to v1beta')).toBe(true);
 });
+
+it('qualifies VERIFIED, DRIFTED, and SUPERSEDED decision pin lines by scope without retiring separate task copies', () => {
+  const { root, save, ledger } = fixture();
+  mkdirSync(join(root, 'src'), { recursive: true });
+  mkdirSync(join(root, 'docs'), { recursive: true });
+  const statement = 'Use flat rate 5% for discountRule.';
+  save('src/discount.ts', 'export const rate = 0.05;\n');
+  save('docs/discount.md', `Decision: ${statement}\n`);
+
+  const engine = new TemporalMemoryEngine(root);
+  const mem = engine.remember('decision', statement, [], {
+    artifacts: ['src/discount.ts', 'docs/discount.md']
+  });
+  engine.supersedeDecision(mem.id, {
+    content: 'Use tiered discount table.',
+    reason: 'Policy updated in workspace memory'
+  });
+
+  // Task independently holds the same statement with current matching file pins.
+  const task = ledger.create({
+    goal: 'Keep discount rule aligned',
+    acceptanceCriteria: ['verify'],
+    sourceRefs: ['src/discount.ts', 'docs/discount.md'],
+    decisions: [statement]
+  });
+
+  const restored = restoreTaskContext(root, task);
+  expect(restored.decisionPins).toEqual([
+    { decision: statement, classification: 'VERIFIED', paths: ['docs/discount.md'] }
+  ]);
+  expect(restored.decisionsStatus).toBe('reported_unverified');
+  // CLI rendering must qualify byte-match scope and never claim the decision itself is verified.
+  const cliShow = execFileSync(process.execPath, [resolve('dist/cli/index.js'), 'task', 'show', task.id], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  expect(cliShow).toContain('VERIFIED · linked task file matches · decision unassessed · ' + statement);
+  expect(cliShow).toContain('VERIFIED (bytes match) · src/discount.ts');
+  expect(cliShow).toContain('pins match');
+  expect(cliShow).not.toContain('VERIFIED · decision pins for ');
+
+  // Unlinked decision falls back to task file pins and labels that scope accurately.
+  const unlinkedTask = ledger.create({
+    goal: 'Unlinked decision scope',
+    acceptanceCriteria: ['verify'],
+    sourceRefs: ['src/discount.ts'],
+    decisions: ['Retry limit stays 3']
+  });
+  const cliUnlinked = execFileSync(process.execPath, [resolve('dist/cli/index.js'), 'task', 'show', unlinkedTask.id], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  expect(cliUnlinked).toContain('VERIFIED · task file bytes match · decision unassessed · Retry limit stays 3');
+
+  // Missing file and unresolved conflict produce accurate DRIFTED reasons.
+  const missingTask = ledger.create({
+    goal: 'Missing evidence check',
+    acceptanceCriteria: ['verify'],
+    sourceRefs: ['src/discount.ts'],
+    decisions: ['Keep missing check']
+  });
+  rmSync(join(root, 'src/discount.ts'));
+  const cliMissing = execFileSync(process.execPath, [resolve('dist/cli/index.js'), 'task', 'show', missingTask.id], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  expect(cliMissing).toContain('DRIFTED (missing) · src/discount.ts');
+  expect(cliMissing).toContain('DRIFTED · task evidence missing · decision unassessed · Keep missing check');
+
+  const conflictTask = ledger.create({
+    goal: 'Conflict check',
+    acceptanceCriteria: ['verify'],
+    sourceRefs: ['docs/discount.md'],
+    decisions: [statement],
+    openIssues: ['Conflicting pricing requirements reported']
+  });
+  const cliConflict = execFileSync(process.execPath, [resolve('dist/cli/index.js'), 'task', 'show', conflictTask.id], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  expect(cliConflict).toContain('DRIFTED · task conflict unresolved · decision unassessed · ' + statement);
+
+  // Task-local retirement clarifies task scope while preserving the SUPERSEDED prefix.
+  const claimed = ledger.claimWithSession({ taskId: task.id, agentId: 'tester' });
+  ledger.checkpoint({
+    taskId: task.id,
+    agentId: 'tester',
+    sessionId: claimed.leaseSession.sessionId,
+    leaseToken: claimed.leaseSession.leaseToken,
+    expectedRevision: claimed.task.revision,
+    leaseGeneration: claimed.task.leaseGeneration,
+    supersededDecisions: [statement]
+  });
+  const cliSuperseded = execFileSync(process.execPath, [resolve('dist/cli/index.js'), 'task', 'show', task.id], {
+    cwd: root,
+    encoding: 'utf8'
+  });
+  expect(cliSuperseded).toContain(`SUPERSEDED · decision pins for ${statement}`);
+  expect(cliSuperseded).toContain('task-scoped; separate from workspace memory');
+}, 30000);

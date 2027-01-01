@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Temporal Persistent Memory Layer
  * Serves as the persistent reference memory engine, maintaining cross-session state,
@@ -505,9 +506,9 @@ export class TemporalMemoryEngine {
    * Searches persistent memory records by query (active facts only).
    */
   public query(searchTerm: string, limit: number = 25): MemoryRecord[] {
-    return this.store.search(searchTerm)
-      .filter((record) => (record.status ?? 'active') === 'active')
-      .slice(0, limit);
+    const matches = this.store.search(searchTerm).filter(record => (record.status ?? 'active') === 'active');
+    observe('substring', () => ({ candidates: matches.length, limit, excluded: Math.max(0, matches.length - limit) }));
+    return matches.slice(0, limit);
   }
 
   /**
@@ -625,7 +626,9 @@ export class TemporalMemoryEngine {
     if (existing.category !== incoming.category) return false;
     if ((existing.tags ?? []).includes(SEED_TAG)) return false;
 
-    const normField = (value?: string) => (value ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+    // Preserve case and exact internal whitespace so code-sensitive identifiers,
+    // case-sensitive paths, and quoted literals are never silently merged.
+    const normField = (value?: string) => (value ?? '').trim();
     // Automatic supersession is restricted to genuine normalized duplicates with equivalent
     // structured metadata. Materially different facts (including shared prefixes, embedded
     // shorter statements, or differing tags/evidence/guidance) require explicit supersession

@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.10.0-preview.2",
+  "evaluatedAt": "2026-12-30T14:25:00.000Z",
+  "qualifiedArtifactRunId": "52767048508",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52767048508",
+  "candidateCommit": "96e9ebd43468fe80717b2f45b7d5e7dfde0f383c",
+  "artifactId": "sha256:6d0ead5b397b93f026f59d60e753256fa4f65e89d78f641c586faa0062697ee6",
+  "tarballSha256": "6d0ead5b397b93f026f59d60e753256fa4f65e89d78f641c586faa0062697ee6",
+  "tarballIntegrity": "sha512-gGWqhKLIRTpSokrJltH+i74vkrDCycaUm6Cu5rBJ+lBwVEQiKBMfiLU8D6x7ts64bT0scO03yyPlIvypOTJ80Q==",
+  "contentManifestSha256": "8bd9276e91ae7dc6b434a46b200a6b3c7a646a9edac1eeef3c94b942502e0429",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 79,
+  "srcTreeSha256": "c3d6016398af7f1bb269f5867eeb7fb7366ba48bfd152b6eae071c899c0a339e",
+  "srcTreeFormat": "git-ls-tree-sha256",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "52767038723",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52767038723",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ],
+      "note": "Clean first-try 9/9 CI matrix pass (52767038723) and 3/3 Release qualification pass (52767048508) on 96e9ebd43468fe80717b2f45b7d5e7dfde0f383c. All 5 README dashboard screenshot URLs (3 pinned to 8b4e1aa, dashboard-inspector.png pinned to aea2a12, dashboard-memories-evidence.png pinned to 40dd36b) verified HTTP 200 image/png."
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "89/89 files, 892 passed | 1 skipped (893) on ubuntu-latest (node 24, 127.40s); 89/89 files, 893/893 passed locally on Windows (node 22.14.0, clean npm ci)",
+      "memoryBench": "8/8 tests (1/1 file passed, 641ms hosted; 3.95s local)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.138 ms, p95 0.288 ms, estimatedTokens 276/1500 (hosted ubuntu node 24)",
+      "packageSmoke": "hypersabmemory@1.10.0-preview.2 (786,553 bytes canonical Linux tarball, 300 entries, includes dashboard-inspector.png and dashboard-memories-evidence.png, 0 relayProof entries, 0 vocabulary scripts)"
+    },
+    "evidenceTransparencyVerification": {
+      "passed": true,
+      "conflictingCopy": "6/6 scenarios (SCN-127..SCN-132): 0/6 unqualified VERIFIED decision pins, 0/6 retired workspace records in active retrieval, 6/6 qualified with decision unassessed, <= 600 tokens",
+      "partialTaskRetirement": "6/6 scenarios (SCN-067..SCN-072): 0/6 retired clauses active, 6/6 surviving clauses preserved",
+      "heldOutValidation": "275/275 direct source change-presence and 42/42 document-change cases (6/6 disappearance as missing)",
+      "installedEightStepWorkflow": "PASS against installed tarball (remember --pin-evidence -> edit policy doc -> /api/memories current+modified -> handoff uncertainty -> supersede -> memory-history preserves original hashes)",
+      "zeroExtraFilesystemReads": "PASS on 24-row /api/memories page (baseline {reads:4, opens:52, stats:48, lstats:96} vs candidate {reads:4, opens:52, stats:48, lstats:96})",
+      "canonicalTarballChecks": "PASS against downloaded Linux tarball (version 1.10.0-preview.2, Status omitted present in HTML, /api/inspect includeProvenance HTTP 400 and ordinal-only, handoff taskId TASK_SCOPE_UNSUPPORTED, MCP full 18 / relay 4 tools)"
+    },
+    "packagedDashboardVerification": {
+      "passed": true,
+      "standaloneNoWatcher": true,
+      "browserVerification": "PASS via headless Google Chrome CDP on 1280x800 and 390x844 in dark and light themes (0 console/page errors, 0 horizontal overflow, WCAG AA+ contrast >= 7.63:1 dark / >= 6.22:1 light, Tab/Enter/Space keyboard toggle, non-color status labels, forgotten canary excluded)"
+    },
+    "interruptedWritesAndConcurrency": {
+      "passed": true,
+      "stoppedWriterInterruptions": "6/6 (3 before rename, 3 after rename): 0 ACKs on interrupted forget, 0 resurrections on reopen 1 & reopen 2 after explicit PID-pinned stale-lock recovery",
+      "concurrentSixWriterBursts": "3/3 bursts (18/18 acknowledged distinct inserts preserved, 0 lost)"
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.9.1",
+        "1.10.0-preview.1"
+      ],
+      "note": "Verified locally against both published npm releases (published task ledger fixtures)."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "note": "Verified locally on clean build (2/2 iterations, 81/81 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "production": "npm audit --omit=dev: 0 vulnerabilities",
+      "all": "npm audit --audit-level=moderate: 0 vulnerabilities"
+    },
+    "hostedReleasePreflight": {
+      "passed": true,
+      "verdict": "RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)",
+      "gatesPassed": 5,
+      "gatesTotal": 5
+    }
+  }
+}

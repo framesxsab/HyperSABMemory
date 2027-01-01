@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 3,
+  "profile": "HyperSABMemory Developer Preview",
+  "releaseChannel": "preview",
+  "targetVersion": "1.10.0-preview.1",
+  "evaluatedAt": "2026-12-29T21:11:00.000Z",
+  "qualifiedArtifactRunId": "52611742771",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52611742771",
+  "candidateCommit": "b4e6a571dfb1fea1f36f61ea59ce4b20a9b01241",
+  "artifactId": "sha256:3f7a47f559491255c0ff20c3e976eeaf52351b4aa97c3adf6effcab0e63f3b79",
+  "tarballSha256": "3f7a47f559491255c0ff20c3e976eeaf52351b4aa97c3adf6effcab0e63f3b79",
+  "tarballIntegrity": "sha512-piLxi3jo0dxOLvgBY6UlZ1P5QI0g2VNZIL/of/aaf+iBl2ADsLghS0TR3FKl1aJ7I/megk7flZypHS3OrYt9SA==",
+  "contentManifestSha256": "3accff32294a7f73bead0e2c5f3fe3af08537694e342ce2aad2316a901b89fa9",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 79,
+  "srcTreeSha256": "e88777526d314b391761bcd3fafabfdd3728aa42037684eb6519704fb99adf5f",
+  "previewVerification": {
+    "ciMatrix": {
+      "passed": true,
+      "ciWorkflowRunId": "52611744428",
+      "ciWorkflowUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/52611744428",
+      "ciLanesPassed": 9,
+      "ciLanesTotal": 9,
+      "lanesPassed": 3,
+      "lanesTotal": 3,
+      "runners": [
+        "ubuntu-latest (node 24)",
+        "macos-latest (node 24)",
+        "windows-latest (node 24)"
+      ],
+      "note": "Clean first-try 9/9 CI matrix pass (52611744428) and 3/3 Release qualification pass (52611742771) on b4e6a571dfb1fea1f36f61ea59ce4b20a9b01241. All 4 README dashboard screenshot URLs (3 pinned to 8b4e1aa, dashboard-inspector.png pinned to aea2a12) verified HTTP 200 image/png."
+    },
+    "qualifiedUbuntuGates": {
+      "passed": true,
+      "gatesPassed": 5,
+      "gatesTotal": 5,
+      "fullSuite": "89/89 files, 888 passed | 1 skipped (889) on ubuntu-latest (node 24, 90.30s); 89/89 files, 889/889 passed locally on Windows (node 22.14.0, f9fa8a5)",
+      "memoryBench": "8/8 tests (1/1 file passed, 383ms)",
+      "retrievalBaseline": "recallAt5 1, staleLeaks 0, p50 0.083 ms, p95 0.150 ms, estimatedTokens 276/1500",
+      "packageSmoke": "hypersabmemory@1.10.0-preview.1 (721,876 bytes, 299 files, 0 relayProof entries, 0 vocabulary scripts)"
+    },
+    "canonicalTarballParity": {
+      "passed": true,
+      "checksPassed": 29,
+      "checksTotal": 29,
+      "defaultFullTools": 18,
+      "optInFullTools": 19,
+      "relayTools": 4,
+      "defectChecks": "idle/full/handoff rendered membership DELIVERED and handoff taskId rejected TASK_SCOPE_UNSUPPORTED across CLI, fast stdio MCP, SDK MCP, and Dashboard /api/inspect; 5-minute preview walkthrough passed in fresh disposable repo"
+    },
+    "packagedDashboardVerification": {
+      "passed": true,
+      "standaloneNoWatcher": true,
+      "gitHeadUnchanged": true,
+      "browserVerification": "PASS via headless Chrome CDP against installed canonical tarball (full header complete_facts_only DELIVERED members [1,2], handoff taskId rejection message, mobile 390px no horizontal overflow, 0 runtime exceptions)"
+    },
+    "performanceComparison10k": {
+      "passed": true,
+      "baselineVersion": "1.9.1",
+      "pairs": 20,
+      "balancedOrder": "10 AB / 10 BA",
+      "qualityParityPairs": 20,
+      "baselineWarmP95MedMs": 6.758,
+      "candidateDisabledWarmP95MedMs": 6.555,
+      "deltaMedianMs": -0.203,
+      "deltaPct": -3.01,
+      "limitMs": 0.338,
+      "bootstrap95CiMs": [-1.168, 0.652],
+      "bootstrap95CiPct": [-17.17, 10.03],
+      "pairDiffMedianMs": -0.002,
+      "pairDiffMeanMs": -0.028,
+      "pairDiffSdMs": 1.198,
+      "coldMedianDeltaMs": -1.981,
+      "hostCpuBusyRange": "15.8% to 38.4%",
+      "note": "Point estimate passes original max(0.25 ms, 5%) gate; 95% bootstrap CI still crosses +0.338 ms under Windows host CPU jitter. Does not prove zero overhead. Vocabulary expansion remains offline and unshipped."
+    },
+    "upgradeRegression": {
+      "passed": true,
+      "versions": [
+        "1.4.0",
+        "1.4.1",
+        "1.5.0-preview.1",
+        "1.8.0",
+        "1.9.0-preview.1",
+        "1.9.1"
+      ],
+      "note": "Verified locally against all 6 published npm releases including v1.9.1."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 81,
+      "note": "Verified locally (2/2 iterations, 81/81 tests each, 0 failures)."
+    },
+    "dependencyAudit": {
+      "command": "npm audit --audit-level=moderate",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    },
+    "localReleasePreflight": {
+      "passed": true,
+      "verdict": "RELEASE ELIGIBLE — PREFLIGHT PASSED (PREVIEW)",
+      "gatesPassed": 5,
+      "gatesTotal": 5
+    }
+  }
+}

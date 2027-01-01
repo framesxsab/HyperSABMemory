@@ -257,4 +257,71 @@ describe('HyperSABMemory — handoff command (F2)', () => {
     await expect(buildHandoffBrief(dir, { taskId: task.id })).rejects.toThrow(/requires --surgical/);
     await expect(buildHandoffBrief(dir, { sliceMode: 'framing-only' })).rejects.toThrow(/requires --surgical/);
   });
+
+  it('separates task scope from workspace memory when a retired workspace decision remains on a task with matching pins', async () => {
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'webhook.ts'), 'export const retry = true;\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'docs.md'), 'Decision: Reuse delivery ID on retry.\n', 'utf8');
+
+    const engine = new TemporalMemoryEngine(dir);
+    const oldMem = engine.remember('decision', 'Reuse delivery ID on retry.', [], {
+      artifacts: ['src/webhook.ts', 'docs.md']
+    });
+    engine.supersedeDecision(oldMem.id, {
+      content: 'Generate a fresh delivery ID per attempt.',
+      reason: 'Policy updated'
+    });
+
+    const ledger = new TaskLedger(dir);
+    ledger.create({
+      goal: 'Keep webhook retries safe',
+      acceptanceCriteria: ['verify'],
+      sourceRefs: ['src/webhook.ts', 'docs.md'],
+      decisions: ['Reuse delivery ID on retry.']
+    });
+
+    const brief = await buildHandoffBrief(dir);
+    expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
+    expect(brief).toContain('## Active tasks (task-scoped)');
+    expect(brief).toContain('## Top active facts (workspace memory, unverified)');
+    expect(brief).toContain('VERIFIED · linked task file matches · decision unassessed · Reuse delivery ID on retry.');
+    expect(brief).not.toContain('VERIFIED · decision pins for ');
+    // Superseded workspace record stays out of Top active facts, while replacement is present.
+    const factsSection = brief.split('## Top active facts')[1] ?? '';
+    expect(factsSection).toContain('Generate a fresh delivery ID per attempt.');
+    expect(factsSection).not.toContain('Reuse delivery ID on retry.');
+  });
+
+  it('keeps surviving task clauses and qualifies scope under partial task retirement', async () => {
+    const dir = tmpDir();
+    initFixtureRepo(dir);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'policy.ts'), 'export const mode = "strict";\n', 'utf8');
+
+    const ledger = new TaskLedger(dir);
+    const created = ledger.create({
+      goal: 'Update policy rules',
+      acceptanceCriteria: ['verify'],
+      sourceRefs: ['src/policy.ts'],
+      decisions: ['Retire legacy retry.', 'Keep strict timeout.']
+    });
+    const claimed = ledger.claimWithSession({ taskId: created.id, agentId: 'dev-a' });
+    ledger.checkpoint({
+      taskId: created.id,
+      agentId: 'dev-a',
+      sessionId: claimed.leaseSession.sessionId,
+      leaseToken: claimed.leaseSession.leaseToken,
+      expectedRevision: claimed.task.revision,
+      leaseGeneration: claimed.task.leaseGeneration,
+      supersededDecisions: ['Retire legacy retry.']
+    });
+
+    const brief = await buildHandoffBrief(dir);
+    expect(TokenCompressor.estimateTokens(brief)).toBeLessThanOrEqual(600);
+    expect(brief).toContain('SUPERSEDED · decision pins for Retire legacy retry.');
+    expect(brief).toContain('VERIFIED · task file bytes match · decision unassessed · Keep strict timeout.');
+    expect(brief).not.toContain('VERIFIED · decision pins for ');
+  });
 });

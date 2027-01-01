@@ -1,5 +1,26 @@
 # HyperSABMemory Architecture
 
+## Reliability changes (v1.10.0)
+
+Ordinary JSON writes flush an intent before touching the temporary payload. A marked temporary file is excluded from fallback. Existing unmarked legacy files retain their recovery behavior. Process interruption tests do not establish physical power-loss guarantees.
+
+Swarm mutations reload state under the file lock. A bound acquisition can only renew a live matching session and generation. New generations are allocated only for fresh acquisitions. The instance remembers ownership after persistence succeeds. Both MCP transports expose `generation` as the wire field for the engine's `expectedGeneration`. This cooperative protocol is separate from SQLite task leases.
+
+
+## Context Intelligence & Evidence Transparency (v1.10.0)
+
+The idle renderer reports its returned record. Full headers use request-local fact ranges and the retained prefix length. Handoff uses the final selected facts section. Minimal line reassembly has unavailable provenance. Task selectors fail validation before workspace-wide reads.
+
+AsyncLocalStorage binds one RequestObserver to an explicit inspector call. Existing CLI selectors, SDK and fast stdio dispatch, dashboard fusion, evidence checks and compact rendering emit bounded observations. The inspector serializes counts and numeric identities, never raw evidence. Storage and normal tool contracts stay unchanged. See [workflow](docs/WORKFLOWS.md).
+
+### Evidence transparency on loopback `/api/memories` and relay rendering
+
+`buildMemoryFileChecks` in `src/server/dashboardServer.ts` reuses the single existing `evaluateMemoryEvidence` assessment per returned row in `GET /api/memories` with **zero extra filesystem reads**, no new HTTP route, no storage migration, and no changes to `src/harness/inspectRequest.ts`, `src/harness/requestTrace.ts`, `src/mcp/server.ts`, or `src/mcp/toolSchemas.ts`.
+
+- **Additive optional row contract**: memory rows may include `fileChecks?: Array<{ pathIndex: number; status: 'current' | 'modified' | 'missing' | 'unavailable' }>` and `checksTruncated?: boolean`. `pathIndex` is zero-based in the same row's redacted `paths` array (resolved internally while raw paths are available).
+- **Safety and bounds**: at most 16 unambiguous entries are emitted per row (`MAX_DASHBOARD_FILE_CHECKS = 16`). References whose redacted display labels collide, duplicate paths with conflicting statuses, unmapped paths, and overflow entries are omitted and set `checksTruncated: true`. Aggregate `freshness` continues to cover **all** references. Older clients ignore the additive fields; the dashboard client falls back cleanly when `fileChecks` is absent.
+- **Qualified relay and scope headings**: `formatRelay`, `formatPinLine`, `formatDecisionPinLine`, and `renderTaskCapsule` (`src/harness/taskContext.ts`) qualify `VERIFIED` lines as matching file bytes only (`VERIFIED (bytes match) · <path>`, `decision unassessed`), report specific `DRIFTED` causes (`bytes changed`, `missing`, `unavailable`, or task conflict/evidence reason), report `pins match` in the receipt, and keep compact `SUPERSEDED · <path>` / `SUPERSEDED · decision pins for <decision>` prefixes so 600-token handoff budgets stay intact. `buildForwardBrief` (`## Active tasks (task-scoped)` in `src/cli/handoffCommand.ts`) and `task show` (`src/cli/taskCommands.ts`) clarify task-vs-workspace separation without altering `restoreTaskContext` or `src/harness/taskProjection.ts` classification semantics.
+
 ### Task lease transitions
 
 Creation starts at revision 1 and generation 0. Every acquisition increments both, including reacquisition by the same agent. Renewal keeps the generation and increments revision; release clears ownership and increments revision. A checkpoint requires the current unexpired owner, generation and revision, then increments revision. Reported completion also clears ownership and requires evidence and checks. Expiry alone changes no persisted fields; the next acquisition advances the generation. The ledger is distinct from the restored capsule, and unrepresentable capsule state is rejected rather than truncated.
@@ -31,7 +52,7 @@ Test files enter the TypeScript binding step only when a relative named import c
 2. Explicit memories and current store mutations are serialized through the local file lock. `remember()` writes its new record and any duplicate supersedes as one transaction; persistence errors reach the caller.
 3. At request time, the harness combines current workspace/Git state with the compact memory context and compresses to the configured default limit.
 4. MCP memory queries rank active JSON records with BM25. Optional graph results come from the external graph input; context is not cached across workspace changes.
-5. `Memory.md` is a human-readable projection of memory records. The JSON store is authoritative for persisted records.
+5. Authored `Memory.md` is historical. Automatic projection is retired. The JSON store is authoritative for persisted records.
 
 Active-record reads refresh from the JSON store so another process's changes are visible. BM25 reuses bounded, workspace-keyed tokenization derived from exact record text; source evidence is independently re-read and hashed for every grounded query. General grounded queries may assert narrowly verified declarations, exact quotations, unambiguous top-level JSON scalar values, and exact source-recorded decision/rationale lines; lexical similarity alone never verifies a claim.
 

@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Quad-Hybrid Search Engine
  * Combines structural knowledge graph nodes, temporal memory records,
@@ -199,6 +200,12 @@ interface CorpusIndex {
 }
 
 const FRESHNESS_HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function termScore(tf: number, df: number, length: number, stats: CorpusStats) {
+  const idf = Math.log(1 + (stats.n - df + 0.5) / (df + 0.5));
+  const denominator = tf + BM25_K1 * (1 - BM25_B + BM25_B * (length / (stats.avgLen || 1)));
+  return idf * ((tf * (BM25_K1 + 1)) / denominator);
+}
 
 export class HybridSearchEngine {
   private memory: Pick<TemporalMemoryEngine, 'getActive'>;
@@ -448,9 +455,7 @@ export class HybridSearchEngine {
           const frequency = cached.termFrequency.get(token) ?? 0;
           if (!frequency) continue;
           const documentFrequency = stats.docFreq.get(token) ?? 0;
-          const idf = Math.log(1 + (stats.n - documentFrequency + 0.5) / (documentFrequency + 0.5));
-          const denominator = frequency + BM25_K1 * (1 - BM25_B + BM25_B * (documentLength / (stats.avgLen || 1)));
-          bm25Score += idf * ((frequency * (BM25_K1 + 1)) / denominator);
+          bm25Score += termScore(frequency, documentFrequency, documentLength, stats);
         }
         if (bm25Score + exactPhraseBoost <= 0) return null;
         const exactPathMatch = cached.lowerPaths.some(artifact => containsPath(pathQuery, artifact, !artifact.includes('/')) || containsPath(pathQuery, artifact.split('/').at(-1)!, true));
@@ -480,9 +485,15 @@ export class HybridSearchEngine {
       })
       .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     const maximumScore = scored.reduce((maximum, entry) => Math.max(maximum, entry.score), 1);
+    type Rank = typeof scored[number] & { rankingScore: number };
+    const compare = (a: Rank, b: Rank) =>
+      Number(b.exactPathMatch) - Number(a.exactPathMatch) ||
+      b.runtimeIdentifierCount - a.runtimeIdentifierCount ||
+      b.identifierDefinitions.length - a.identifierDefinitions.length ||
+      b.rankingScore - a.rankingScore;
     const ranked = scored
       .map(entry => ({ ...entry, rankingScore: entry.score / maximumScore + entry.pathCoverage + entry.contextBoost }))
-      .sort((a, b) => Number(b.exactPathMatch) - Number(a.exactPathMatch) || b.runtimeIdentifierCount - a.runtimeIdentifierCount || b.identifierDefinitions.length - a.identifierDefinitions.length || b.rankingScore - a.rankingScore);
+      .sort(compare);
     const paths = new Set<string>();
     for (const entry of ranked) for (const artifact of entry.cached.normalizedPaths) paths.add(artifact);
     const links = new Map<string, Set<string>>();
@@ -531,7 +542,37 @@ export class HybridSearchEngine {
         const relationship = anchors.reduce((sum, anchor, index) => sum + (normalized.some(artifact => anchor.has(artifact)) ? 1 / (index + 1) : 0), 0);
         return relationship ? { ...entry, rankingScore: entry.rankingScore + 0.3 * relationship } : entry;
       })
-      .sort((a, b) => Number(b.exactPathMatch) - Number(a.exactPathMatch) || b.runtimeIdentifierCount - a.runtimeIdentifierCount || b.identifierDefinitions.length - a.identifierDefinitions.length || b.rankingScore - a.rankingScore) : ranked;
+      .sort(compare) : ranked;
+    observe('BM25', trace => {
+      const limitUsed = clampLimit(limit);
+      const position = trace.expected ? reranked.findIndex(e => e.record.id === trace.expected) : -1;
+      const active = trace.expected && snapshot.documents.some(d => d.record.id === trace.expected);
+      return {
+        active: stats.n, cacheHit: snapshot.reused, candidates: documents.length, ranked: reranked.length, limit: limitUsed,
+        excluded: stats.n - Math.min(limitUsed, reranked.length),
+        target: !trace.expected ? undefined : !active ? 'UNAVAILABLE' : position < 0 ? 'NO_LEXICAL_MATCH' : position >= limitUsed ? 'RESULT_LIMIT' : 'RANKED',
+        precedence: 'exact path > runtime definitions > definitions > adjusted score > stable posting order',
+        maximumScore, targetPosition: position >= 0 ? position + 1 : undefined, omittedRanks: Math.max(0, reranked.length - 5),
+        rows: reranked.slice(0, 5).map((e, i) => {
+          const initial = ranked.findIndex(x => x.record === e.record);
+          const next = reranked[i + 1];
+          const aheadBy = !next ? undefined : e.exactPathMatch !== next.exactPathMatch ? 'exact path' :
+            e.runtimeIdentifierCount !== next.runtimeIdentifierCount ? 'runtime definitions' :
+            e.identifierDefinitions.length !== next.identifierDefinitions.length ? 'identifier definitions' :
+            e.rankingScore !== next.rankingScore ? 'adjusted score' : 'stable order';
+          return { member: trace.member(e.record.id), aheadBy, rank: i + 1, initial: initial + 1,
+            exactPath: e.exactPathMatch, runtime: e.runtimeIdentifierCount, definitions: e.identifierDefinitions.length,
+            bm25: e.bm25Score, phrase: e.exactPhraseBoost, raw: e.score, path: e.pathCoverage,
+            context: e.contextBoost, links: e.rankingScore - ranked[initial].rankingScore, adjusted: e.rankingScore,
+            omittedTerms: Math.max(0, queryTokens.length - 8),
+            terms: queryTokens.slice(0, 8).map(term => {
+              const tf = e.cached.termFrequency.get(term) ?? 0;
+              const df = stats.docFreq.get(term) ?? 0;
+              return termScore(tf, df, e.cached.tokensLength, stats);
+            }) };
+        })
+      };
+    });
     const results = reranked
       .slice(0, clampLimit(limit))
       .map(({ cached, runtimeIdentifierCount: _runtimeIdentifierCount, contextBoost: _contextBoost, ...entry }) => {
@@ -552,7 +593,10 @@ export class HybridSearchEngine {
     const results: HybridSearchResult[] = [];
     for (const item of scored) {
       const dedupeKey = `${item.record.category}\0${item.record.content.toLowerCase().replace(/\s+/g, ' ').trim()}`;
-      if (seen.has(dedupeKey)) continue;
+      if (seen.has(dedupeKey)) {
+        observe('DUPLICATE', t => ({ member: t.member(item.record.id), target: t.expected === item.record.id }));
+        continue;
+      }
       seen.add(dedupeKey);
       results.push({
         score: item.rankingScore ?? item.score,
@@ -569,6 +613,7 @@ export class HybridSearchEngine {
     const graphData = this.graph.getGraphData();
     const results: HybridSearchResult[] = [];
 
+    observe('graph', () => ({ nodes: graphData.nodes.length, corrupt: !!graphData.corrupt, strategy: 'name or type substring' }));
     for (const node of graphData.nodes) {
       const nameLower = node.name.toLowerCase();
       const typeLower = node.type.toLowerCase();
@@ -601,6 +646,7 @@ export class HybridSearchEngine {
       });
     }
 
+    observe('RRF', () => ({ legs: legs.map(l => l.length), limit, constant: RRF_K, key: 'source + title' }));
     return Array.from(fused.values())
       .map(entry => ({ ...entry.result, score: entry.score }))
       .sort((a, b) => b.score - a.score)

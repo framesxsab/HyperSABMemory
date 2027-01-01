@@ -103,8 +103,8 @@ describe('TemporalMemoryEngine.remember — transactional persistence', () => {
     const canonical = 'Watcher floods the store with architecture facts per changed file';
     const variants = [
       canonical,
-      `  ${canonical.toUpperCase()}  `,
-      'Watcher   floods\tthe store with architecture facts per changed file'
+      `  ${canonical}  `,
+      ` ${canonical}`
     ];
     for (let i = 0; i < variants.length; i++) {
       seeder.set({
@@ -292,13 +292,13 @@ describe('TemporalMemoryEngine.remember — strict auto-supersession integrity (
     expect(engine.getActive()).toHaveLength(1 + variants.length);
     expect(engine.getInvalidationHistory()).toEqual([]);
 
-    // Equivalent metadata (case/whitespace differences and reordered tags/artifacts) DOES auto-supersede
-    const equivalent = engine.remember('decision', '  enable retry   backoff on transient http 503 responses. ', ['PROD', 'api'], {
-      intent: '  protect upstream gateway ',
+    // Equivalent metadata (trimmed whitespace and reordered tags/artifacts) DOES auto-supersede
+    const equivalent = engine.remember('decision', `  ${content} `, ['PROD', 'api'], {
+      intent: '  Protect upstream gateway ',
       artifacts: ['src/client.ts'],
       evidence: [{ path: 'src/client.ts', sha256: shaA.toUpperCase(), capturedAt, sourceKind: 'workspace_capture' }],
-      errorsAndFixes: 'fixed burst 503 failures',
-      nextSteps: 'verify jitter bounds'
+      errorsAndFixes: 'Fixed burst 503 failures',
+      nextSteps: 'Verify jitter bounds'
     });
 
     const reloaded = new TemporalMemoryEngine(workspace);

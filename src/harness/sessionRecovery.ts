@@ -787,18 +787,35 @@ export function captureSessionRecovery(
   const git = readGitState(workspaceDir);
 
   let allTasks: TaskRecord[] = [];
+  let ledgerUnreadable = false;
+  let ledgerErrorMessage: string | undefined;
   const warnings: string[] = [];
   if (snapState.status === 'corrupt') {
     warnings.push('Session recovery snapshot (.hypersabmemory/session_recovery.json) is corrupt or unreadable; continuing from authoritative task ledger and git.');
   }
 
-  try {
-    allTasks = new TaskLedger(workspaceDir).list();
-  } catch (err) {
-    if (fs.existsSync(path.join(workspaceDir, '.hypersabmemory', 'tasks.json'))) {
-      warnings.push(`Task ledger unreadable: ${redactSessionText(err instanceof Error ? err.message : String(err), 120)}`);
+  const stateDir = path.join(workspaceDir, '.hypersabmemory');
+  const hasPrimaryTasks = fs.existsSync(path.join(stateDir, 'tasks.json'));
+  const hasBackupTasks = fs.existsSync(path.join(stateDir, 'tasks.json.bak'));
+  const hasCoordOrJournal =
+    fs.existsSync(path.join(stateDir, 'tasks-coordinator.sqlite')) ||
+    fs.existsSync(path.join(stateDir, 'tasks-journal.sqlite'));
+
+  if (!hasPrimaryTasks && (hasBackupTasks || hasCoordOrJournal)) {
+    ledgerUnreadable = true;
+    ledgerErrorMessage = hasBackupTasks
+      ? 'Primary task ledger (.hypersabmemory/tasks.json) is missing while backup (.hypersabmemory/tasks.json.bak) exists.'
+      : 'Primary task ledger (.hypersabmemory/tasks.json) is missing while SQLite coordination/journal artifacts exist.';
+    warnings.push(ledgerErrorMessage);
+  } else {
+    try {
+      allTasks = new TaskLedger(workspaceDir).list();
+    } catch (err) {
+      ledgerUnreadable = true;
+      ledgerErrorMessage = `Task ledger unreadable: ${redactSessionText(err instanceof Error ? err.message : String(err), 120)}`;
+      warnings.push(ledgerErrorMessage);
+      allTasks = [];
     }
-    allTasks = [];
   }
 
   const activeTasks = allTasks
@@ -825,6 +842,12 @@ export function captureSessionRecovery(
         requestedTaskId: needle,
         candidateTasks,
         warnings: [...warnings, `Task prefix "${redactSessionText(needle, 40)}" matches ${matches.length} tasks; specify a longer ID.`],
+        recoveryStatus: 'partial'
+      });
+    } else if (ledgerUnreadable) {
+      return emptyReport(workspaceDir, capturedAt, snapState.status, git, 'none', {
+        requestedTaskId: needle,
+        warnings: [...warnings, `Could not check whether task "${redactSessionText(needle, 64)}" exists because the authoritative task ledger is unreadable or incomplete.`],
         recoveryStatus: 'partial'
       });
     } else {
@@ -1061,9 +1084,11 @@ export function captureSessionRecovery(
   const unscoped = snapV2?.unscoped;
   if (!unscoped) {
     const status: SessionRecoveryReport['recoveryStatus'] =
-      git.available && (git.dirtyFiles.length > 0 || git.recentCheckpoints.length > 0)
-        ? 'git_only'
-        : 'empty';
+      ledgerUnreadable
+        ? 'partial'
+        : git.available && (git.dirtyFiles.length > 0 || git.recentCheckpoints.length > 0)
+          ? 'git_only'
+          : 'empty';
     return emptyReport(workspaceDir, capturedAt, snapState.status, git, 'none', {
       recoveryStatus: status,
       warnings,

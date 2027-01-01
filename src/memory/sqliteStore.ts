@@ -1,3 +1,4 @@
+import { requests } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Local Memory Store (Temporal Memory Base)
  * Fast, lightweight key-value & document memory storage for AI agent state persistence.
@@ -323,6 +324,8 @@ const MEMORY_STORE_ARTIFACT_FILENAMES = [
   'memory_store.json.bak',
   'memory_store.json.tmp',
   'memory_store.json.pending.json',
+  'memory_store.json.write-intent.json',
+  'memory_store.json.rejected-tmp.json',
   'memory_store.json.tombstones.ndjson',
   'memory_store.json.lock'
 ] as const;
@@ -376,6 +379,124 @@ export class SqliteStore {
 
   private get pendingPath(): string {
     return `${this.storagePath}.pending.json`;
+  }
+
+  private get rejectedTmpPath(): string {
+    return `${this.storagePath}.rejected-tmp.json`;
+  }
+
+  private get writeIntentPath(): string {
+    return `${this.storagePath}.write-intent.json`;
+  }
+
+  private writeDirectDurable(filePath: string, payload: string): void {
+    const buf = Buffer.from(payload, 'utf-8');
+    const fd = fs.openSync(filePath, 'w');
+    try {
+      writeBufferCompletely(fd, buf);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private persistWriteIntent(payload: string): void {
+    const intent = {
+      version: 1,
+      state: 'preparing' as const,
+      sha256: sha256Hex(Buffer.from(payload, 'utf-8')),
+      startedAt: new Date().toISOString()
+    };
+    // Write-ahead marker persisted BEFORE creating or renaming `.tmp`.
+    // Correctness never depends on writing another file after EIO/ENOSPC occurs.
+    this.writeDirectDurable(this.writeIntentPath, JSON.stringify(intent));
+  }
+
+  private clearWriteIntent(): void {
+    try {
+      if (fs.existsSync(this.writeIntentPath)) {
+        fs.rmSync(this.writeIntentPath, { force: true });
+      }
+    } catch {
+      // Primary is already committed; leftover intent marker still blocks stale `.tmp` adoption.
+    }
+  }
+
+  private hasWriteIntentMarker(): boolean {
+    try {
+      fs.lstatSync(this.writeIntentPath);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+    }
+  }
+
+  private readRejectedTmpHashes(): Set<string> {
+    const rejected = new Set<string>();
+    try {
+      const raw = fs.readFileSync(this.rejectedTmpPath, 'utf-8');
+      const parsed = JSON.parse(raw) as { sha256?: unknown; tmpSha256?: unknown; hashes?: unknown };
+      if (typeof parsed?.sha256 === 'string' && parsed.sha256.length > 0) {
+        rejected.add(parsed.sha256.toLowerCase());
+      }
+      if (typeof parsed?.tmpSha256 === 'string' && parsed.tmpSha256.length > 0) {
+        rejected.add(parsed.tmpSha256.toLowerCase());
+      }
+      if (Array.isArray(parsed?.hashes)) {
+        for (const h of parsed.hashes) {
+          if (typeof h === 'string' && h.length > 0) rejected.add(h.toLowerCase());
+        }
+      }
+    } catch {
+      // Absent or unreadable sidecar marker does not override valid primary/backup state.
+    }
+    return rejected;
+  }
+
+  private recordRejectedTmp(payload: string, err: unknown): void {
+    try {
+      const hashes = new Set<string>([sha256Hex(Buffer.from(payload, 'utf-8'))]);
+      let tmpSha256: string | undefined;
+      try {
+        tmpSha256 = sha256Hex(fs.readFileSync(`${this.storagePath}.tmp`));
+        hashes.add(tmpSha256);
+      } catch {
+        // Temp file may not exist or be unreadable.
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const marker = {
+        version: 1,
+        outcome: 'rejected' as const,
+        sha256: sha256Hex(Buffer.from(payload, 'utf-8')),
+        ...(tmpSha256 ? { tmpSha256 } : {}),
+        hashes: Array.from(hashes),
+        failedAt: new Date().toISOString(),
+        ...(typeof code === 'string' ? { errorCode: code } : {}),
+        reason: err instanceof Error ? err.message : String(err)
+      };
+      // Write directly (no rename) so a failing renameSync does not prevent persisting
+      // the rejection marker or skew atomic-rename attempt counts.
+      const fd = fs.openSync(this.rejectedTmpPath, 'w');
+      try {
+        const buf = Buffer.from(JSON.stringify(marker), 'utf-8');
+        fs.writeSync(fd, buf, 0, buf.length);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Never mask the original primary write error if the directory is read-only or full.
+    }
+  }
+
+  private clearRejectedTmp(): void {
+    try {
+      if (fs.existsSync(this.rejectedTmpPath)) {
+        fs.rmSync(this.rejectedTmpPath, { force: true });
+      }
+    } catch {
+      // Best-effort cleanup after primary commit succeeded.
+    }
   }
 
   private buildPendingRecoveryGuidance(txId: string, operation: 'supersede' | 'setAndSupersede'): string {
@@ -473,8 +594,10 @@ export class SqliteStore {
 
     if (
       isTempCandidate &&
-      this.failedTemporaryContents !== undefined &&
-      rawBuf.toString('utf-8') === this.failedTemporaryContents
+      (this.hasWriteIntentMarker() ||
+        (this.failedTemporaryContents !== undefined &&
+          rawBuf.toString('utf-8') === this.failedTemporaryContents) ||
+        this.readRejectedTmpHashes().has(sha256Hex(rawBuf)))
     ) {
       return { status: 'ignored_failed_tmp' };
     }
@@ -881,7 +1004,7 @@ export class SqliteStore {
         parsed = JSON.parse(trimmed);
       } catch (err) {
         if (isFinalUnterminatedLine) {
-          console.warn(
+          if (!requests.getStore()) console.warn(
             `[HyperSABMemory :: SqliteStore] Ignoring incomplete trailing tombstone line in ${this.tombstonePath}.`
           );
           continue;
@@ -902,7 +1025,7 @@ export class SqliteStore {
       }
       if (!isValidDurableTombstone(parsed)) {
         if (isFinalUnterminatedLine) {
-          console.warn(
+          if (!requests.getStore()) console.warn(
             `[HyperSABMemory :: SqliteStore] Ignoring invalid trailing tombstone entry in ${this.tombstonePath}.`
           );
           continue;
@@ -1323,7 +1446,7 @@ export class SqliteStore {
         tombstoneBuf,
         'recoverable_fallback'
       );
-      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
+      if (!requests.getStore()) console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${tmpPath}`);
       return;
     }
 
@@ -1338,7 +1461,7 @@ export class SqliteStore {
         tombstoneBuf,
         'recoverable_fallback'
       );
-      console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
+      if (!requests.getStore()) console.warn(`[HyperSABMemory :: SqliteStore] Primary store unreadable — recovered from ${bakPath}`);
       return;
     }
 
@@ -1378,7 +1501,7 @@ export class SqliteStore {
     this.lastStateClassification = 'uninitialized';
     this.cacheEpoch += 1;
     if (warnWhenMissing) {
-      console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
+      if (!requests.getStore()) console.warn('[HyperSABMemory :: SqliteStore] No readable memory store found — starting clean.');
     }
   }
 
@@ -1433,13 +1556,21 @@ export class SqliteStore {
   }
 
   private writePrimaryPayload(payload: string): void {
+    // Step 1: persist write-ahead intent BEFORE writing or renaming `.tmp`.
+    // If this fails (e.g. ENOSPC), abort before touching `.tmp` so nothing can resurrect.
+    this.persistWriteIntent(payload);
     try {
       writeAtomicText(this.storagePath, payload);
       this.failedTemporaryContents = undefined;
+      this.clearWriteIntent();
+      this.clearRejectedTmp();
       this.invalidateCache();
     } catch (err) {
+      // Keep `.write-intent.json` on disk so even if recording `.rejected-tmp.json`
+      // fails with ENOSPC, no fresh reader can ever adopt the uncommitted `.tmp` file.
       this.failedTemporaryContents = payload;
-      console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
+      this.recordRejectedTmp(payload, err);
+      if (!requests.getStore()) console.error('[HyperSABMemory :: SqliteStore] Failed to write memory store:', err);
       throw err;
     }
   }
@@ -1465,7 +1596,7 @@ export class SqliteStore {
     try {
       fs.rmSync(`${this.storagePath}.bak`, { force: true });
     } catch (err) {
-      console.warn(
+      if (!requests.getStore()) console.warn(
         `[HyperSABMemory :: SqliteStore] Unable to remove stale backup "${this.storagePath}.bak": ${err instanceof Error ? err.message : String(err)}`
       );
     }
@@ -1475,7 +1606,7 @@ export class SqliteStore {
     try {
       fs.copyFileSync(this.storagePath, `${this.storagePath}.bak`);
     } catch (err) {
-      console.warn(
+      if (!requests.getStore()) console.warn(
         `[HyperSABMemory :: SqliteStore] Unable to refresh backup "${this.storagePath}.bak" (${err instanceof Error ? err.message : String(err)}); removing stale backup.`
       );
       this.removeStaleBackup();

@@ -1,5 +1,25 @@
 # HyperSABMemory Design Guidelines
 
+## Reliability feedback (v1.10.0)
+
+Diagnostics shows swarm coordination as unavailable when the snapshot cannot be read. History displays the server's rollback refusal in the existing status region. Keep the control disabled during the request and preserve keyboard confirmation. The ordinary dashboard layout is unchanged.
+
+
+## Context Intelligence & Evidence Transparency (v1.10.0)
+
+Diagnostics contains a keyboard-accessible current-read form, a chronological list of expandable observations and a rank table. Keep workspace payloads out of the inspector.
+
+### Memories per-file evidence view
+
+In `src/server/dashboardClient.ts` and `src/server/dashboardStyles.ts`, each record summary in **Memories** appends `(bytes only)` whenever `freshness !== 'unknown'`. Expanding a record's `<details>` row displays:
+
+- **Decision** (or **Record** for non-decision categories) with escaped record text.
+- **Supporting evidence** (`.ev-list` / `.ev-row`): each path in `paths` paired with wrapping `code` text and non-color status labels (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted` when `checksTruncated` is true for an unmapped index, or `No captured digest`). Uses `ev-current` (`--accent`), `ev-alert` (`--danger`), and `ev-muted` (`--muted`).
+- **Decision applicability** (or **Evidence review**): states `"Supporting evidence bytes match. Decision applicability has not been assessed."` when `current`, `"No captured evidence. Decision applicability has not been assessed."` when `unknown`, or `"Requires review because supporting evidence ..."` naming changed/missing/unavailable states (incorporating aggregate `freshness` whenever `!checks.length || x.checksTruncated`).
+- **Honest fallback and truncation states**: displays a partial-coverage notice whenever `checksTruncated` is true (whether `fileChecks` is populated or empty), `"No captured evidence."` when `freshness === 'unknown'` without `fileChecks`, and `"Per-file status unavailable from this response (aggregate: <status>)."` when an older server omits `fileChecks`.
+
+![Expanded Memories detail view showing Current, Modified, and No captured digest](docs/dashboard-memories-evidence.png)
+
 ## Grounded multi-source answer shape
 
 Implementation results include the symbol, source span, hash, and observed statements. Related test entries cite the assertion and import and mark execution as unverified.
@@ -31,16 +51,23 @@ The default budget is 1,500 estimated tokens using a four-characters-per-token h
 
 ## Dashboard palette
 
-- **Deep Space Background**: `#0B0F19`
-- **Surface Elevation**: `#161C2E`
-- **Electric Cyan (Focus/Active)**: `#00F0FF`
-- **Quantum Purple (Temporal Memory)**: `#8A2BE2`
-- **Neon Green (Auto-Commit/Sync Status)**: `#00FF66`
-- **Warning Amber**: `#FFB800`
-- **Muted Slate Text**: `#94A3B8`
+The current 7-view local dashboard (`src/server/dashboardStyles.ts`) uses calm editorial light and dark themes selected via `data-tone` (`light`, `dark`, or system preference):
+
+| Token | Light (`:root`) | Dark (`:root[data-tone=dark]`) | Usage |
+| --- | --- | --- | --- |
+| `--bg` | `#fafaf9` | `#171918` | Page background |
+| `--paper` | `#fff` | `#202321` | Panels, header, dialogs, inputs |
+| `--rail` | `#f3f4f2` | `#131514` | Sidebar rail, code blocks, commands |
+| `--ink` | `#1c211f` | `#f2f4f2` | Primary body and heading text |
+| `--muted` | `#59635f` | `#adb6b1` | Secondary labels, metadata, neutral evidence notes |
+| `--line` | `#dfe3df` | `#353b37` | Borders and horizontal dividers |
+| `--accent` | `#086a55` | `#80d8b8` | Active nav, focus rings, primary buttons, `Current` evidence |
+| `--tint` | `#e6f2ed` | `#203d32` | Active nav fill and next-action callout background |
+| `--track` | `#e8ebe8` | `#3d4541` | Hover fill and unused budget meter segments |
+| `--danger` | `#ab342d` | `#ffa29b` | Alerts, destructive rollback action, `Modified`/`Missing` evidence |
 
 ## Typography and status labels
 
-- **Code / Monospace**: Fira Code, JetBrains Mono, or system monospace.
-- **UI Font**: Inter, system-ui, sans-serif.
-- `[SYNCED]` uses the sync green; `[COMMIT]` uses the active cyan; `[MEMORY INDEXED]` uses the memory purple.
+- **UI Font**: `"Segoe UI", system-ui, sans-serif` (`14px/1.5`).
+- **Code / Monospace**: `ui-monospace, Consolas, monospace` (`13px/1.65`, wrapping long paths with `overflow-wrap: anywhere`).
+- **Status classes**: `ev-current` / `prov-observed` / `prov-pass` use `--accent`; `ev-alert` / `prov-fail` use `--danger`; `ev-muted` / `prov-reported` / `prov-unknown` use `--muted`. Always pair color with explicit text labels (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted`, `No captured digest`).

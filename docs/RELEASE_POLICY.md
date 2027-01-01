@@ -1,5 +1,14 @@
 # HyperSABMemory — Release Policy & Unified Release Workflow
 
+## Reliability candidate checks (v1.10.0)
+
+Record the intentional full-profile changes to file claims, broadcast and swarm sync. Verify every other default schema and the entire relay profile against published preview.2. Test expired and delayed renewal on both transports, repeat installed-package failure cases and report paired latency, memory and storage comparisons. Keep existing thresholds, approval requirements and historical ledgers intact.
+
+
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+
+Review the inspector example and dashboard screenshot against the installed candidate. Compare default full and relay schemas byte for byte, run canary and membership checks and record latency against the published baseline. Existing gates and owner authorization remain mandatory.
+
 ## 1. SemVer, Tags, and Distribution Channels
 
 - **Versioning**: Adheres to [Semantic Versioning 2.0.0](https://semver.org/).

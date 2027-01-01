@@ -1,4 +1,6 @@
-> Historical qualification instructions for preview.1. For stable releases use `npx -y hypersabmemory setup` (and for developer previews use `npx -y hypersabmemory@preview setup`) in a separate checkout. The package status table below describes the earlier trial.
+> **Current developer preview (`v1.10.0-preview.2`):** For the latest preview candidate (`release/v1.10.0-preview.2`), follow [PREVIEW_TESTER_GUIDE.md](PREVIEW_TESTER_GUIDE.md) (`npx -y hypersabmemory@1.10.0-preview.2` once published; stable `latest` remains `1.9.1`). For verifying a pre-publication local qualification tarball, download the artifact from GitHub Actions, verify its SHA-256 against the acceptance ledger, install into an isolated prefix with `npm install --prefix <dir> --no-audit --no-fund <tarball>`, and invoke `<dir>/node_modules/hypersabmemory/dist/cli/index.js`.
+>
+> **Historical note:** The remainder of this file preserves the original `v1.6.0-preview.1` qualification instructions verbatim.
 
 # HyperSABMemory — Upcoming Developer Preview (`v1.6.0-preview.1`) Technical & Install Guide
 

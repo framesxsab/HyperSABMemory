@@ -1,5 +1,9 @@
 # HyperSABMemory — AI Agent Rules & Boundaries
 
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+
+Diagnostic events accept only controlled labels, measurements and request-local ordinals. Never record user text, paths, secrets or hidden reasoning. Keep diagnostics off by default.
+
 ## 1. Core Principles for AI Agents
 
 When interacting with or extending HyperSABMemory, AI coding agents must strictly obey the following rules:

@@ -1,3 +1,4 @@
+import { observe } from '../harness/requestTrace.js';
 /**
  * HyperSABMemory — Token Compressor Utility
  * Ensures context harness headers never exceed specified token ceilings.
@@ -74,7 +75,7 @@ export class TokenCompressor {
    * Safely truncates text so `estimateTokens(result) <= maxTokens` ALWAYS holds,
    * including tiny budgets (0-24) and strings containing astral Unicode characters.
    */
-  public static compressText(text: string, maxTokens: number = 1500): string {
+  public static compressText(text: string, maxTokens: number = 1500, onClip?: (retainedLength: number) => void): string {
     if (!text) return '';
     const budget = Number.isFinite(maxTokens) ? Math.floor(maxTokens) : 0;
     if (budget <= 0) return '';
@@ -101,6 +102,7 @@ export class TokenCompressor {
         if (truncated.length > 0) {
           const out = `${truncated}${marker}`;
           if (this.estimateTokens(out) <= budget) {
+            onClip?.(truncated.length);
             return out;
           }
         }
@@ -108,7 +110,9 @@ export class TokenCompressor {
     }
 
     // Ultra-tiny budget (e.g. 1-24 tokens): prioritize actual content over metadata marker.
-    return sliceUtf16Safe(text, maxChars);
+    const prefix = sliceUtf16Safe(text, maxChars);
+    onClip?.(prefix.length);
+    return prefix;
   }
 
   /**
@@ -172,6 +176,30 @@ export class TokenCompressor {
 
     const finalText = render();
     if (this.estimateTokens(finalText) <= budget) {
+      observe('sections', t => {
+        // Optional facts stop at the first overflow. Preserve their original ordinals.
+        if (t.handoffFacts && selected.has('facts')) {
+          t.rendered = [...new Set(t.handoffFacts.slice(0, selected.get('facts')!.length))];
+        }
+        return {
+        original: this.estimateTokens(sections.map(s => [s.heading, ...(s.items.length ? s.items : [s.emptyLine]), s.footer]
+          .filter(Boolean).join('\n')).filter(Boolean).join(sep)),
+        budget, used: this.estimateTokens(finalText),
+        sections: sections.slice(0, 12).map((s, index) => {
+          const kept = selected.get(s.id)!;
+          const excluded = s.items.filter(Boolean).length - kept.length;
+          let next = 0;
+          return { index, role: ['title','focus','tasks','next','facts','checkpoints','identity','memory'].includes(s.id) ? s.id : 'other',
+            omitted: !kept.length && !!excluded, considered: s.items.length, kept: kept.length, excluded, clipped: 0, protected: !!s.protect,
+            warning: excluded && s.protect ? 'TOKEN_BUDGET: review full task before continuing' : undefined,
+            ordinals: s.items.flatMap((item, i) => {
+              if (item !== kept[next]) return [];
+              next++;
+              return [i];
+            }).slice(0, 24) };
+        })
+        };
+      });
       return finalText;
     }
 
@@ -180,7 +208,10 @@ export class TokenCompressor {
       .filter((sec) => sec.protect)
       .flatMap((sec) => [sec.heading, ...sec.items, sec.footer].filter((v): v is string => Boolean(v)))
       .join('\n');
-    return this.compressText(fallbackText || finalText, budget);
+    const fallback = this.compressText(fallbackText || finalText, budget);
+    observe('structural overflow', () => ({ budget, used: this.estimateTokens(fallback), reason: 'TOKEN_BUDGET',
+      warning: 'Protected content may be incomplete. Read the full task.' }));
+    return fallback;
   }
 
   /**

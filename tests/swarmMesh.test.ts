@@ -161,4 +161,131 @@ describe('HyperSABMemory — Swarm Shared Memory Mesh', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('rejects malformed swarm state structures explicitly instead of resetting to empty', () => {
+    const dir = makeDir();
+    try {
+      const stateDir = path.join(dir, '.hypersabmemory');
+      fs.mkdirSync(stateDir, { recursive: true });
+      const statePath = path.join(stateDir, 'swarm_state.json');
+
+      const badPayloads = [
+        { fileLocks: { malformed: true }, sessions: [], broadcasts: [] },
+        { fileLocks: [{ filePath: '', sessionId: 'a', acquiredAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-01T01:00:00.000Z' }], sessions: [], broadcasts: [] },
+        { fileLocks: [{ filePath: 'a.ts', sessionId: 'a', acquiredAt: 'bad-date', expiresAt: '2026-01-01T01:00:00.000Z' }], sessions: [], broadcasts: [] },
+        { fileLocks: [{ filePath: 'a.ts', sessionId: 'a', acquiredAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-01T01:00:00.000Z', generation: 0 }], sessions: [], broadcasts: [] },
+        { fileLocks: [
+          { filePath: 'a.ts', sessionId: 'a', acquiredAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-01T01:00:00.000Z' },
+          { filePath: 'a.ts', sessionId: 'b', acquiredAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-01T01:00:00.000Z' }
+        ], sessions: [], broadcasts: [] },
+        { fileLocks: [], sessions: [123], broadcasts: [] }
+      ];
+
+      for (const payload of badPayloads) {
+        fs.writeFileSync(statePath, JSON.stringify(payload), 'utf-8');
+        const engine = new SwarmMeshEngine(dir);
+        expect(() => engine.sync()).toThrow(/SWARM_STATE_CORRUPT/);
+        expect(() => engine.claimFile('agent-a', 'src/x.ts')).toThrow(/SWARM_STATE_CORRUPT/);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces monotonic generation fencing on delayed and stale releases', () => {
+    const dir = makeDir();
+    try {
+      const { engine, advance } = makeEngine(dir, 1_000);
+      const first = engine.claimFile('agent-a', 'src/shared.ts');
+      expect(first.ok).toBe(true);
+      expect(first.lock?.generation).toBe(1);
+
+      // Expire agent-a's lock and let agent-b acquire gen 2.
+      advance(120_000);
+      const second = engine.claimFile('agent-b', 'src/shared.ts');
+      expect(second.ok).toBe(true);
+      expect(second.lock?.generation).toBe(2);
+
+      // Delayed release from agent-a with gen 1 is denied.
+      const staleOwnerRelease = engine.releaseFile('agent-a', 'src/shared.ts', 1);
+      expect(staleOwnerRelease.ok).toBe(false);
+      expect(staleOwnerRelease.reason).toBe('not-owner');
+
+      // Same owner using stale generation 1 is denied.
+      const staleGenRelease = engine.releaseFile('agent-b', 'src/shared.ts', 1);
+      expect(staleGenRelease.ok).toBe(false);
+      expect(staleGenRelease.reason).toBe('stale-generation');
+
+      // Matching owner + generation 2 succeeds.
+      const validRelease = engine.releaseFile('agent-b', 'src/shared.ts', 2);
+      expect(validRelease.ok).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents generation-less release and renewal from adopting newer ownership across instances (exact Codex repro)', () => {
+    const dir = makeDir();
+    try {
+      const a = new SwarmMeshEngine(dir, { lockTtlMs: 10_000, now: () => new Date(1_000) });
+      const b = new SwarmMeshEngine(dir, { lockTtlMs: 10_000, now: () => new Date(2_000) });
+
+      const c1 = a.claimFile('alice', 'demo.ts');
+      expect(c1.ok).toBe(true);
+      expect(c1.lock?.generation).toBe(1);
+
+      const r1 = a.releaseFile('alice', 'demo.ts', 1);
+      expect(r1.ok).toBe(true);
+
+      const c2 = b.claimFile('alice', 'demo.ts');
+      expect(c2.ok).toBe(true);
+      expect(c2.lock?.generation).toBe(2);
+
+      // Instance A releasing with gen 1 is rejected.
+      const staleGen = a.releaseFile('alice', 'demo.ts', 1);
+      expect(staleGen.ok).toBe(false);
+      expect(staleGen.reason).toBe('stale-generation');
+
+      // Instance A releasing WITHOUT generation is rejected (cannot adopt gen 2).
+      const genLess = a.releaseFile('alice', 'demo.ts');
+      expect(genLess.ok).toBe(false);
+      expect(genLess.reason).toBe('generation-required');
+
+      // Instance A trying to renew gen 2 WITHOUT owning it is also rejected.
+      const silentRenew = a.claimFile('alice', 'demo.ts');
+      expect(silentRenew.ok).toBe(false);
+      expect(silentRenew.reason).toBe('locked');
+
+      // Instance B (the actual owner of gen 2) can still renew and release without passing generation explicitly.
+      const bRenew = b.claimFile('alice', 'demo.ts');
+      expect(bRenew.ok).toBe(true);
+      const bRelease = b.releaseFile('alice', 'demo.ts');
+      expect(bRelease.ok).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never turns a released or expired generation into a fresh acquisition', () => {
+    const dir = makeDir();
+    try {
+      const { engine: a, advance } = makeEngine(dir, 1000);
+      const b = makeEngine(dir, 1000).engine;
+      for (const [i, owner] of [a, b].entries()) {
+        expect(owner.claimFile('alice', 'demo.ts').lock?.generation).toBe(i + 1);
+        expect(owner.releaseFile('alice', 'demo.ts', i + 1).ok).toBe(true);
+      }
+      const state = path.join(dir, '.hypersabmemory', 'swarm_state.json');
+      const before = fs.readFileSync(state);
+      expect(a.claimFile('alice', 'demo.ts', undefined, 1)).toEqual({ ok: false, reason: 'stale-generation' });
+      expect(fs.readFileSync(state)).toEqual(before);
+      expect(a.claimFile('alice', 'demo.ts').lock?.generation).toBe(3);
+      advance(10_000);
+      expect(a.claimFile('alice', 'demo.ts', undefined, 3).ok).toBe(false);
+      expect(a.sync().fileLocks).toHaveLength(0);
+      expect(a.claimFile('alice', 'demo.ts').lock?.generation).toBe(4);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

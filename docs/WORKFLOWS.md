@@ -1,5 +1,60 @@
 # HyperSABMemory Daily Engineering Workflows
 
+## Cooperative file claims (v1.10.0)
+
+Use the full MCP profile. File claims coordinate participating clients only. Task leases use the separate `hypersabmemory_task_claim` tool.
+
+1. For a fresh claim call `hypersabmemory_claim_task` with `{"filePath":"src/demo.ts","action":"acquire"}`. The default lifetime is ten minutes. Save the returned `structuredContent.sessionId` and `generation`.
+2. To renew, send the same arguments with the original session and generation, for example `{"filePath":"src/demo.ts","sessionId":"alice","generation":1,"action":"acquire"}` for an explicit session named alice. Use `"action":"release"` to release.
+3. On denial stop editing and inspect `hypersabmemory_sync_swarm`. Never retry a failed renewal without its generation. After release or expiry, acquire afresh only if you still intend to take ownership. Keep session IDs unique to each participant.
+4. If state is unreadable, stop participating clients, preserve the state file, inspect it and reconcile ownership before resuming. Never replace it with empty state while clients are active.
+
+For compatibility an uninterrupted owner may omit the generation, but only explicit generations distinguish delayed requests after reacquisition. A restarted owner must supply both original values for an existing lock. Use compatible versions across all writers.
+
+### Rollback recovery (v1.10.0)
+
+Stop other editors and back up work first. Inspect `git status`, the target diff and ignored paths. Resolve Git operations separately. After a refusal, inspect HEAD and the index before retrying because a safety commit may already exist. Inspect `git show refs/hypersabmemory/last-pre-rollback` for a saved dirty workspace and `git show refs/hypersabmemory/last-pre-rollback-index` for a separately saved mixed index. Confirm the refs belong to this attempt before recovering files in a disposable copy. They can refer to an earlier rollback and can be replaced by later operations.
+
+
+## Context inspector & evidence transparency (`v1.10.0`)
+
+Use `explain full --expected <memory-id> --json`. DELIVERED means a complete rendered fact or returned record. Compare retained IDs with header members, clipped and omitted IDs. Summary text alone cannot establish delivery. Handoff reports only projected facts. Task ID is accepted only for `task_grounded_query`. Clear it on other routes to avoid `TASK_SCOPE_UNSUPPORTED`.
+
+Run directly via `npx hypersabmemory` (stable `1.10.0`) or `node dist/cli/index.js` after `npm ci && npm run build` in a source checkout. Vocabulary expansion is **not** shipped (kept offline in `scripts/vocabulary-experiment.mjs`). See the [v1.10.0 release notes](RELEASE_NOTES_v1.10.0.md) and historical [6-minute preview tester guide](PREVIEW_TESTER_GUIDE.md).
+
+```sh
+hypersabmemory explain query "retry policy"
+hypersabmemory explain list "retry policy" --json
+hypersabmemory explain query_evidence "retry policy" --json
+hypersabmemory explain full
+hypersabmemory explain handoff
+```
+
+Pass `--expected <memory-id>` to correlate a known active record. For a pinned task use `explain task_grounded_query "retry policy" --task-id <task-id>`. Inspect `delivered` for result membership. Member numbers are opaque within one request. NOT_CONFIRMED gives no assurance that a record exists. Trace timestamps are elapsed from entry. Unobserved stages remain unknown. No claim is made about host delivery or model behavior.
+
+| Read | Why results differ |
+|---|---|
+| list | Literal substring in content, category or tag, in storage order |
+| memory / query | BM25 and path ranking. Query fills unused slots with graph hits |
+| graph | Node name or type substring. An empty graph cannot supply results |
+| dashboard | Category and normalized text deduplication, then reciprocal-rank fusion with graph |
+| idle / full | Idle can return no text for broad, ambiguous or absent matches. With unfinished work it may build the full header. Full always requests the workspace header |
+| query_evidence | Historical references and current source checks are separate. A modified reference may coexist with a verified current value |
+| task_grounded_query | Uses the selected revision's projected sources. Prior brief scope filters do not carry over |
+| handoff | Prioritized sections under the existing 600 estimated-token budget |
+
+Exact path wins before runtime definitions, definition count, adjusted score and stable order. Adjusted score combines normalized lexical strength, path coverage, enabled context boosts and import links. Raw score alone cannot reconstruct rank. Terms are numeric contributions in token order. Check `aheadBy` against the next candidate. Missing lexical overlap calls for a known identifier. For changed, missing or conflicting evidence, inspect sources and task history before updating a reference. No compliance test is executed.
+
+### Opt-in MCP
+
+Set `HYPERSABMEMORY_INSPECT=1` only in the environment of the built full-profile MCP server and restart it. Call `hypersabmemory_inspect` with `{"route":"query","query":"retry policy"}`. Optional fields are `expected` and `taskId`. Values are strings up to 512 UTF-16 units. Remove the variable and restart to disable. The extra schema and diagnostic result consume context only when enabled and used respectively. Relay profile excludes diagnostics.
+
+### Dashboard
+
+Open Diagnostics, select a read, enter a query and choose Inspect. Expand a stage for its ranking factors or output membership. Changing views discards the panel. No previous CLI or agent call is replayed. Keep secrets out of command arguments, queries and screenshots.
+
+![Full header inspection showing two delivered facts and the expected member](dashboard-inspector.png)
+
 HyperSABMemory pairs **durable local project memory** (`.hypersabmemory/` SQLite + JSON, `<= 1500` token context headers) with **source-verifiable task continuation** (`<= 600` token capsules, SHA-256 source pins, and lease fencing).
 
 Periodic Git auto-commits are **off by default**. No cloud service, telemetry, mandatory global configuration, automatic conversation capture, or background processes are required.
@@ -75,11 +130,37 @@ Record a failed attempt while its target files still contain the failing revisio
 
 Use `sourcePaths` in MCP. The ledger computes `pinnedHashes` itself. Each checkpoint appends attempts, up to eight per task within the 600-token capsule budget. A changed target lifts the warning on restore. Missing or unreadable files cannot prove a change. Restoring the failing bytes reactivates the warning.
 
-Run `hypersabmemory task resume <id> --agent B --capsule`. The capsule shows exact `path:line` locations from checkpoint notes when the referenced line exists. Otherwise it can point to the first declaration. When space permits, verified locations include up to three surrounding lines on either side, within 360 source characters per excerpt. Record the exact verification command in checks. Both current and prior bytes must pass the snapshot policy. A VERIFIED label confirms matching file bytes only. DRIFTED includes changes and pins that cannot be verified. For modified text the first zero-context Git hunk is clipped to 400 characters plus an anchor. Decision labels apply to linked source pins, falling back to the task pins when there is no explicit decision line. To retire pins or decisions, pass the complete `supersededPaths` or `supersededDecisions` list using exact recorded values. An empty list clears that override.
+Run `hypersabmemory task resume <id> --agent B --capsule`. The capsule shows exact `path:line` locations from checkpoint notes when the referenced line exists. Otherwise it can point to the first declaration. When space permits, verified locations include up to three surrounding lines on either side, within 360 source characters per excerpt. Record the exact verification command in checks. Both current and prior bytes must pass the snapshot policy. Relay lines explicitly qualify byte-match status and decision uncertainty: source/evidence pins render as `VERIFIED (bytes match) · <path>`, `DRIFTED (bytes changed|missing|unavailable) · <path>`, or `SUPERSEDED · <path>`. Decision pins render as `VERIFIED · task file bytes match · decision unassessed · <decision>` (or `linked task file matches` when linked via `decisionEvidence`), `DRIFTED · task conflict unresolved|no active task pins|task evidence <changed/missing/unavailable> · decision unassessed · <decision>`, or `SUPERSEDED · decision pins for <decision>`. Capsule instructions tell agents to trust `VERIFIED` excerpts as matching file bytes only (`decisions unassessed`), and the receipt reports `pins match` rather than unqualified `verified`. For modified text the first zero-context Git hunk is clipped to 400 characters plus an anchor. Decision labels apply to linked source pins, falling back to the task pins when there is no explicit decision line. To retire pins or decisions, pass the complete `supersededPaths` or `supersededDecisions` list using exact recorded values. An empty list clears that override.
 
 **Local storage.** Eligible text up to 256 KiB is stored as compressed, unencrypted `.hypersabmemory/pin-<sha256>.gz` files. Keep this directory private. Avoid pinning secrets. Snapshots can outlive a replaced pin. Secret-shaped paths such as `.env*`, keys, tokens and credentials, common secret values, workspace exclusions, links and Git-ignored files receive hash-only pins. Git rules also apply to tracked files. Snapshot eligibility is rechecked before showing a diff. These filters cannot detect every secret. Existing compressed files are not automatically purged. Protected memory projections and binary data have no diff. Older pins without a snapshot, unavailable Git, or damaged snapshots still receive a freshness status. Use the same runtime version for all writers because older strict readers can reject new ledger fields.
 
 `hypersabmemory dashboard` shows the last 32 recorded events per task, displaying the latest eight in the relay panel. The visible page polls every ten seconds. CLI and MCP receipts (`_meta.receipt`) measure local context restoration. Token estimates use four characters per token. Estimated savings subtract the capsule from the size of distinct verified source and evidence files, floored at zero. This is a cold-read comparison, not measured billing savings.
+
+### Selective Code + Policy Pinning (8-Step Walkthrough)
+
+Use `--artifact` with `--pin-evidence` on `remember` or `supersede` when a decision depends on both implementation code and a requirement or policy document. Passing a relative path is a deliberate disclosure choice: it may appear in local workspace reads and MCP hosts.
+
+1. **Record the decision.** Decide on the rule you want preserved — for example, `"Limit each batch to four units"` — and identify the specific implementation file (`src/batch.ts`) and requirement/policy file (`docs/batch-policy.md`) that support it.
+2. **Pin implementation and requirement files with `--artifact ... --pin-evidence`.** Save the decision and capture immutable `SHA-256` byte hashes for both files in one command (omitting `--pin-evidence` stores only the path label with `No captured digest`):
+   ```powershell
+   hypersabmemory remember "Limit each batch to four units" -c decision `
+     --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
+   ```
+   *(On POSIX shells, replace backticks with `\`.)*
+3. **Both pins match.** Run `hypersabmemory dashboard`, open **Memories**, and expand the decision. `src/batch.ts` shows `Current`, `docs/batch-policy.md` shows `Current`, the summary notes `Evidence current (bytes only)`, and **Decision applicability** states: `"Supporting evidence bytes match. Decision applicability has not been assessed."`
+4. **Requirement document changes independently.** Edit `docs/batch-policy.md` without touching `src/batch.ts`. Even an edit to an unrelated paragraph produces the same byte-change observation, because HyperSABMemory checks file bytes rather than semantics.
+5. **Dashboard identifies the changed document.** Refresh **Memories** and expand the decision again. `src/batch.ts` remains `Current`, `docs/batch-policy.md` shows `Modified`, and **Decision applicability** states: `"Requires review because supporting evidence changed."` Deleted or unreadable files show `Missing` or `Unavailable`. If a record has more than 16 references or colliding redacted labels, unmapped rows render `Status omitted` alongside a partial-coverage notice while aggregate `freshness` still covers all references.
+
+   ![Expanded Memories detail view showing Current, Modified, and No captured digest](dashboard-memories-evidence.png)
+6. **Handoff communicates evidence uncertainty and scope separation.** Run `hypersabmemory handoff` (or inspect `hypersabmemory task show`). Forward briefs label active tasks as `## Active tasks (task-scoped)` separately from `## Top active facts (workspace memory, unverified)`. Task `show` reports `Decisions status: <status> (task-scoped; separate from workspace memory)`. Task relay lines qualify `VERIFIED` as `bytes match` / `decision unassessed` and preserve compact `SUPERSEDED` markers. Replacing a workspace memory never silently withdraws a separately recorded task clause.
+7. **Review and explicitly update or supersede.** Re-read `docs/batch-policy.md` (and verify whether a conversation changed the requirement even when both pins still match `Current`). When replacing the workspace decision, explicitly reselect the evidence files:
+   ```powershell
+   hypersabmemory supersede <memory-id> "Limit each batch to two units" `
+     --reason "Updated per docs/batch-policy.md" `
+     --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
+   ```
+   If an active task checkpoint separately recorded the old decision, retire or update that task decision in task scope using its own checkpoint / `supersededDecisions` update.
+8. **Historical evidence remains available.** Inspect the replacement chain, invalidation reason, and original record with `hypersabmemory memory-history <memory-id>` (or filter **Memories** by **Superseded**). Forgotten records stay excluded from `/api/memories`, the dashboard UI, and the Context Inspector.
 
 ### Reproduce the relay benchmark
 

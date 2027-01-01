@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.10.0",
+  "evaluatedAt": "2026-12-31T16:40:30.000Z",
+  "candidateCommit": "d7a16195a35cbb4e80fdfb19c80a685f6228f64e",
+  "artifactId": "sha256:de61f01a3f09b884388b1f3346b700c9245c13b8dc9ea65e250b373ed2a19a25",
+  "tarballSha256": "de61f01a3f09b884388b1f3346b700c9245c13b8dc9ea65e250b373ed2a19a25",
+  "tarballIntegrity": "sha512-jvepc7pJaIcYuEvQYY+TUdn0gMRd7hrjtoW73ilAGDKwlv4wOdjgd2bxaYPOaIDptPSCZv1k69lqYiqqyqiblw==",
+  "contentManifestSha256": "d418e3f435cf99fa5e68e1fa2c6d70ae2ffb07ed9642be324a6876d012c3437e",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "linux-x64 / node-24",
+  "srcFileCount": 79,
+  "srcTreeSha256": "de4e4e8065245190d7827bad58f360a61b22ef504467e3185cdb5656e64f2f2c",
+  "previewBaseline": {
+    "version": "1.10.0-preview.2",
+    "commit": "b4af9316da2d1557540f4404c7f097db132253b3",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true,
+    "changedSrcPathsFromPreview": [
+      "src/cli/cliUtils.ts",
+      "src/cli/doctor.ts",
+      "src/cli/handoffCommand.ts",
+      "src/cli/program.ts",
+      "src/cli/recoverCommand.ts",
+      "src/cli/taskWorkflow.ts",
+      "src/harness/sessionRecovery.ts",
+      "src/harness/taskContext.ts",
+      "src/hooks/autoCommit.ts",
+      "src/mcp/server.ts",
+      "src/mcp/toolSchemas.ts",
+      "src/memory/groundedSearch.ts",
+      "src/memory/implementationEvidence.ts",
+      "src/memory/sqliteStore.ts",
+      "src/memory/swarmMesh.ts",
+      "src/memory/taskLedger.ts",
+      "src/memory/temporalMemory.ts",
+      "src/server/dashboardClient.ts",
+      "src/server/dashboardServer.ts"
+    ]
+  },
+  "readmeReview": {
+    "reviewer": "Antigravity (automated + manual link/asset check)",
+    "commit": "d7a16195a35cbb4e80fdfb19c80a685f6228f64e",
+    "outcome": "Updated README.md for stable 1.10.0 series, docs/RELEASE_NOTES_v1.10.0.md, paired write-overhead CIs, and cooperative file-claim/rollback contract. All 5 pinned screenshot URLs previously verified byte-identical to docs/*.png. npm webpage rendering not re-verified prior to publication."
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 90,
+      "filesTotal": 90,
+      "testsPassed": 915,
+      "testsTotal": 915,
+      "skipped": 0,
+      "sourceRun": "Local Windows x64, Node 22.14.0 (commit d7a16195a35cbb4e80fdfb19c80a685f6228f64e; src/ unchanged on release/v1.10.0-stable)"
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 0.4469,
+      "latencyP95Ms": 0.7684,
+      "estimatedTokens": 276,
+      "staleLeaks": 0,
+      "recallAt5": 1,
+      "falsePositiveQueries": 1,
+      "precisionGateValid": false
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.9.1,1.10.0-preview.1,1.10.0-preview.2",
+      "candidateIntegrity": "sha512-en46RR4TtQLf8gsie8z1KlKABEgZcIGv8lLaOD+i+zxpnQ8kdZg3GDZlGqF9Q7GRyGiTSdlHLh6NhP8H2mVHRg==",
+      "note": "Explicit upgrade regression passed 3/3 on approved baseline d7a1619 (published task ledger fixtures)."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 84,
+      "files": 64,
+      "source": "Local Windows x64, Node 22.14.0 (commit d7a16195a35cbb4e80fdfb19c80a685f6228f64e)"
+    },
+    "dependencyAudit": {
+      "command": "npm audit --omit=dev && npm audit",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Local Windows x64, Node 22.14.0 verified installed tarball on combined EIO+ENOSPC write durability, 6/6 SIGKILL recovery (first/append/forget before/after rename), competing SDK and fast stdio MCP claims/renewals/releases, dashboard HTTP 503 on corrupt swarm state, real cache vs cache/local.txt rollback refusal preserving HEAD/index/bytes at 1280px and 390px, and Inspector privacy/scope checks. Canonical Linux x64 / Node 24 tarball downloaded from release qualification run 53000106995 (802,517 bytes, 300 entries) matched pack.json SHA-256, SHA-512, and content manifest digest byte-for-byte and passed package:smoke. Hosted 3/3 release gates (run 53000106995) and 9/9 CI matrix (run 53000108639) passed on first try."
+    },
+    "matchedBenchmark": {
+      "commit": "01d177d",
+      "pairs": 6,
+      "armsPassed": 18,
+      "armsTotal": 18,
+      "allPassed": true,
+      "note": "Historical evidence retained for unchanged surgical slice workflow. No new live AI or paid-API benchmarks were run for v1.10.0. Reused v1.8.0 Phase 1H.4 live Codex trials on 3 synthetic Python fixtures (18/18 strict acceptance, zero retries, gpt-6.3-astra subscription-only: C vs B 38.73%, C vs A 40.80%). Paired non-AI scaling benchmark (12 pairs/size) vs published v1.10.0-preview.2 passed both official thresholds (500 cold +2.94 ms / +8.14%, limit 10%; 10k warm p95 -0.19 ms / -2.10%, limit 5%) with measured write-ahead intent overhead (+11.46 ms at 100, +7.91 ms at 1k, +11.59 ms at 10k, +18.02 ms CI [-13.58, +40.57] at 50k)."
+    }
+  },
+  "qualifiedArtifactRunId": "53000106995",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53000106995",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53000108639"
+}

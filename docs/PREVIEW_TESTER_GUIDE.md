@@ -1,129 +1,133 @@
-# External Tester Guide — HyperSABMemory v1.9.0-preview.3 (5-Minute Workflow)
+# Developer Preview Guide — HyperSABMemory v1.10.0-preview.2 (6-Minute Walkthrough)
 
-> **Historical preview guide**: `v1.9.0-preview.3` has been promoted to the stable `v1.9.0` qualification candidate. For stable `v1.9.0` walkthroughs, see [DEMO_V190.md](DEMO_V190.md) and [README.md](../README.md).
+> **Opt-in Developer Preview (`--tag preview`)**: Use `hypersabmemory@1.10.0-preview.2` once published (or `node dist/cli/index.js` in a source checkout). Stable `latest` remains `1.9.1`. For the earlier `v1.9.0` cross-agent task handoff walkthrough, see [DEMO_V190.md](DEMO_V190.md).
 
-Thanks for testing **HyperSABMemory v1.9.0-preview.3**! This **5-minute walkthrough** runs locally in any Git repo with **zero** paid services, API keys, or background watchers.
+This **6-minute reproducible walkthrough** runs locally inside a disposable Git repository with **zero** paid services, API keys, telemetry, or background watchers. It exercises the **Context Inspector** (`v1.10.0-preview.1`) and **Evidence Transparency** (`v1.10.0-preview.2`); vocabulary expansion is **not** shipped.
 
-> Use the exact preview spec `hypersabmemory@1.9.0-preview.3`. Periodic auto-checkpoints remain **off by default**.
+In PowerShell, replace `export VAR=value` with `$env:VAR='value'` and `cat <<'EOF'` with equivalent Node file writes.
 
-## Minute 1 — Setup, Sample File, Health Check & Memory
+## Minute 1 — Setup & Why an Expected Memory Was Missing
+
+Create a fresh disposable repository, wire MCP (optional for CLI-only checks), save a decision, and inspect why `list` and `idle` can miss a memory that `query` finds:
 
 ```bash
-# Optional: create a fresh disposable repository
-mkdir hypersabmemory-test && cd hypersabmemory-test
+mkdir hsm-preview-walkthrough && cd hsm-preview-walkthrough
 git init -b main
-
-# Create a minimal sample source file only if it does not already exist (never overwrites)
-node -e "const fs=require('node:fs'); fs.mkdirSync('src',{recursive:true}); try{fs.writeFileSync('src/client.ts','export async function requestWithRetry(url) { return fetch(url); }\n',{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}"
-git add src/client.ts
+node -e "const fs=require('node:fs'); fs.writeFileSync('config.json', JSON.stringify({ retryLimit: 3 })); fs.mkdirSync('src',{recursive:true}); fs.writeFileSync('src/order.ts', 'export const retry = true;\n');"
+git add config.json src/order.ts
 git -c user.name="Tester" -c user.email="tester@example.invalid" commit -m "chore: initial sample"
 
-npx -y hypersabmemory@1.9.0-preview.3 setup --mcp-only
-npx -y hypersabmemory@1.9.0-preview.3 doctor
+npx -y hypersabmemory@1.10.0-preview.2 setup --mcp-only
+npx -y hypersabmemory@1.10.0-preview.2 remember "webhook retry policy" -c decision
 
-# Save and recall a durable project decision
-npx -y hypersabmemory@1.9.0-preview.3 remember "Never retry HTTP 400 validation errors" \
-  -c decision --tags http,retries --artifact src/client.ts
-npx -y hypersabmemory@1.9.0-preview.3 list -q "HTTP 400"
-```
+# Separated words miss literal substring matching in `list`, but succeed in BM25 `query`
+npx -y hypersabmemory@1.10.0-preview.2 explain list "webhook policy" --json
+npx -y hypersabmemory@1.10.0-preview.2 explain query "webhook policy" --json
 
-- `doctor` verifies Git worktree containment, `.hypersabmemory/` exclusion via `.git/info/exclude`, `.mcp.json` wiring, and a live stdio MCP handshake.
-- Optional: wire Cursor and VS Code too with `npx -y hypersabmemory@1.9.0-preview.3 setup --all`.
-
-## Minute 2 — Task Continuation & Session Fencing
-
-```bash
-export HYPERSABMEMORY_SESSION_ID="tester-claude-s1"      # bash/zsh
-# PowerShell: $env:HYPERSABMEMORY_SESSION_ID='tester-claude-s1'
-
-npx -y hypersabmemory@1.9.0-preview.3 task start "Fix API retry timeout" \
-  --source src/client.ts \
-  --decision "Cap retries at 3 with jitter" \
-  --next "Add timeout unit test" \
-  --agent claude-code
-
-npx -y hypersabmemory@1.9.0-preview.3 task checkpoint \
-  --agent claude-code \
-  --done "Added maxRetries=3 guard in src/client.ts" \
-  --source src/client.ts \
-  --check "client.test.ts: pass" \
-  --next "Codex: review diff and run full suite"
-```
-
-- Optional fencing check: run `task checkpoint --agent claude-code --session wrong-session --summary "blocked"` — it must fail closed (`SESSION_OWNERSHIP_REQUIRED` / `SESSION_OWNERSHIP_CONFLICT`).
-
-## Minute 3 — Agent Handoff (Fresh Terminal)
-
-Release cleanly in Session 1:
-
-```bash
-npx -y hypersabmemory@1.9.0-preview.3 task release --agent claude-code
-```
-
-Open a **new terminal** with a new session ID and recover without chat history:
-
-```bash
-export HYPERSABMEMORY_SESSION_ID="tester-codex-s2"       # bash/zsh
-# PowerShell: $env:HYPERSABMEMORY_SESSION_ID='tester-codex-s2'
-
-npx -y hypersabmemory@1.9.0-preview.3 recover --agent codex --claim
-npx -y hypersabmemory@1.9.0-preview.3 recover --format handoff --write HANDOFF.md
+# Single-word idle reads are rejected as too broad
+npx -y hypersabmemory@1.10.0-preview.2 explain idle "webhook" --json
 ```
 
 Expected:
-- `recover --claim` acquires the lease **without** a false `UNCLEAN EXIT` warning.
-- `recover --format handoff` labels the active lease `(active lease — not yet released)`.
-- `HANDOFF.md` stays within `<= 600` estimated tokens with zero plaintext lease tokens.
+- `explain list "webhook policy"` reports `NO_LEXICAL_MATCH` (literal substring matching only).
+- `explain query "webhook policy"` reports `SELECTED` with a `BM25` stage and ranked member.
+- `explain idle "webhook"` reports `QUERY_TOO_BROAD` in the `idle` stage.
 
-## Minute 4 — Source Drift Detection
+## Minute 2 — Why One Result Outranked Another
 
-Edit `src/client.ts` (for example append a comment) without re-pinning, then re-run:
+Add a short exact-path record and a wordier higher-raw-score record, then compare their comparator order:
 
 ```bash
-npx -y hypersabmemory@1.9.0-preview.3 recover
+npx -y hypersabmemory@1.10.0-preview.2 remember "Timeout." -c decision --artifact src/order.ts
+npx -y hypersabmemory@1.10.0-preview.2 remember "order order retry retry retry src order ts retry" -c decision
+npx -y hypersabmemory@1.10.0-preview.2 explain query "src/order.ts retry" --json
 ```
 
 Expected:
-- `src/client.ts` is flagged **`[STALE]`**.
-- The obsolete `nextAction` is suppressed and replaced with a re-read warning until you re-read and checkpoint the updated file.
+- In the `BM25` stage, `precedence` reads `exact path > runtime definitions > definitions > adjusted score > stable posting order`.
+- Row 1 has `exactPath: true`, `aheadBy: "exact path"`, and a lower `raw` score than Row 2.
 
-## Minute 5 — Redesigned 7-View Local Dashboard
+## Minute 3 — Detect Changed Source Evidence
 
-Launch the standalone dashboard (does **not** activate watchers or auto-commits):
-
-```bash
-npx -y hypersabmemory@1.9.0-preview.3 dashboard
-```
-
-Open `http://127.0.0.1:4321` and verify:
-1. **Overview**: Shows the active objective, context budget meter (`1,500`-token ceiling), changed-source alert in **Needs attention**, recent memories, and task activity.
-2. **Memories**: Search `"HTTP 400"` and filter by category or state (`active` / `superseded`).
-3. **Tasks**: Verify ownership, revision, lease state, and changed-source counts; click **`Handoff →`** on the task.
-4. **Continuity**: Confirm `[stale]` source warning appears and **all three copyable commands** carry the selected `--task <id>`:
-   - `hypersabmemory recover --format handoff --write HANDOFF.md --task <shortId>`
-   - `hypersabmemory recover --task <shortId>`
-   - `hypersabmemory handoff --surgical --task <fullId>`
-5. **History**: Preview diffs with `Compare with HEAD`. **Caution:** `Roll back…` is a **destructive operation** (`POST /api/rollback`, confirmation dialog required) that resets Git to the chosen commit, discards uncommitted tracked changes, and drops later commits from the current branch.
-6. **Diagnostics / Settings**: Check traces, graph summary, swarm state, theme switch, and opt-in `Auto · 10s` refresh.
-
-## Optional Cleanup
+Pin a task to `config.json`, verify a fresh assertion, modify the file, and re-inspect:
 
 ```bash
-npx -y hypersabmemory@1.9.0-preview.3 task release --agent codex
-npx -y hypersabmemory@1.9.0-preview.3 remove
+export HYPERSABMEMORY_SESSION_ID="preview-walk-s1"
+TASK_ID=$(npx -y hypersabmemory@1.10.0-preview.2 task start "Check retry limit" --source config.json --agent tester --json | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.task.id);")
+
+npx -y hypersabmemory@1.10.0-preview.2 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
+node -e "require('node:fs').writeFileSync('config.json', JSON.stringify({ retryLimit: 7 }))"
+npx -y hypersabmemory@1.10.0-preview.2 explain task_grounded_query 'What is the value of `retryLimit` in `config.json`?' --task-id "$TASK_ID" --json
 ```
 
-`remove` strips HyperSABMemory config entries while preserving `.hypersabmemory/` data (add `--purge-data` only if you want local memory deleted).
+Expected:
+- Before edit: `outcome: "VERIFIED_ASSERTION"` with `task projection` recording the selected `revision`.
+- After edit: `outcome: "STALE_EVIDENCE"` — changing the source blocks grounded assertions until reviewed and re-pinned.
+- Note: a matching file digest proves byte identity only, never semantic correctness.
 
-## Feedback Questions
+## Minute 4 — Inspect Delivered Evidence, Omitted Context & Task-Scope Guard
 
-Please file feedback with [.github/ISSUE_TEMPLATE/preview_feedback.md](../.github/ISSUE_TEMPLATE/preview_feedback.md):
-1. Were `Overview`, `Tasks`, and `Continuity` immediately clear without reading docs?
-2. Did all copyable recovery/handoff commands preserve your selected task ID?
-3. Did `active lease`, `unclean exit`, `lease expired`, and `[stale]` match what happened?
-4. Was the destructive `Roll back…` warning in **History** clear and unmistakable?
-5. Could a second agent resume cleanly from `HANDOFF.md` / `recover` without chat history?
+Record the ID printed by `list`, inspect actual delivery on `full` and `handoff`, and verify task selectors are rejected on workspace-wide reads:
 
-## Safety Note
+```bash
+MEM_ID=$(npx -y hypersabmemory@1.10.0-preview.2 list --query "webhook retry policy" | node -e "const m=require('fs').readFileSync(0,'utf8').match(/mem_[A-Za-z0-9_]+/); console.log(m?m[0]:'');")
 
-Never paste secrets or credentials into issue reports. Private lease tokens stay outside the repository under your OS user-private directory.
+npx -y hypersabmemory@1.10.0-preview.2 explain full --expected "$MEM_ID" --json
+npx -y hypersabmemory@1.10.0-preview.2 explain handoff --expected "$MEM_ID" --json
+npx -y hypersabmemory@1.10.0-preview.2 explain handoff --task-id "$TASK_ID" --json
+```
+
+Expected:
+- `explain full`: `delivered.provenance: "complete_facts_only"`, `delivered.target: "DELIVERED"`, and `header` stage shows `budget: 1500`, `original`, `used`, `droppedRead`, `clippedMemory`, and `omittedStructure`.
+- `explain handoff`: `sections` stage reports section budgets under the `600`-token ceiling and any `TOKEN_BUDGET` warning if protected content was excluded.
+- `explain handoff --task-id "$TASK_ID"`: exits `1` with `outcome: "INVALID_REQUEST"` and `reason: "TASK_SCOPE_UNSUPPORTED"` (handoff is workspace-wide and never silently ignores a task ID).
+
+## Minute 5 — Dashboard Context Inspector & Opt-In MCP
+
+Launch the standalone local dashboard (no watcher or auto-commits):
+
+```bash
+npx -y hypersabmemory@1.10.0-preview.2 dashboard
+```
+
+Open `http://127.0.0.1:4321`, select **Diagnostics → Context inspector**, choose `full` (optional Expected ID = `$MEM_ID`), and click **Inspect**. Confirm:
+- Chronological stage list (`facts`, `full`, `header`) and expandable **Output membership** JSON.
+- Opaque numeric member IDs only (no raw secrets, prompts, or workspace paths).
+- Switching to `handoff` with a non-empty **Task ID** shows the task-scope error inline.
+- **Opt-in MCP:** default `full` (18 tools) and `relay` (4 tools) omit diagnostics; set `HYPERSABMEMORY_INSPECT=1` on a full-profile MCP server and restart to enable `hypersabmemory_inspect`.
+
+Stop the dashboard with Ctrl+C and clean up if desired:
+
+```bash
+npx -y hypersabmemory@1.10.0-preview.2 remove
+```
+
+(`remove` removes managed integrations while preserving `.hypersabmemory/` unless `--purge-data` is passed.)
+
+## Minute 6 — Selective Code + Policy Pinning & Evidence Transparency (`v1.10.0-preview.2`)
+
+Pin both an implementation file and a policy document to a decision, modify only the policy document, and confirm the dashboard and handoff report byte drift honestly without claiming semantic validity:
+
+```bash
+mkdir -p docs src
+node -e "const fs=require('node:fs'); fs.writeFileSync('src/batch.ts', 'export const batchSize = 4;\n'); fs.writeFileSync('docs/batch-policy.md', 'Limit each batch to four units.\n');"
+npx -y hypersabmemory@1.10.0-preview.2 remember "Limit each batch to four units" -c decision --artifact src/batch.ts --artifact docs/batch-policy.md --pin-evidence
+node -e "require('node:fs').writeFileSync('docs/batch-policy.md', 'Limit each batch to eight units.\n');"
+```
+
+1. Open **Memories → Memory history** in `hypersabmemory dashboard` and expand the decision: `src/batch.ts` shows **Current**, `docs/batch-policy.md` shows **Modified**, and **Decision applicability** reads `Requires review because supporting evidence changed.`
+2. Run `npx -y hypersabmemory@1.10.0-preview.2 handoff` (or `task show <id>`): `VERIFIED` decision lines explicitly state `decision unassessed`, `DRIFTED` lines name the reason (`changed`/`missing`/`unavailable`/`conflict`), and `## Active tasks (task-scoped)` is kept separate from `## Top active facts (workspace memory, unverified)`.
+3. After reviewing, replace the outdated memory with `supersede` (`--pin-evidence`) and confirm `memory-history --json` retains the original superseded record and hashes.
+
+See the complete 8-step walkthrough in [WORKFLOWS.md](WORKFLOWS.md).
+
+## Feedback Questionnaire
+
+If you try this preview, please report observations using [.github/ISSUE_TEMPLATE/preview_feedback.md](../.github/ISSUE_TEMPLATE/preview_feedback.md) (never paste secrets or private paths):
+
+1. Could you tell why an expected memory was missing (e.g., `list` substring vs `query` BM25 vs `idle` breadth)?
+2. Did the `BM25` comparator table and `aheadBy` make it clear why one result outranked another even with a lower raw score?
+3. Was the distinction between historical reference state, `STALE_EVIDENCE`, and current verified assertions clear?
+4. Could you confirm whether a specific memory actually reached the rendered `full` header or `handoff` output (vs being clipped or omitted)?
+5. Did any stage, reason code, or error (`TASK_SCOPE_UNSUPPORTED`, `NO_LEXICAL_MATCH`, `TOKEN_BUDGET`) feel confusing or incomplete?
+6. Did running `explain` or the Dashboard inspector change your normal workflow friction positively or negatively?

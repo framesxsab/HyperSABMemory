@@ -6,6 +6,66 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-31
+
+Stable release promoting `v1.10.0-preview.1` (**Context Intelligence**) and `v1.10.0-preview.2` (**Evidence Transparency**) together with comprehensive **reliability, durability, rollback protection, and multi-agent coordination** hardening on top of `v1.9.1`. Fully local-first and offline-capable with zero telemetry, no cloud service, and no paid inference APIs.
+
+### Added (Cumulative Since `v1.9.1`)
+
+- **Context Inspector & Request Tracing (`preview.1`)**: Local current-read explanations via CLI `explain`, **Diagnostics → Context inspector**, and opt-in full-profile MCP `hypersabmemory_inspect` (`HYPERSABMEMORY_INSPECT=1`). Uses in-process `AsyncLocalStorage` (`src/harness/requestTrace.ts`) with opaque request-local ordinals, a hard 16 KiB serialized ceiling, comparator precedence explanations, per-term BM25 contributions, route-specific reason codes, and rendered `DELIVERED` / `NOT_CONFIRMED` membership.
+- **Evidence Transparency (`preview.2`)**: Additive optional `fileChecks` (capped at `16`) and `checksTruncated` on loopback `GET /api/memories` (`buildMemoryFileChecks`, zero extra filesystem reads), expanded **Memories** per-file byte status rows (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted`, `No captured digest`), `(bytes only)` summaries, qualified `VERIFIED (bytes match)` / `decision unassessed` relay/capsule lines, and separate task-vs-workspace handoff scopes.
+- **Authoritative Task Ledger Health API (`src/cli/cliUtils.ts`)**: `readTaskLedgerState()` distinguishes `EMPTY`, `HEALTHY`, `RECOVERABLE`, `CORRUPT`, and `UNCERTAIN` across CLI, handoff, and recovery surfaces.
+
+### Fixed
+
+- Swarm renewals carrying a generation now require a matching live lock, including after restart. Both MCP transports expose and validate `generation` and return ownership details. `sync_swarm` uses the same default session ID as claims.
+- Dashboard Diagnostics reports unreadable swarm state as HTTP `503` (unavailable) and History displays actionable rollback refusal guidance.
+
+- **Rollback safety (`src/hooks/autoCommit.ts`, `src/server/dashboardServer.ts`)**: Hold `hypersabmemory-checkpoint.lock` continuously across validation, safety checkpoint creation, checkpoint verification, and `git reset --hard`. Use NUL-delimited (`-z`) collision detection covering exact paths, file-vs-directory ancestor/descendant collisions (e.g. `cache` vs `cache/local.txt`), ignored directories/symlinks, unusual filenames, and platform-appropriate casing. Refuse rollback if the safety checkpoint throws, returns a non-clean/failed/invalid hash, does not match `HEAD`, workspace changes occur after checkpointing, or any unresolved Git operation (`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`) is active. Preserve GC-safe refs `refs/hypersabmemory/last-pre-rollback` (and `refs/hypersabmemory/last-pre-rollback-index` for mixed staged+unstaged changes). Return actionable error text from `POST /api/rollback` on rejection.
+- **Swarm ownership & persistence (`src/memory/swarmMesh.ts`, `src/mcp/server.ts`)**: Use stable instance-level session identity, stop swallowing `saveState()` write failures, strictly validate full persisted swarm state structure and entries (throwing `SWARM_STATE_CORRUPT` on malformed shapes, dates, duplicates, or invalid generations), add monotonic generation fencing (`stale-generation` / `generation-required` rejection on cross-instance or post-restart generation-less release and renewal), track instance-owned lock generations so same-instance callers remain compatible, and forward optional `sessionId`/`generation` through MCP handlers.
+- **Memory write durability (`src/memory/sqliteStore.ts`)**: Persist a write-ahead `memory_store.json.write-intent.json` marker (written directly and fsynced **before** creating or renaming `.tmp`) plus best-effort `.rejected-tmp.json`, so fresh readers and subsequent saves never resurrect definitely rejected `.tmp` payloads even when post-failure writes hit `ENOSPC`. Keeps unmarked legacy crash-fallback compatibility.
+- **Task journal & recovery consistency (`src/memory/taskLedger.ts`)**: Re-read pending journal entries after acquiring `BEGIN IMMEDIATE` in `recoverPending()`, and add `reconcilePendingUnderLock()` inside `mutate()` so no mutation advances past an unresolved journal entry.
+- **Consistent state readers & diagnostics (`src/cli/cliUtils.ts`, `src/cli/handoffCommand.ts`, `src/harness/sessionRecovery.ts`, `src/cli/doctor.ts`, `src/mcp/server.ts`)**: Added `readTaskLedgerState()` distinguishing `EMPTY`, `HEALTHY`, `RECOVERABLE`, `CORRUPT`, and `UNCERTAIN`; updated `handoff` to warn and withhold un-scoped workspace facts when the ledger is untrusted and note omitted active tasks; prevented `sessionRecovery` from reporting `empty`/`not_found` when primary `tasks.json` is missing with a backup or corrupt; rejected MCP JSON-RPC errors and empty `tools` arrays in `doctor`; reported non-clean `hypersabmemory_checkpoint` statuses honestly (`isError: true`).
+- **Retry safety & partial operation receipts (`src/cli/recoverCommand.ts`, `src/cli/taskWorkflow.ts`)**: Prevalidate handoff destination and minimum JSON budget before `recover --claim`, retain `safeClaimed` in compact JSON fallback candidates when it fits, and wrap post-commit `saveSessionCredential` failures in `CREDENTIAL_PERSISTENCE_FAILED` with a committed receipt (without plaintext `leaseToken`).
+- **Grounded verification & warning preservation (`src/memory/implementationEvidence.ts`, `src/memory/groundedSearch.ts`, `src/harness/taskContext.ts`, `src/mcp/server.ts`)**: Use the cached TypeScript AST (`findDeclarationLineIndex`) for JS/TS/JSX/TSX declaration verification; preserve `DRIFTED` status and `Prior plan (recheck):` when `renderTaskCapsule` exceeds the 600-token ceiling; append stale/changed evidence warnings on idle MCP context hits.
+- **Conservative auto-supersession (`src/memory/temporalMemory.ts`)**: Preserve case and internal whitespace in `shouldAutoSupersede()` so code-sensitive identifiers, paths, and quoted literals are not silently merged.
+
+## [1.10.0-preview.2] - 2026-12-30
+
+Opt-in developer preview (`--tag preview`) delivering **Evidence Transparency & Trustworthy Handoffs** on top of `v1.10.0-preview.1` — clarifying that matching file hashes prove byte identity only, separating task-scoped decisions from workspace memory in handoffs, and adding per-file evidence status inside the local dashboard **Memories** view with zero schema changes, zero extra disk reads, and unchanged token budgets.
+
+### Added
+
+- Additive optional `fileChecks` and `checksTruncated` fields on loopback `GET /api/memories` (`buildMemoryFileChecks` in `src/server/dashboardServer.ts`), reusing the single `evaluateMemoryEvidence` result per returned row with zero extra filesystem reads, a 16-reference cap (`MAX_DASHBOARD_FILE_CHECKS`), and omission on ambiguous redaction-label collisions or conflicting statuses while preserving aggregate `freshness` over all references.
+- Expanded **Memories** per-file evidence view (`src/server/dashboardClient.ts`, `src/server/dashboardStyles.ts`) displaying `Decision` / `Record`, `Supporting evidence` rows (`Current`, `Modified`, `Missing`, `Unavailable`, `Status omitted` for unmapped indices when `checksTruncated` is true, `No captured digest`), `(bytes only)` summary qualifier, partial-coverage notices, honest `Decision applicability` / `Evidence review` text (incorporating aggregate `freshness` when `!checks.length || x.checksTruncated`), legacy server fallback when `fileChecks` is absent, and screenshot `docs/dashboard-memories-evidence.png`.
+
+### Changed
+
+- Qualified task relay and capsule rendering (`formatPinLine`, `formatDecisionPinLine`, `formatRelay`, `renderTaskCapsule` in `src/harness/taskContext.ts`) so `VERIFIED` lines state matching file bytes only (`VERIFIED (bytes match) · <path>`, `decision unassessed`), `DRIFTED` lines report the specific conflict/missing/unavailable/changed reason (`DRIFTED (bytes changed|missing|unavailable) · <path>`), receipt counts report `pins match`, and `SUPERSEDED · <path>` / `SUPERSEDED · decision pins for <decision>` keep compact exact prefixes for the 600-token handoff ceiling.
+- Clarified separate task vs. workspace decision scopes in `buildForwardBrief` (`## Active tasks (task-scoped)` in `src/cli/handoffCommand.ts`), `task show` decisions status output (`src/cli/taskCommands.ts`), and `--pin-evidence` CLI help text for `remember` and `supersede` (`src/cli/memoryCommands.ts`).
+- Updated documentation (`README.md`, `CHANGELOG.md`, `docs/WORKFLOWS.md`, `docs/KNOWN_LIMITATIONS.md`, `docs/AGENT_HANDOFF.md`, `Architecture.md`, `Design.md`) with the 8-step selective code+policy pinning walkthrough, updated `agent relay` wording, evidence-transparency limitations, `buildMemoryFileChecks` contract, and current light/dark editorial dashboard design tokens.
+
+## [1.10.0-preview.1] - 2026-12-30
+
+Opt-in developer preview (`--tag preview`) adding **Context Intelligence**: local request-scoped tracing, deterministic ranking explanations, rendered evidence membership, source/decision validity inspection, and compression accounting — with zero default context tokens, zero default MCP schema overhead, and no default trace persistence. Offline vocabulary expansion remains unshipped.
+
+### Added
+
+- Local current-read explanations through CLI `explain`, opt-in full-profile MCP `hypersabmemory_inspect` (`HYPERSABMEMORY_INSPECT=1`), and **Diagnostics → Context inspector** in the local dashboard.
+- Request-scoped `AsyncLocalStorage` observer (`src/harness/requestTrace.ts`) enforcing opaque request-local ordinals, bounded stages, observer failure isolation, and a hard 16 KiB serialized ceiling.
+- Deterministic comparator explanations (`exact path > runtime definitions > definitions > adjusted score > stable posting order`), per-term BM25 contributions, duplicate tracking, route-specific reason codes, source/task-revision inspection, and token-budget accounting across existing 1,500-token headers and 600-token handoffs.
+- Offline three-domain vocabulary experiment (`scripts/vocabulary-experiment.mjs`, kept strictly outside production due to +84.7% warm p95 latency regression) and published `v1.9.1` upgrade regression fixture.
+- Preview tester guide (`docs/PREVIEW_TESTER_GUIDE.md`), release notes (`docs/RELEASE_NOTES_v1.10.0-preview.1.md`), and packaged dashboard capture (`docs/dashboard-inspector.png`).
+
+### Fixed
+
+- Report delivered `idle`, full context header, and projected `handoff` facts from final rendering/serialization; distinguish clipped, omitted, and unavailable provenance instead of inferring membership from summaries or pre-compression lists.
+- Reject task selectors on workspace-wide routes (including `handoff`) with `INVALID_REQUEST` / `TASK_SCOPE_UNSUPPORTED` instead of silently ignoring them.
+
+### Changed
+
+- Corrected `list`/`recall` CLI help and documentation to describe literal substring matching rather than BM25 ranking.
+
 ## [1.9.1] - 2026-12-29
 
 ### Documentation and release checks

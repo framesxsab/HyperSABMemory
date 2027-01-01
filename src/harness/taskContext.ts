@@ -10,14 +10,61 @@ import { sanitizeWorkspaceMarkdownSource } from '../memory/temporalMemory.js';
 
 export { TASK_CAPSULE_TOKEN_BUDGET } from './tokenCompressor.js';
 
+function formatPinLine(p: TaskSourceInspection): string {
+  if (p.classification === 'SUPERSEDED') {
+    return `SUPERSEDED · ${p.path}`;
+  }
+  if (p.classification === 'VERIFIED') {
+    return `VERIFIED (bytes match) · ${p.path}`;
+  }
+  const statusDetail = p.status === 'missing'
+    ? 'missing'
+    : p.status === 'unavailable'
+      ? 'unavailable'
+      : 'bytes changed';
+  return `DRIFTED (${statusDetail}) · ${p.path}${p.diff ? '\n' + p.diff.trimEnd() : ''}`;
+}
+
+function formatDecisionPinLine(
+  d: RestoredTaskContext['decisionPins'][number],
+  c: RestoredTaskContext
+): string {
+  if (d.classification === 'SUPERSEDED') {
+    return `SUPERSEDED · decision pins for ${d.decision}`;
+  }
+  if (d.classification === 'VERIFIED') {
+    const scope = c.decisionEvidence.some((e) => e.decision === d.decision)
+      ? 'linked task file matches'
+      : 'task file bytes match';
+    return `VERIFIED · ${scope} · decision unassessed · ${d.decision}`;
+  }
+  if (c.conflicts.length > 0) {
+    return `DRIFTED · task conflict unresolved · decision unassessed · ${d.decision}`;
+  }
+  const activePins = [...c.sources, ...c.evidence].filter(
+    (p) => p.classification !== 'SUPERSEDED' && (!d.paths.length || d.paths.includes(p.path))
+  );
+  if (!activePins.length) {
+    return `DRIFTED · no active task pins · decision unassessed · ${d.decision}`;
+  }
+  const reasons: string[] = [];
+  if (activePins.some((p) => p.status === 'modified')) reasons.push('changed');
+  if (activePins.some((p) => p.status === 'missing')) reasons.push('missing');
+  if (activePins.some((p) => p.status === 'unavailable')) reasons.push('unavailable');
+  const reasonText = reasons.length > 0
+    ? `task evidence ${reasons.join('/')}`
+    : 'task evidence changed, missing, or conflicting';
+  return `DRIFTED · ${reasonText} · decision unassessed · ${d.decision}`;
+}
+
 export function formatRelay(c: RestoredTaskContext): string {
   const r = c.receipt;
   return [
     ...c.quarantines.map(q => (q.status === 'ACTIVE' ? 'DO NOT RETRY' : q.status) + ' · ' + q.hypothesis + ' — ' + q.reason),
-    ...[...c.sources, ...c.evidence].map(p => p.classification + ' · ' + p.path + (p.diff ? '\n' + p.diff.trimEnd() : '')),
-    ...c.decisionPins.map(d => d.classification + ' · decision pins for ' + d.decision),
+    ...[...c.sources, ...c.evidence].map(formatPinLine),
+    ...c.decisionPins.map(d => formatDecisionPinLine(d, c)),
     'Receipt · ' + r.capsuleTokens + ' capsule tokens · ~' + r.estimatedColdReadTokensAvoided +
-      ' cold tokens avoided · ' + r.verifiedPins + ' verified · ' + r.driftedPinsCaught +
+      ' cold tokens avoided · ' + r.verifiedPins + ' pins match · ' + r.driftedPinsCaught +
       ' drifted · ' + r.deadEndsQuarantined + ' quarantined · ' + r.recoveryMs + ' ms'
   ].join('\n');
 }
@@ -85,8 +132,10 @@ function recordedLine(source: TaskSourceContentInspection, notes: string, root: 
 
 /** Render all accepted state without clipping facts. The ledger enforces the 600-token bound before saving. */
 export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ?? [],
-  pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> }): string {
+  pins?: { sources: TaskSourceInspection[]; evidence: TaskSourceInspection[]; anchors: Map<string, Anchor> },
+  driftedOverride?: boolean): string {
   const { active: view } = projectTask(task);
+  const drifted = Boolean(driftedOverride || (pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED')));
   const lines = [
     `Task ${task.id} r${task.revision} [${task.state}]${task.owner ? ` owner:${text(task.owner)}` : ''}`,
     `Goal: ${text(task.goal)}`,
@@ -103,18 +152,18 @@ export function renderTaskCapsule(task: TaskRecord, active = task.quarantines ??
   if (task.checks.length) lines.push(`Checks (agent-reported): ${items(task.checks)}`);
   if (task.openIssues.length) lines.push(`Open issues: ${items(task.openIssues)}`);
   if (task.blockers.length) lines.push(`Blockers: ${items(task.blockers)}`);
-  const drifted = pins && [...pins.sources, ...pins.evidence].some(s => s.classification === 'DRIFTED');
+  if (drifted && !pins) lines.push('Warning: DRIFTED (evidence changed, missing, or unavailable — recheck before acting)');
   lines.push((drifted ? 'Prior plan (recheck): ' : 'Next action: ') + (text(view.nextAction) || '(not recorded)'));
   const base = lines.join('\n');
   if (!pins) return base;
-  // Never evict required facts to make room for derived status or a partial hunk.
-  if (TokenCompressor.estimateTokens(base) > TASK_CAPSULE_TOKEN_BUDGET) return renderTaskCapsule(task, active);
+  // Never evict required facts or DRIFTED classification to make room for hunks/excerpts.
+  if (TokenCompressor.estimateTokens(base) > TASK_CAPSULE_TOKEN_BUDGET) return renderTaskCapsule(task, active, undefined, drifted);
   for (const pin of [...pins.sources, ...pins.evidence]) {
     if (pin.classification !== 'DRIFTED' || !pin.diff) continue;
     const hunk = text(pin.path) + '\n' + pin.diff;
     if (TokenCompressor.estimateTokens([...lines, hunk].join('\n')) <= TASK_CAPSULE_TOKEN_BUDGET) lines.push(hunk);
   }
-  const instruction = 'Trust VERIFIED excerpts as current code. Inspect only DRIFTED hunks, honor DO NOT RETRY, patch directly, then ' +
+  const instruction = 'Trust VERIFIED excerpts as matching file bytes only (decisions unassessed). Inspect only DRIFTED hunks, honor DO NOT RETRY, patch directly, then ' +
     (task.checks.length ? 'run the recorded verification command.' : 'verify the fix.');
   let included = false;
   for (const pin of pins.sources) {

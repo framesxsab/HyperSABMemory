@@ -1,5 +1,9 @@
 # HyperSABMemory — Roadmap & Project Phases
 
+## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+
+Context Intelligence is in local development. The vocabulary experiment stays outside the production engine. Qualification and publication remain separate decisions.
+
 ## Sprint 2.8: Grounded MCP Evidence — Engineering Complete
 - [x] General evidence query, deterministic scalar assertions, current-source hashing, and installed-package restart path verified; details in `docs/SPRINT_2_8_CLOSEOUT.md`.
 - Release remains NO-GO under unchanged frozen answer-quality gates.
