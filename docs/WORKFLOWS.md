@@ -46,7 +46,7 @@ hypersabmemory list --query "retry" --rank
 hypersabmemory storage migrate --to-json
 ```
 
-If an interrupted migration leaves `.hypersabmemory/memories.db.migrating`, re-running `storage migrate --to-fts5` cleans the stale staging DB before rebuilding. If `memories.db` exists without a matching `storage-backend.json`, default JSON mode fails closed to prevent silent divergence; inspect with `hypersabmemory storage status` or set `HYPERSABMEMORY_STORAGE=fts5` before deciding.
+If an interrupted migration leaves `.hypersabmemory/storage-migration.json` (or `.migrating` staging files), all reads and writes fail closed with `STORAGE_MIGRATION_IN_PROGRESS`; re-run the same `storage migrate --to-fts5` or `--to-json` command to finish recovery idempotently. If an open SQLite handle blocks `memories.db` removal during `--to-json` (for example on Windows), the DB is already retired (`meta.backend_retired`), active handles fail closed with `STORAGE_BACKEND_STALE`, and migration enters `cleanup_pending` until handles close and you re-run `storage migrate --to-json`. If an existing CLI, MCP, or Dashboard process was opened before migration, restart it so it binds the new `generation` / `ownershipId` instead of returning `STORAGE_BACKEND_STALE`. Repeated migrations against an already-migrated workspace are safe no-ops (`alreadyMigrated: true`). If `memories.db` exists without a matching `storage-backend.json`, default JSON mode fails closed; inspect with `hypersabmemory storage status`.
 
 ## Cooperative file claims (v1.10.0)
 

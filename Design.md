@@ -4,7 +4,7 @@
 
 - **Memories state filter**: Adds `Archived` (`state=archived` and `?includeArchived=1` on `/api/memories`, plus additive `storageBackend` and redacted `archivedReason`). Archived records remain excluded from the default Active view and clearly distinguished from `Superseded` records; forgotten records stay omitted.
 - **Diagnostics → Context inspector**: Adds `list_ranked` to the route `<select>` so developers can explain `list --query <q> --rank` decisions and see the redacted `storage.backend` stage alongside existing ranking and delivery observations.
-- **Settings → Workspace**: Displays a read-only `Storage: JSON (default)` or `SQLite FTS5 (experimental)` row sourced from additive `/api/status` (`storageBackend`, `counts.archived`). No layout changes to Overview, Tasks, Continuity, or History.
+- **Settings → Workspace**: Displays a read-only `Storage: JSON (default)` or `SQLite FTS5 (experimental)` row sourced from additive `/api/status` (`storageBackend`, `counts.archived`). If the workspace migrates underneath an open dashboard server, `/api/status` and `/api/memories` fail closed with HTTP `503` and `code: STORAGE_BACKEND_STALE` (or `STORAGE_MIGRATION_IN_PROGRESS`) rather than serving obsolete data. No layout changes to Overview, Tasks, Continuity, or History.
 
 ## Reliability feedback (v1.10.0)
 
