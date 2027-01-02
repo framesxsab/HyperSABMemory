@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 2,
+  "profile": "HyperSABMemory Stable Release",
+  "releaseChannel": "latest",
+  "targetVersion": "1.11.0",
+  "evaluatedAt": "2027-01-02T05:30:00.000Z",
+  "candidateCommit": "83c4a2afc5b531c397d3c499ee0e83a5b1464253",
+  "artifactId": "sha256:a8145c2fede3ea63bcfd43a8c0f5675da9c888935fe3f9e01c919a28aaf1c6e3",
+  "tarballSha256": "a8145c2fede3ea63bcfd43a8c0f5675da9c888935fe3f9e01c919a28aaf1c6e3",
+  "tarballIntegrity": "sha512-pm/fRwM0IxWkHA+kkVsjrUXNR1esLVgKsQ0VaW0a/jX1PIiYrMdohNHaaMnmOdDybae3c00vzx589seso+P38Q==",
+  "contentManifestSha256": "8c047ce615ff1a05d0bc5e329e47d1177106a443ff5ab9e5e27c36034b831b45",
+  "contentManifestVersion": 2,
+  "contentManifestFormat": "hsm-tar-manifest-v2",
+  "tarballToolchain": "windows-x64 / node-22.14.0 (pre-hosted-qualification)",
+  "srcFileCount": 83,
+  "srcTreeSha256": "7efacc06d37ee233985464a581d5d9be2c3694b3c33832eb706ebd75321bad47",
+  "previewBaseline": {
+    "version": "1.11.0-preview.1",
+    "commit": "7459984c3100e0ee734ed5d84bbb7798f78d2b14",
+    "npmDistTag": "preview",
+    "verified": true,
+    "srcChangedFromPreview": true,
+    "changedSrcPathsFromPreview": [
+      "src/memory/ftsStore.ts"
+    ]
+  },
+  "readmeReview": {
+    "reviewer": "Antigravity (automated guards + visual headless Chrome screenshot audit)",
+    "commit": "83c4a2afc5b531c397d3c499ee0e83a5b1464253",
+    "outcome": "Updated README.md for stable 1.11.x series, docs/RELEASE_NOTES_v1.11.0.md, tag-pinned v1.11.0-preview.1 walkthrough/notes links, backup retention guidance, and outstanding human-feedback disclosure. Removed obsolete v1.5.0 setup instructions and author-local path from docs/WORKFLOWS.md and added automated stable-doc guards in tests/releasePreflight.test.ts. Visually audited all 5 docs/dashboard*.png screenshots against live headless Chrome renders (desktop 1280x820 and mobile 390x844, 0 console errors, 0 overflow); existing pinned screenshots remain accurate. npm webpage rendering not checked prior to publication."
+  },
+  "stableCandidateVerification": {
+    "typecheckPassed": true,
+    "fullSuite": {
+      "filesPassed": 91,
+      "filesTotal": 91,
+      "testsPassed": 953,
+      "testsTotal": 953,
+      "skipped": 0,
+      "sourceRun": "Local Windows x64, Node 22.14.0 (commit 83c4a2afc5b531c397d3c499ee0e83a5b1464253, 426.37s); hosted CI 53252822475 passed 9/9 lanes on first try"
+    },
+    "memoryBench": {
+      "passed": true,
+      "testsPassed": 8,
+      "testsTotal": 8,
+      "forgottenLeaks": 0,
+      "supersededLeaks": 0
+    },
+    "retrievalBaseline": {
+      "passed": true,
+      "latencyP50Ms": 1.0673,
+      "latencyP95Ms": 1.7044,
+      "estimatedTokens": 276,
+      "staleLeaks": 0,
+      "recallAt5": 1,
+      "falsePositiveQueries": 1,
+      "precisionGateValid": false
+    },
+    "packageSmoke": {
+      "passed": true,
+      "installedMcpHandoffPassed": true
+    },
+    "upgradeSafety": {
+      "passed": true,
+      "fromVersion": "1.9.1,1.10.0-preview.1,1.10.0-preview.2,1.10.0,1.11.0-preview.1",
+      "candidateIntegrity": "sha512-pm/fRwM0IxWkHA+kkVsjrUXNR1esLVgKsQ0VaW0a/jX1PIiYrMdohNHaaMnmOdDybae3c00vzx589seso+P38Q==",
+      "note": "Explicit upgrade regression passed 5/5 against all prior published npm baselines including v1.11.0-preview.1."
+    },
+    "reliabilityStress": {
+      "passed": true,
+      "iterations": 2,
+      "testsPerIteration": 84,
+      "files": 64,
+      "source": "Local Windows x64, Node 22.14.0 (commit 83c4a2afc5b531c397d3c499ee0e83a5b1464253)"
+    },
+    "dependencyAudit": {
+      "command": "npm audit --omit=dev && npm audit",
+      "vulnerabilitiesTotal": 0,
+      "productionVulnerabilitiesTotal": 0
+    },
+    "liveDemo": {
+      "verified": true,
+      "evidence": "Local Windows x64, Node 22.14.0 verified installed v1.11.0 tarball (walkthrough --version/setup/doctor/remember/list --rank/explain list_ranked/archive/unarchive/FTS5 round-trip/remove preserving data), child-process fault injection (authority P0-1 missing DB, P0-2 obsolete DB, identity P0-3 cross-workspace swap, P1 missing generation, 4-process concurrent bootstrap + stale fencing + Windows cleanup_pending recovery, read-to-write promotion), 280/280 exact top-5 retrieval parity vs published 1.10.0 and FTS5 with 0 leaks (expandVocabulary: true regressed held natural MRR 0.4308 -> 0.3969), and headless Chrome dashboard audit at 1280x820 and 390x844 (0 console errors, 0 overflow)."
+    },
+    "matchedBenchmark": {
+      "commit": "01d177d",
+      "pairs": 6,
+      "armsPassed": 18,
+      "armsTotal": 18,
+      "allPassed": true,
+      "note": "Historical evidence retained for unchanged surgical slice workflow; no new live AI or paid-API benchmarks were run for v1.11.0. External 14-day human developer evaluation remains outstanding (DeveloperFeedbackKit.md ready, 0 participants contacted). Controlled cold-bootstrap preload benchmarks on Windows Node 22.14.0: balanced rotated A/B/C trials cut lockHoldMsAll p50 56.90 -> 19.34 ms (-66.0%, 4 procs) and 55.45 -> 17.98 ms (-67.6%, 6 procs); compiled FtsStore 4-proc firstWriteMs p50 fell 252.79 -> 127.20 ms (-49.7%, p95 385.44 -> 236.55 ms)."
+    }
+  }
+}
