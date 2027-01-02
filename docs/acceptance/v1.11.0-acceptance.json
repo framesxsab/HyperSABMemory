@@ -3,15 +3,15 @@
   "profile": "HyperSABMemory Stable Release",
   "releaseChannel": "latest",
   "targetVersion": "1.11.0",
-  "evaluatedAt": "2027-01-02T05:30:00.000Z",
+  "evaluatedAt": "2027-01-02T05:39:30.000Z",
   "candidateCommit": "83c4a2afc5b531c397d3c499ee0e83a5b1464253",
-  "artifactId": "sha256:a8145c2fede3ea63bcfd43a8c0f5675da9c888935fe3f9e01c919a28aaf1c6e3",
-  "tarballSha256": "a8145c2fede3ea63bcfd43a8c0f5675da9c888935fe3f9e01c919a28aaf1c6e3",
-  "tarballIntegrity": "sha512-pm/fRwM0IxWkHA+kkVsjrUXNR1esLVgKsQ0VaW0a/jX1PIiYrMdohNHaaMnmOdDybae3c00vzx589seso+P38Q==",
-  "contentManifestSha256": "8c047ce615ff1a05d0bc5e329e47d1177106a443ff5ab9e5e27c36034b831b45",
+  "artifactId": "sha256:248035d4525c08d1dcbed2bc13dac56bae535a1e013a37fbf1dfe0e3eaeab8bd",
+  "tarballSha256": "248035d4525c08d1dcbed2bc13dac56bae535a1e013a37fbf1dfe0e3eaeab8bd",
+  "tarballIntegrity": "sha512-1nHtyIX058zew6hqJG3QCkNzibqqglaC9LswzFKHacH7QbXCUfSbHVSw+KA28tPFzb2PCrtjgJ0Nht4uY2yIRQ==",
+  "contentManifestSha256": "b121443abc87831f91b56657b4762f24b529e69410ad8f44328295b94ad6c3f4",
   "contentManifestVersion": 2,
   "contentManifestFormat": "hsm-tar-manifest-v2",
-  "tarballToolchain": "windows-x64 / node-22.14.0 (pre-hosted-qualification)",
+  "tarballToolchain": "linux-x64 / node-24",
   "srcFileCount": 83,
   "srcTreeSha256": "7efacc06d37ee233985464a581d5d9be2c3694b3c33832eb706ebd75321bad47",
   "previewBaseline": {
@@ -80,7 +80,7 @@
     },
     "liveDemo": {
       "verified": true,
-      "evidence": "Local Windows x64, Node 22.14.0 verified installed v1.11.0 tarball (walkthrough --version/setup/doctor/remember/list --rank/explain list_ranked/archive/unarchive/FTS5 round-trip/remove preserving data), child-process fault injection (authority P0-1 missing DB, P0-2 obsolete DB, identity P0-3 cross-workspace swap, P1 missing generation, 4-process concurrent bootstrap + stale fencing + Windows cleanup_pending recovery, read-to-write promotion), 280/280 exact top-5 retrieval parity vs published 1.10.0 and FTS5 with 0 leaks (expandVocabulary: true regressed held natural MRR 0.4308 -> 0.3969), and headless Chrome dashboard audit at 1280x820 and 390x844 (0 console errors, 0 overflow)."
+      "evidence": "Local Windows x64, Node 22.14.0 verified installed canonical Linux x64 / Node 24 tarball (artifact 18448500546 from run 53254461491; 613,944 bytes, 164 entries, 76 JS, 9 docs with exact 9/9 LF-normalized parity vs 236546f, 2 PNGs, 0 .map files, 0 internal eval fixtures): SHA-256/SHA-512/hsm-tar-manifest-v2 matched pack.json byte-for-byte, package:smoke passed (code-and-test p50 11.01 ms / p95 12.87 ms), walkthrough passed (--version/setup/doctor/remember/list --rank/explain list_ranked/archive/unarchive/FTS5 round-trip/remove preserving data), child-process fault injection passed (authority P0-1 missing DB, P0-2 obsolete DB, identity P0-3 cross-workspace swap, P1 missing generation, 4-process concurrent bootstrap + stale fencing + Windows cleanup_pending recovery, read-to-write promotion), 280/280 exact top-5 retrieval parity vs published 1.10.0 and FTS5 with 0 leaks (expandVocabulary: true regressed held natural MRR 0.4308 -> 0.3969), and headless Chrome dashboard audit at 1280x820 and 390x844 (0 console errors, 0 overflow). Hosted 3/3 release gates (run 53254461491) and 9/9 CI matrix (runs 53252822475 and 53254455308) passed on first try."
     },
     "matchedBenchmark": {
       "commit": "01d177d",
@@ -90,5 +90,8 @@
       "allPassed": true,
       "note": "Historical evidence retained for unchanged surgical slice workflow; no new live AI or paid-API benchmarks were run for v1.11.0. External 14-day human developer evaluation remains outstanding (DeveloperFeedbackKit.md ready, 0 participants contacted). Controlled cold-bootstrap preload benchmarks on Windows Node 22.14.0: balanced rotated A/B/C trials cut lockHoldMsAll p50 56.90 -> 19.34 ms (-66.0%, 4 procs) and 55.45 -> 17.98 ms (-67.6%, 6 procs); compiled FtsStore 4-proc firstWriteMs p50 fell 252.79 -> 127.20 ms (-49.7%, p95 385.44 -> 236.55 ms)."
     }
-  }
+  },
+  "qualifiedArtifactRunId": "53254461491",
+  "ciRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53254461491",
+  "ciMatrixRunUrl": "https://github.com/framesxsab/HyperSABMemory/actions/runs/53254455308"
 }
