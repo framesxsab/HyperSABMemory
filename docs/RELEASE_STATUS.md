@@ -1,12 +1,14 @@
 # HyperSABMemory — Current Release Status Ledger
 
-- **Current Target Release**: **`v1.5.0-preview.2`** — **Integrating & Verifying (Path B Scoped Delta Acceptance)**; `v1.5.0-preview.1` published `--tag preview` at `dcfc8bf1bdf4bd3e59cb2cf6f1e4b504acc5b523` (GitHub prerelease live; `latest` unchanged at `1.4.1`; stable `X.Y.Z` remains `NO-GO`)
-- **Published Package State (Verified)**: `npm` versions `1.3.0`, `1.4.0`, `1.4.1` (`latest`), `1.5.0-preview.1` (`preview`); Git tags through `v1.5.0-preview.1` (`1.5.0-preview.2` and `v1.5.0-preview.2` unused)
-- **Active Integration Branch**: `feature/v1.5.0-preview.2` (Gate 5.5 evaluated runtime baseline `fc0d3c6fe4476c9c62363b1926e0e7122ddb0aae`; Path B scoped delta limited strictly to `src/cli/index.ts`, `src/cli/oneShotSetup.ts`, `src/harness/mcpAccess.ts`)
+- **Current Target Release**: **`v1.11.0`** (branch `release/v1.11.0-stable` from verified preview `v1.11.0-preview.1` @ `7459984c3100e0ee734ed5d84bbb7798f78d2b14`) — **Preparing for hosted qualification; publication NOT yet authorized**.
+- **Published Package State (Baseline Verified)**: `npm` `latest` = `1.10.0`, `preview` = `1.11.0-preview.1` (`1.11.0` unused); Git tag `v1.11.0-preview.1` live (`v1.11.0` unused).
+- **Defaults Preserved**: JSON (`memory_store.json`) default, SQLite FTS5 experimental/opt-in (`HYPERSABMEMORY_STORAGE=fts5`), `expandVocabulary: false`. External 14-day human developer evaluation remains outstanding.
+
+> **Historical note:** The table below preserves the original `v1.5.0-preview.1` / `v1.5.0-preview.2` milestone progress ledger verbatim.
 
 ---
 
-## 1. Milestone Progress Ledger
+## 1. Historical Milestone Progress Ledger (`v1.5.0` Series)
 
 | Gate / Phase | Scope | Outcome | Evidence |
 |---|---|---|---|

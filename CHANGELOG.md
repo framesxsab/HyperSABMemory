@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2027-01-02
+
+Stable release promoting `v1.11.0-preview.1` (**Retrieval & Storage Efficiency**) with targeted cold-bootstrap SQLite contention hardening, split Windows telemetry test reliability, and documentation synchronization. Keeps **JSON (`memory_store.json`) as the default backend**, experimental **SQLite FTS5 strictly opt-in (`HYPERSABMEMORY_STORAGE=fts5`)**, and **vocabulary expansion disabled (`expandVocabulary: false`)**. Zero new runtime dependencies, zero telemetry, zero paid APIs. External 14-day human developer feedback remains outstanding.
+
+### Changed (Since `v1.11.0-preview.1`)
+
+- **Cold FTS5 bootstrap contention (`src/memory/ftsStore.ts`)**: Added `preloadBetterSqlite3()` to warm `better-sqlite3`'s JS wrapper and native `.node` binding via an isolated `:memory:` handle strictly *outside* `memory_store.json.lock` during cold bootstrap (never opening or modifying any on-disk database outside the lock; `2,000 ms` lock budget and JSON lazy loading preserved). In balanced rotated `A/B/C` trials (Windows Node `22.14.0`, `12` rounds/size), `lockHoldMsAll` p50 fell `56.90 → 19.34 ms` (`-66.0%`, 4 procs) and `55.45 → 17.98 ms` (`-67.6%`, 6 procs); compiled `FtsStore` 4-process `firstWriteMs` p50 fell `252.79 → 127.20 ms` (`-49.7%`, p95 `385.44 → 236.55 ms`, `-38.6%`).
+- **Split slow Windows telemetry test (`tests/relayLaunch.test.ts`)**: Separated the combined telemetry test into 3 independent `it(...)` cases (missing terminal usage/retry refusal, custom runner unverified telemetry, and imported unverified bootstrap exclusion) with zero assertions removed and zero timeout changes.
+- **Documentation & stable-doc guards (`README.md`, `docs/WORKFLOWS.md`, `docs/RELEASE_NOTES_v1.11.0.md`, `tests/releasePreflight.test.ts`, core docs)**: Removed stale `v1.5.0` setup instructions and author-local filesystem paths from `docs/WORKFLOWS.md`, replaced preview-branch links in `README.md` with stable/tag-pinned links, added migration backup retention and safe-cleanup guidance, synchronized release metadata, and added narrowly scoped automated documentation guards rejecting author-local paths, stale `v1.5.0` active instructions, and preview-branch links in stable docs without flagging valid historical references.
+
+### Summary of Cumulative Changes Since `v1.10.0`
+
+See [`[1.11.0-preview.1]`](CHANGELOG.md) below for the complete engineering breakdown of lazy CLI startup (`1,385.2 ms → 60.3 ms` `--version` median), npm source-map exclusion (`300 → 164` files, `-36.0%` unpacked bytes), shared BM25 primitives and explicit `list --rank`/`--bm25`, `list_ranked` Context Inspector tracing, reversible `archive`/`unarchive`/`archive-list` and advisory `supersession-candidates`, experimental opt-in SQLite FTS5 (`HYPERSABMEMORY_STORAGE=fts5`), canonical 11-state backend authority and required identity enforcement, read-only connection lifecycle recovery, and Dashboard `Archived`/`Storage` UI updates.
+
 ## [1.11.0-preview.1] - 2027-01-01
 
 Opt-in developer preview (`--tag preview`) delivering **Retrieval & Storage Efficiency** on top of stable `v1.10.0`. Keeps JSON (`memory_store.json`) as the default backend, keeps experimental SQLite FTS5 strictly opt-in (`HYPERSABMEMORY_STORAGE=fts5`), keeps vocabulary expansion disabled by default (`expandVocabulary: false`), and keeps MCP tool profiles, token budgets (`1,500`/`600`/`400`), and Context Inspector privacy caps (`16 KiB`) unchanged. Stable `latest` remains `1.10.0`.

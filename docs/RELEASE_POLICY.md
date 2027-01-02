@@ -2,7 +2,11 @@
 
 **Preview.1 recovery gate.** Confirm live WAL reads, denied writes, permission restoration and verified promotion on the same engine. Keep POSIX open-handle and Windows cleanup checks synchronized. Require the Windows nested preflight and all identity cases with unchanged timeouts. Preserve failed attempts alongside qualification evidence.
 
-## Retrieval & Storage Efficiency Preview (`v1.11.0-preview.1`)
+## Stable Release Gate (`v1.11.0`)
+
+Promote from verified `v1.11.0-preview.1` (`7459984c3100e0ee734ed5d84bbb7798f78d2b14`) via a fresh candidate-specific `docs/acceptance/v1.11.0-acceptance.json` (`schemaVersion: 2`). Keep JSON as the default backend, experimental SQLite FTS5 opt-in (`HYPERSABMEMORY_STORAGE=fts5`), and `expandVocabulary` disabled by default. Verify cold-bootstrap preload contention reduction with the unchanged `2,000 ms` lock budget, independent `tests/relayLaunch.test.ts` telemetry cases without timeout inflation, documentation guards blocking author-local paths / obsolete `v1.5.0` active instructions / preview-branch links in stable docs, 280-query retrieval parity, cross-platform 9-lane CI + 3-OS release qualification, canonical Linux artifact verification, and explicit owner authorization before tagging or publishing. External human developer feedback remains outstanding and must not be represented as complete.
+
+## Retrieval & Storage Efficiency Preview (`v1.11.0-preview.1`, historical)
 
 Keep JSON as the default backend, experimental SQLite FTS5 opt-in (`HYPERSABMEMORY_STORAGE=fts5`), and `expandVocabulary` disabled by default. Verify lazy `--version` startup, exclusion of `dist/**/*.map` from npm tarballs (without embedding circular tarball byte sizes inside packaged docs), 120-query JSON-vs-FTS5 exact top-5 parity, the 11-state backend authority and required ownership identity matrix, child-process-synchronized open-handle migration/recovery behavior across POSIX and Windows, and clean `package:smoke` + installed-tarball fault injection. Existing gates, historical ledgers, and owner publication authorization remain mandatory.
 

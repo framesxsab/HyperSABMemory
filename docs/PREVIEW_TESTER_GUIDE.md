@@ -1,6 +1,6 @@
 # Developer Preview Guide — HyperSABMemory v1.11.0-preview.1 (8-Minute Walkthrough)
 
-> **Opt-in Developer Preview (`--tag preview`)**: Use `hypersabmemory@1.11.0-preview.1` once published (or `node dist/cli/index.js` in a source checkout). Stable `latest` remains `1.10.0` (`npx hypersabmemory`). For the earlier `v1.9.0` cross-agent task handoff walkthrough, see [DEMO_V190.md](DEMO_V190.md).
+> **Historical Preview Walkthrough (`v1.11.0-preview.1`, published under `--tag preview`):** Retained verbatim as the reproducible 8-minute walkthrough for `hypersabmemory@1.11.0-preview.1`. For current stable usage, see [README.md](../README.md) and [WORKFLOWS.md](WORKFLOWS.md) (`npx hypersabmemory`). For the earlier `v1.9.0` cross-agent task handoff walkthrough, see [DEMO_V190.md](DEMO_V190.md).
 
 This **8-minute reproducible walkthrough** runs locally inside a disposable Git repository with **zero** paid services, API keys, telemetry, or background watchers. It exercises **Retrieval & Storage Efficiency** (`v1.11.0-preview.1`), **Context Inspector** (`v1.10.0-preview.1`), and **Evidence Transparency** (`v1.10.0-preview.2`). Vocabulary expansion remains **disabled by default**.
 

@@ -1,6 +1,6 @@
 # HyperSABMemory — Product Requirements Document (PRD)
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Retrieval, Storage Efficiency & Context Transparency (`v1.11.0`)
 
 Help a developer diagnose an unexpected context result without retaining a prompt or increasing the default tool list. Success requires correct explanations, output parity and measured overhead.
 
