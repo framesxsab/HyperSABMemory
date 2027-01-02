@@ -24,8 +24,25 @@ import type Database from 'better-sqlite3';
 import { withFileLock } from './fileLock.js';
 
 const requireFromHere = createRequire(import.meta.url);
+let nativeSqlitePreloaded = false;
 function loadBetterSqlite3(): typeof Database {
   return requireFromHere('better-sqlite3') as typeof Database;
+}
+
+/**
+ * Preload better-sqlite3's JS wrapper and native `.node` addon outside the
+ * bootstrap file lock without opening or modifying any on-disk database.
+ */
+function preloadBetterSqlite3(): void {
+  if (nativeSqlitePreloaded) return;
+  try {
+    const BetterSqlite3 = loadBetterSqlite3();
+    const warmup = new BetterSqlite3(':memory:');
+    warmup.close();
+    nativeSqlitePreloaded = true;
+  } catch {
+    // Defer error reporting to the locked open path so mapSqliteError handles it consistently.
+  }
 }
 import {
   type ActiveMemorySnapshotToken,
@@ -521,6 +538,7 @@ export class FtsStore {
     // Serialize initial bootstrap (including the window between DB creation and marker write) via shared lock.
     if (writeMode && (!fs.existsSync(this.dbPath) || !fs.existsSync(getBackendMarkerPath(this.memoryDir)))) {
       fs.mkdirSync(this.memoryDir, { recursive: true });
+      preloadBetterSqlite3();
       const lockPath = path.join(this.memoryDir, `${JSON_STORE_FILE}.lock`);
       return withFileLock(lockPath, () => doBootstrapOrOpen());
     }
