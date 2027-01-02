@@ -33,8 +33,12 @@ import {
   writeAtomicText,
   writeBufferCompletely
 } from './fileLock.js';
+import {
+  assertBackendOwned,
+  captureBackendOwnershipId
+} from './storageBackend.js';
 
-export type MemoryStatus = 'active' | 'forgotten' | 'superseded';
+export type MemoryStatus = 'active' | 'forgotten' | 'superseded' | 'archived';
 
 export type MemoryEvidenceOrigin = 'task_source' | 'task_evidence' | 'workspace_capture' | 'caller_pinned';
 
@@ -81,6 +85,8 @@ export interface MemoryRecord extends StructuredMemory {
   invalidAt?: string;
   supersedes?: string;
   supersededBy?: string;
+  archivedAt?: string;
+  archivedReason?: string;
   source?: 'seed' | 'auto' | 'user';
 }
 
@@ -126,7 +132,9 @@ export type MemoryStoreIntegrityErrorCode =
   | 'PENDING_TRANSACTION_CLEAR_UNCERTAIN'
   | 'SUPERSESSION_COMMIT_UNCERTAIN'
   | 'FORGET_PRIMARY_WRITE_UNCERTAIN'
-  | 'RECOVERY_LOCK_UNAVAILABLE';
+  | 'RECOVERY_LOCK_UNAVAILABLE'
+  | 'STORAGE_BACKEND_STALE'
+  | 'STORAGE_MIGRATION_IN_PROGRESS';
 
 export interface MemoryStoreIntegrityErrorOptions {
   cause?: unknown;
@@ -265,6 +273,12 @@ function assertValidMemoryRecordWrite(record: Partial<MemoryRecord>): void {
   if (record.invalidationReason !== undefined && typeof record.invalidationReason !== 'string') {
     throw new Error(`Invalid invalidationReason on record "${record.id}": must be a string`);
   }
+  if (record.archivedAt !== undefined && (typeof record.archivedAt !== 'string' || !record.archivedAt.trim())) {
+    throw new Error(`Invalid archivedAt on record "${record.id}": must be a non-empty string`);
+  }
+  if (record.archivedReason !== undefined && typeof record.archivedReason !== 'string') {
+    throw new Error(`Invalid archivedReason on record "${record.id}": must be a string`);
+  }
 }
 
 function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
@@ -290,6 +304,12 @@ function isValidMemoryRecord(parsed: unknown): parsed is MemoryRecord {
     return false;
   }
   if (candidate.invalidationReason !== undefined && typeof candidate.invalidationReason !== 'string') {
+    return false;
+  }
+  if (candidate.archivedAt !== undefined && (typeof candidate.archivedAt !== 'string' || !candidate.archivedAt.trim())) {
+    return false;
+  }
+  if (candidate.archivedReason !== undefined && typeof candidate.archivedReason !== 'string') {
     return false;
   }
   return true;
@@ -343,6 +363,7 @@ export function hasMemoryStoreArtifacts(baseDir: string): boolean {
 }
 
 export class SqliteStore {
+  private readonly baseDir: string;
   private storagePath: string;
   private memoryMap: Map<string, MemoryRecord> = new Map();
   private loadedFile?: string;
@@ -356,11 +377,29 @@ export class SqliteStore {
   private cacheEpoch = 0;
   private lockedReadSeq = 0;
   private lockedSnapshotToken?: ActiveMemorySnapshotToken;
+  private boundOwnershipId: string | null | undefined;
+  private readonly skipOwnershipCheck: boolean;
 
-  constructor(baseDir: string = '.hypersabmemory', deferLoad = false) {
+  constructor(
+    baseDir: string = '.hypersabmemory',
+    deferLoad = false,
+    options?: { expectedOwnershipId?: string | null; skipOwnershipCheck?: boolean }
+  ) {
+    this.baseDir = baseDir;
     this.storagePath = path.join(baseDir, 'memory_store.json');
+    this.skipOwnershipCheck = options?.skipOwnershipCheck === true;
+    this.boundOwnershipId = options?.expectedOwnershipId !== undefined
+      ? options.expectedOwnershipId
+      : this.skipOwnershipCheck
+        ? undefined
+        : captureBackendOwnershipId(baseDir);
     this.ensureStorageDir(baseDir);
     if (!deferLoad) this.loadStore(true, false);
+  }
+
+  private assertJsonOwnership(operation: MemoryOperationKind): void {
+    if (this.skipOwnershipCheck) return;
+    assertBackendOwned(this.baseDir, 'json', this.boundOwnershipId, operation);
   }
 
   private ensureStorageDir(dir: string): void {
@@ -1398,6 +1437,7 @@ export class SqliteStore {
   }
 
   private loadStoreLocked(warnWhenMissing: boolean): void {
+    this.assertJsonOwnership('read');
     // 1) Check pending transaction marker under the exclusive lock.
     const pendingBuf = this.readPendingMarkerRaw();
     if (pendingBuf !== undefined) {
@@ -1709,6 +1749,7 @@ export class SqliteStore {
    */
   public saveStore(): void {
     withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('recovery');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
       this.reconcileTombstonesUnderLock();
@@ -1719,6 +1760,7 @@ export class SqliteStore {
   public set(record: Omit<MemoryRecord, 'timestamp'> & { timestamp?: string }): MemoryRecord {
     assertValidMemoryRecordWrite(record);
     return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership(record.status === 'forgotten' ? 'forget' : 'setAndSupersede');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
       this.reconcileTombstonesUnderLock();
@@ -1772,6 +1814,7 @@ export class SqliteStore {
   ): MemoryRecord {
     assertValidMemoryRecordWrite(record);
     return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('setAndSupersede');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
 
@@ -1910,6 +1953,45 @@ export class SqliteStore {
    * Validates pending transactions, primary JSON, fallback state, and durable
    * tombstones in one lock acquisition without mutating any persistence file.
    */
+  /**
+   * Authoritative read-only health and byte-exact snapshot inspection for callers that
+   * ALREADY hold `memory_store.json.lock` (e.g., `migrateJsonToFts5`). Guarantees records,
+   * tombstones, raw bytes, and SHA-256 digests come from one single lock acquisition.
+   */
+  public inspectHealthUnderLock(): {
+    records: MemoryRecord[];
+    tombstones: DurableTombstone[];
+    rawPrimaryBuf: Buffer | undefined;
+    rawTombstonesBuf: Buffer | undefined;
+    sourceSha256: string | undefined;
+    tombstonesSha256: string | undefined;
+    primaryPresent: boolean;
+    primaryValid: boolean;
+    storageState: MemoryStoreStateClassification;
+    recoveredFrom?: string;
+  } {
+    this.loadStoreLocked(false);
+    const primaryPresent = fs.existsSync(this.storagePath);
+    const primaryValid = !primaryPresent || this.loadedFile === this.storagePath;
+    const recoveredFrom =
+      this.loadedFile && this.loadedFile !== this.storagePath ? path.basename(this.loadedFile) : undefined;
+    const rawPrimaryBuf = primaryPresent && this.loadedFile === this.storagePath ? this.loadedBuffer : undefined;
+    const rawTombstonesBuf = this.loadedTombstonesBuffer;
+    const tombstones = Array.from(this.parseTombstones(rawTombstonesBuf).values());
+    return {
+      records: Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec)),
+      tombstones,
+      rawPrimaryBuf,
+      rawTombstonesBuf,
+      sourceSha256: rawPrimaryBuf ? sha256Hex(rawPrimaryBuf) : undefined,
+      tombstonesSha256: rawTombstonesBuf ? sha256Hex(rawTombstonesBuf) : undefined,
+      primaryPresent,
+      primaryValid,
+      storageState: this.lastStateClassification ?? 'uninitialized',
+      ...(recoveredFrom ? { recoveredFrom } : {})
+    };
+  }
+
   public inspectHealth(): {
     records: MemoryRecord[];
     primaryPresent: boolean;
@@ -1919,17 +2001,13 @@ export class SqliteStore {
   } {
     try {
       return withFileLock(this.lockPath, () => {
-        this.loadStoreLocked(false);
-        const primaryPresent = fs.existsSync(this.storagePath);
-        const primaryValid = !primaryPresent || this.loadedFile === this.storagePath;
-        const recoveredFrom =
-          this.loadedFile && this.loadedFile !== this.storagePath ? path.basename(this.loadedFile) : undefined;
+        const res = this.inspectHealthUnderLock();
         return {
-          records: Array.from(this.memoryMap.values(), (rec) => this.cloneRecord(rec)),
-          primaryPresent,
-          primaryValid,
-          storageState: this.lastStateClassification ?? 'uninitialized',
-          ...(recoveredFrom ? { recoveredFrom } : {})
+          records: res.records,
+          primaryPresent: res.primaryPresent,
+          primaryValid: res.primaryValid,
+          storageState: res.storageState,
+          ...(res.recoveredFrom ? { recoveredFrom: res.recoveredFrom } : {})
         };
       });
     } catch (err) {
@@ -1969,6 +2047,7 @@ export class SqliteStore {
     records: MemoryRecord[];
     token?: ActiveMemorySnapshotToken;
   } {
+    this.assertJsonOwnership('read');
     if (
       prev !== undefined &&
       prev.epoch === this.cacheEpoch &&
@@ -2029,8 +2108,79 @@ export class SqliteStore {
     return this.cachedActive.map((rec) => this.cloneRecord(rec));
   }
 
+  public getArchived(): MemoryRecord[] {
+    this.loadStore(false, false);
+    return Array.from(this.memoryMap.values())
+      .filter((record) => record.status === 'archived')
+      .map((rec) => this.cloneRecord(rec));
+  }
+
+  public getCounts(): { recorded: number; active: number; archived: number; superseded: number; forgotten: number } {
+    this.loadStore(false, false);
+    const counts = { recorded: 0, active: 0, archived: 0, superseded: 0, forgotten: 0 };
+    for (const rec of this.memoryMap.values()) {
+      counts.recorded += 1;
+      const st = rec.status ?? 'active';
+      if (st === 'active') counts.active += 1;
+      else if (st === 'archived') counts.archived += 1;
+      else if (st === 'superseded') counts.superseded += 1;
+      else if (st === 'forgotten') counts.forgotten += 1;
+    }
+    return counts;
+  }
+
+  /** Reversibly archives an active memory without deletion (never touches forgotten/superseded). */
+  public archive(id: string, reason?: string): MemoryRecord | undefined {
+    return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('setAndSupersede');
+      this.resolvePendingTransactionUnderLock();
+      this.loadStore(false, true);
+      const existing = this.memoryMap.get(id);
+      if (!existing) return undefined;
+      if (existing.status === 'forgotten' || existing.status === 'superseded') {
+        throw new Error(`Cannot archive ${existing.status} memory ID "${id}"`);
+      }
+      if (existing.status === 'archived') return this.cloneRecord(existing);
+      const trimmedReason = reason?.trim();
+      const updated: MemoryRecord = {
+        ...existing,
+        status: 'archived',
+        archivedAt: new Date().toISOString(),
+        ...(trimmedReason ? { archivedReason: trimmedReason } : {})
+      };
+      const nextRecords = new Map(this.memoryMap);
+      nextRecords.set(updated.id, updated);
+      this.writeRecords(nextRecords.values());
+      this.memoryMap = nextRecords;
+      return this.cloneRecord(updated);
+    });
+  }
+
+  /** Restores a reversibly archived memory back to active (never resurrects forgotten/superseded). */
+  public unarchive(id: string): MemoryRecord | undefined {
+    return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('setAndSupersede');
+      this.resolvePendingTransactionUnderLock();
+      this.loadStore(false, true);
+      const existing = this.memoryMap.get(id);
+      if (!existing) return undefined;
+      if (existing.status === 'forgotten' || existing.status === 'superseded') {
+        throw new Error(`Cannot unarchive ${existing.status} memory ID "${id}"`);
+      }
+      if ((existing.status ?? 'active') === 'active') return this.cloneRecord(existing);
+      const { archivedAt: _a, archivedReason: _r, ...rest } = existing;
+      const restored: MemoryRecord = { ...rest, status: 'active' };
+      const nextRecords = new Map(this.memoryMap);
+      nextRecords.set(restored.id, restored);
+      this.writeRecords(nextRecords.values());
+      this.memoryMap = nextRecords;
+      return this.cloneRecord(restored);
+    });
+  }
+
   public forget(id: string): MemoryRecord | undefined {
     return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('forget');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
       const existing = this.memoryMap.get(id);
@@ -2051,6 +2201,7 @@ export class SqliteStore {
 
   public supersede(id: string, successorId: string, reason?: string): MemoryRecord | undefined {
     return withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('supersede');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
       const existing = this.memoryMap.get(id);
@@ -2085,6 +2236,7 @@ export class SqliteStore {
 
   public clear(): void {
     withFileLock(this.lockPath, () => {
+      this.assertJsonOwnership('recovery');
       this.resolvePendingTransactionUnderLock();
       this.loadStore(false, true);
       this.writeRecords([]);

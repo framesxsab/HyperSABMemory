@@ -4,23 +4,10 @@
  */
 
 import { Command, Option } from 'commander';
-import { formatRelay } from '../harness/taskContext.js';
 import picocolors from 'picocolors';
 import type { TaskContextSelection } from '../harness/adaptiveTaskContext.js';
-import { TaskError, type TaskState } from '../memory/taskLedger.js';
-import {
-  checkpointTask,
-  formatTaskError,
-  listTasks,
-  releaseTask,
-  resumeTask,
-  showTask,
-  startTask,
-  TaskWorkflowError,
-  type CheckpointTaskWorkflowInput,
-  type CheckpointTaskWorkflowResult
-} from './taskWorkflow.js';
-import { applyStructuredCheckpoint, readCheckpointInput } from './checkpointInput.js';
+import type { TaskState } from '../memory/taskLedger.js';
+import type { CheckpointTaskWorkflowInput, CheckpointTaskWorkflowResult } from './taskWorkflow.js';
 
 function collect(value: string, previous: string[]): string[] {
   return previous.concat([value]);
@@ -36,27 +23,30 @@ function sessionHint(sessionId: string): string {
     `or set it once: PowerShell \`$env:HYPERSABMEMORY_SESSION_ID='${sessionId}'\` | bash \`export HYPERSABMEMORY_SESSION_ID='${sessionId}'\``;
 }
 
-function parseLeaseGeneration(raw: string | undefined): number | undefined {
+async function parseLeaseGeneration(raw: string | undefined): Promise<number | undefined> {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^[1-9]\d*$/.test(trimmed)) {
+    const { TaskWorkflowError } = await import('./taskWorkflow.js');
     throw new TaskWorkflowError('INVALID_INPUT', `--lease-gen must be a positive integer (received "${raw}").`, { raw });
   }
   return Number(trimmed);
 }
 
-function parseLeaseMinutes(raw: string): number {
+async function parseLeaseMinutes(raw: string): Promise<number> {
   const trimmed = raw.trim();
   if (!trimmed || !/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const { TaskWorkflowError } = await import('./taskWorkflow.js');
     throw new TaskWorkflowError('INVALID_INPUT', `--lease must be a positive number of minutes (received "${raw}").`, { raw });
   }
   return Number(trimmed);
 }
 
-function parseRevision(raw: string | undefined): number | undefined {
+async function parseRevision(raw: string | undefined): Promise<number | undefined> {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^[1-9]\d*$/.test(trimmed)) {
+    const { TaskWorkflowError } = await import('./taskWorkflow.js');
     throw new TaskWorkflowError('INVALID_INPUT', `--revision must be a positive integer (received "${raw}").`, { raw });
   }
   return Number(trimmed);
@@ -68,7 +58,11 @@ const SAFE_DETAIL_KEYS = [
   'checkpointPersisted', 'stalePaths', 'refKind', 'recovery', 'field', 'unknownFields', 'leaseExpiresAt'
 ];
 
-function handleFailure(err: unknown, selector?: string, asJson?: boolean): void {
+async function handleFailure(err: unknown, selector?: string, asJson?: boolean): Promise<void> {
+  const [{ formatTaskError, TaskWorkflowError }, { TaskError }] = await Promise.all([
+    import('./taskWorkflow.js'),
+    import('../memory/taskLedger.js')
+  ]);
   const code = err instanceof Error && 'code' in err ? String((err as { code?: unknown }).code) : 'ERROR';
   const message = formatTaskError(err, selector);
   if (asJson) {
@@ -241,8 +235,9 @@ export function registerTaskCommands(program: Command): void {
     .option('--all', 'Include completed (reported_complete) tasks', false)
     .option('--state <state>', 'Filter by state: ready | claimed | blocked | reported_complete')
     .option('--json', 'Output JSON', false)
-    .action((options: { all?: boolean; state?: TaskState; json?: boolean }) => {
+    .action(async (options: { all?: boolean; state?: TaskState; json?: boolean }) => {
       try {
+        const { listTasks } = await import('./taskWorkflow.js');
         const entries = listTasks(process.cwd(), { all: options.all === true, state: options.state });
         if (options.json) {
           console.log(JSON.stringify({ ok: true, count: entries.length, tasks: entries }, null, 2));
@@ -269,7 +264,7 @@ export function registerTaskCommands(program: Command): void {
         }
         console.log('');
       } catch (err) {
-        handleFailure(err, undefined, options.json);
+        await handleFailure(err, undefined, options.json);
       }
     });
 
@@ -291,7 +286,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--no-claim', 'Create in ready state without claiming a lease')
     .option('--allow-duplicate', 'Create even if an unfinished task with the same goal exists (default: fail closed)', false)
     .option('--json', 'Output JSON', false)
-    .action((goal: string, options: {
+    .action(async (goal: string, options: {
       accept: string[];
       acceptance: string[];
       constraint: string[];
@@ -308,7 +303,8 @@ export function registerTaskCommands(program: Command): void {
       json?: boolean;
     }) => {
       try {
-        const leaseMinutes = options.claim ? parseLeaseMinutes(options.lease) : undefined;
+        const { startTask } = await import('./taskWorkflow.js');
+        const leaseMinutes = options.claim ? await parseLeaseMinutes(options.lease) : undefined;
         const result = startTask(process.cwd(), {
           goal,
           acceptanceCriteria: [...options.accept, ...options.acceptance],
@@ -343,7 +339,7 @@ export function registerTaskCommands(program: Command): void {
         }
         console.log(picocolors.gray(`  Capsule tokens: ${result.context.estimatedTokens}/600`));
       } catch (err) {
-        handleFailure(err, undefined, options.json);
+        await handleFailure(err, undefined, options.json);
       }
     });
 
@@ -360,7 +356,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
     .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
-    .action((id: string | undefined, options: {
+    .action(async (id: string | undefined, options: {
       capsule?: boolean;
       brief?: boolean;
       include: string[];
@@ -372,6 +368,10 @@ export function registerTaskCommands(program: Command): void {
       json?: boolean;
     }) => {
       try {
+        const [{ showTask }, { formatRelay }] = await Promise.all([
+          import('./taskWorkflow.js'),
+          import('../harness/taskContext.js')
+        ]);
         const result = showTask(process.cwd(), id, {
           brief: options.brief === true,
           ...(options.include.length ? { includePaths: options.include } : {}),
@@ -408,7 +408,7 @@ export function registerTaskCommands(program: Command): void {
         printAdaptiveView(result.adaptive);
         console.log('');
       } catch (err) {
-        handleFailure(err, id, options.json);
+        await handleFailure(err, id, options.json);
       }
     });
 
@@ -438,7 +438,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--session <id>', 'Session ID holding the active lease (or set HYPERSABMEMORY_SESSION_ID)')
     .option('--lease-token <token>', 'Lease ownership credential (or set HYPERSABMEMORY_LEASE_TOKEN)')
     .option('--json', 'Output JSON', false)
-    .action((id: string | undefined, options: {
+    .action(async (id: string | undefined, options: {
       input?: string;
       summary?: string;
       next?: string;
@@ -463,8 +463,13 @@ export function registerTaskCommands(program: Command): void {
       json?: boolean;
     }) => {
       try {
-        const parsedRevision = parseRevision(options.revision);
-        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
+        const [{ checkpointTask, TaskWorkflowError }, { applyStructuredCheckpoint, readCheckpointInput }, { formatRelay }] = await Promise.all([
+          import('./taskWorkflow.js'),
+          import('./checkpointInput.js'),
+          import('../harness/taskContext.js')
+        ]);
+        const parsedRevision = await parseRevision(options.revision);
+        const parsedLeaseGen = await parseLeaseGeneration(options.leaseGen);
 
         let result: CheckpointTaskWorkflowResult & { released?: boolean };
         if (options.input !== undefined) {
@@ -532,7 +537,7 @@ export function registerTaskCommands(program: Command): void {
         console.log(formatRelay(result.context));
         printFreshnessAndWarnings([], [], result.context.warnings);
       } catch (err) {
-        handleFailure(err, id, options.json);
+        await handleFailure(err, id, options.json);
       }
     });
 
@@ -554,7 +559,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--focus <text>', 'Focus hint for --adaptive ranking (<= 512 chars)')
     .option('--include-experience', 'Include bounded experience attempt report with --adaptive', false)
     .option('--json', 'Output JSON', false)
-    .action((id: string | undefined, options: {
+    .action(async (id: string | undefined, options: {
       agent?: string;
       session?: string;
       leaseToken?: string;
@@ -571,8 +576,12 @@ export function registerTaskCommands(program: Command): void {
       json?: boolean;
     }) => {
       try {
-        const leaseMinutes = parseLeaseMinutes(options.lease);
-        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
+        const [{ resumeTask }, { formatRelay }] = await Promise.all([
+          import('./taskWorkflow.js'),
+          import('../harness/taskContext.js')
+        ]);
+        const leaseMinutes = await parseLeaseMinutes(options.lease);
+        const parsedLeaseGen = await parseLeaseGeneration(options.leaseGen);
         const result = resumeTask(process.cwd(), id, {
           agent: options.agent,
           sessionId: options.session,
@@ -611,7 +620,7 @@ export function registerTaskCommands(program: Command): void {
         printBriefView(result.brief);
         printAdaptiveView(result.adaptive);
       } catch (err) {
-        handleFailure(err, id, options.json);
+        await handleFailure(err, id, options.json);
       }
     });
 
@@ -627,7 +636,7 @@ export function registerTaskCommands(program: Command): void {
     .option('--summary <text>', 'Handoff summary recorded before release')
     .option('--next <text>', 'Next concrete action for the incoming agent')
     .option('--json', 'Output JSON', false)
-    .action((id: string | undefined, options: {
+    .action(async (id: string | undefined, options: {
       agent?: string;
       session?: string;
       leaseToken?: string;
@@ -638,8 +647,9 @@ export function registerTaskCommands(program: Command): void {
       json?: boolean;
     }) => {
       try {
-        const parsedRevision = parseRevision(options.revision);
-        const parsedLeaseGen = parseLeaseGeneration(options.leaseGen);
+        const { releaseTask } = await import('./taskWorkflow.js');
+        const parsedRevision = await parseRevision(options.revision);
+        const parsedLeaseGen = await parseLeaseGeneration(options.leaseGen);
         const result = releaseTask(process.cwd(), id, {
           agent: options.agent,
           sessionId: options.session,
@@ -660,7 +670,7 @@ export function registerTaskCommands(program: Command): void {
           console.log(picocolors.gray(`  Next for incoming agent: ${result.task.nextAction}`));
         }
       } catch (err) {
-        handleFailure(err, id, options.json);
+        await handleFailure(err, id, options.json);
       }
     });
 }

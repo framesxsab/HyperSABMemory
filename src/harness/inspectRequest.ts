@@ -7,7 +7,7 @@ import { HybridSearchEngine } from '../memory/hybridSearch.js';
 import { buildHandoffBrief } from '../cli/handoffCommand.js';
 import { TokenCompressor } from './tokenCompressor.js';
 
-const routes = ['query', 'memory', 'graph', 'idle', 'full', 'query_evidence', 'task_grounded_query', 'dashboard', 'list', 'handoff'];
+const routes = ['query', 'memory', 'graph', 'idle', 'full', 'query_evidence', 'task_grounded_query', 'dashboard', 'list', 'list_ranked', 'handoff'];
 const allowed = new Set(['route', 'query', 'taskId', 'expected']);
 export async function inspectRequest(root: string, input: unknown, backend?: HyperSABMemoryMcpServer) {
   const invalid = () => new RequestTrace().finish('unsupported', 'INVALID_REQUEST', {});
@@ -33,7 +33,15 @@ export async function inspectRequest(root: string, input: unknown, backend?: Hyp
       let outcome = 'SELECTED';
       let metadataChanged = false;
       if (route === 'list') {
-        const records = new TemporalMemoryEngine(root).query(query, 10);
+        const engine = new TemporalMemoryEngine(root);
+        trace.event('storage', { backend: engine.getStorageBackend() });
+        const records = engine.query(query, 10);
+        members = records.map(r => r.id);
+        text = JSON.stringify(records);
+      } else if (route === 'list_ranked') {
+        const engine = new TemporalMemoryEngine(root);
+        trace.event('storage', { backend: engine.getStorageBackend(), mode: 'ranked' });
+        const records = new HybridSearchEngine(root, engine).searchRecords(query, 10);
         members = records.map(r => r.id);
         text = JSON.stringify(records);
       } else if (route === 'dashboard') {
@@ -82,7 +90,7 @@ export async function inspectRequest(root: string, input: unknown, backend?: Hyp
         rendered ? 'complete_facts_only' : 'record_ids';
       return trace.finish(route, outcome, {
         estimatedTokens: TokenCompressor.estimateTokens(text), bytes: Buffer.byteLength(text),
-        representation: route === 'list' ? 'selected records JSON' : 'result body',
+        representation: route === 'list' || route === 'list_ranked' ? 'selected records JSON' : 'result body',
         provenance, members: delivered?.slice(0, 10) ?? [], omittedMembers: Math.max(0, (delivered?.length ?? 0) - 10),
         target: expected ? (target && delivered?.includes(target) ? 'DELIVERED' : 'NOT_CONFIRMED') : undefined,
         next: metadataChanged ? 'Review changed historical references separately from current assertions.' :

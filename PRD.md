@@ -1,6 +1,6 @@
 # HyperSABMemory — Product Requirements Document (PRD)
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Retrieval, Storage Efficiency & Context Transparency (`v1.11.0`)
 
 Help a developer diagnose an unexpected context result without retaining a prompt or increasing the default tool list. Success requires correct explanations, output parity and measured overhead.
 
@@ -64,7 +64,8 @@ It takes proven temporal-memory-store designs as its core reference architecture
 
 ## 6. Current Baseline and V2 Guardrails
 
-- The store is JSON with atomic temp/rename writes and a backup file; `SqliteStore` is a legacy class name, not a SQLite implementation.
-- Search is lexical BM25 over active memories plus a substring-matched external graph leg. There is no vector index or built-in code indexer.
-- The context header remains capped at an estimated 1,500 tokens. Improve relevance and freshness before considering a larger budget.
+- The default store remains JSON (`memory_store.json`) with atomic temp/rename writes, write-ahead intent, and backup file; `SqliteStore` is the legacy JSON store class name. An **opt-in experimental SQLite FTS5 backend** (`HYPERSABMEMORY_STORAGE=fts5` in `src/memory/ftsStore.ts`) is available via explicit reversible migration (`storage migrate --to-fts5` / `--to-json`) using existing `better-sqlite3`, with zero mandatory migration, zero new runtime dependencies, and strict backend-ownership fencing to prevent divergence.
+- Search uses shared deterministic BM25 primitives (`src/memory/retrievalPrimitives.ts`) over active memories plus a substring-matched external graph leg. Conservative vocabulary expansion stays opt-in (off by default) pending held-out natural-query gains. There is no vector index or built-in code indexer.
+- Old valid decisions are preserved indefinitely with reversible archival (`archive`/`unarchive`); there is no automatic age-based expiry, silent deletion, or semantic auto-invalidation.
+- The context header remains capped at an estimated 1,500 tokens (`600` for handoffs). Improve relevance and freshness before considering a larger budget.
 - V2 must preserve the JSON record format, existing CLI/MCP contracts, local-first behavior, and the setup/remove flow unless a migration and compatibility decision is explicitly documented.

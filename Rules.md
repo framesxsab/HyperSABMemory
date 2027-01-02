@@ -1,6 +1,6 @@
 # HyperSABMemory — AI Agent Rules & Boundaries
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Context Intelligence & Evidence Transparency (`v1.11.0`)
 
 Diagnostic events accept only controlled labels, measurements and request-local ordinals. Never record user text, paths, secrets or hidden reasoning. Keep diagnostics off by default.
 

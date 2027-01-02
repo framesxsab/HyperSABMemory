@@ -54,6 +54,21 @@ describe('release README', () => {
       expect(images.has(`docs/dashboard${suffix}.png`), suffix || 'overview').toBe(true);
     }
   });
+
+  it('keeps active instructions free of author-local paths, obsolete v1.5.0 setup steps, and preview-branch links on stable releases', () => {
+    const { version } = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string };
+    const isStable = !version.includes('-');
+    const activeDocs = ['README.md', 'docs/WORKFLOWS.md', 'docs/AGENT_HANDOFF.md'];
+    for (const rel of activeDocs) {
+      const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      expect(content, `${rel} author-local path`).not.toMatch(/(?:[A-Za-z]:[/\\]Users[/\\]|\/Users\/[A-Za-z0-9._-]+\/|hypermemory-frictionless-intelligence)/);
+      expect(content, `${rel} obsolete v1.5.0 setup instruction`).not.toMatch(/(?:Published\s+`?v1\.5\.0`?\s+(?:IDE|Codex)|pulls\s+published\s+`?v1\.5\.0`?)/i);
+      if (isStable) {
+        expect(content, `${rel} preview branch link`).not.toMatch(/\/blob\/release\/v\d+\.\d+\.\d+-preview\.\d+\//);
+        expect(content, `${rel} unpublished preview wording`).not.toMatch(/Once published,\s*install the opt-in preview/i);
+      }
+    }
+  });
 });
 
 function makeReport(overrides: Record<string, unknown> = {}) {

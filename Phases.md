@@ -1,6 +1,11 @@
 # HyperSABMemory — Roadmap & Project Phases
 
-## Context Intelligence & Evidence Transparency (v1.10.0-preview.2)
+## Retrieval & Storage Efficiency (`v1.11.0`)
+- [x] Lazy CLI loading (`--version` median `60.3 ms` on published `preview.1` Windows Node 22.14.0), npm source-map exclusion (`!dist/**/*.map`), shared BM25 primitives with explicit `list --rank`/`--bm25`, `list_ranked` Inspector route, reversible `archive`/`unarchive`, and experimental opt-in SQLite FTS5 (`HYPERSABMEMORY_STORAGE=fts5`) with 11-state ownership/identity enforcement and reversible verified migration.
+- [x] Cold-bootstrap `preloadBetterSqlite3()` warmup outside `memory_store.json.lock` (`:memory:` only, `2,000 ms` lock budget preserved) and split `tests/relayLaunch.test.ts` telemetry test into 3 independent cases.
+- [ ] External human evaluation remains outstanding ([DeveloperFeedbackKit.md] voluntary 14-day study); JSON stays default, FTS5 stays experimental/opt-in, and `expandVocabulary` stays `false`.
+
+## Context Intelligence & Evidence Transparency (v1.10.0)
 
 Context Intelligence is in local development. The vocabulary experiment stays outside the production engine. Qualification and publication remain separate decisions.
 

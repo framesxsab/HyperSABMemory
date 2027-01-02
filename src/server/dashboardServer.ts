@@ -361,7 +361,8 @@ export class DashboardServer {
             const query = (url.searchParams.get('q') ?? '').trim().toLowerCase();
             const category = url.searchParams.get('category');
             const state = url.searchParams.get('state');
-            const all = this.memory.getAll().filter(r => !r.status || r.status === 'active' || r.status === 'superseded');
+            const includeArchived = url.searchParams.get('includeArchived') === '1' || state === 'archived';
+            const all = this.memory.getAll().filter(r => !r.status || r.status === 'active' || r.status === 'superseded' || (includeArchived && r.status === 'archived'));
             const matching = all.filter(r => (!category || r.category === category) &&
               (!state || (r.status ?? 'active') === state) &&
               (!query || [r.content, ...r.artifacts ?? [], ...r.tags ?? []].some(v => v.toLowerCase().includes(query))));
@@ -376,10 +377,16 @@ export class DashboardServer {
                 paths,
                 tags: (r.tags ?? []).map(t => redactSessionText(t, 100)),
                 freshness: assessment.evidenceState,
+                ...(r.archivedReason ? { archivedReason: redactSessionText(r.archivedReason, 200) } : {}),
                 ...detail
               };
             });
-            return res.end(JSON.stringify({ records, total: matching.length, categories: [...new Set(all.map(r => r.category))].sort() }));
+            return res.end(JSON.stringify({
+              records,
+              total: matching.length,
+              categories: [...new Set(all.map(r => r.category))].sort(),
+              storageBackend: this.memory.getStorageBackend()
+            }));
           }
 
           // Endpoint: /api/status
@@ -388,6 +395,7 @@ export class DashboardServer {
             const payload = JSON.stringify({
               status: 'online',
               workspace: this.workspaceDir,
+              storageBackend: this.memory.getStorageBackend(),
               graph: this.graph.getGraphSummary(),
               memory: mem.summary,
               records: mem.records,

@@ -20,6 +20,9 @@ import {
   StructuredMemory,
   hasMemoryStoreArtifacts
 } from './sqliteStore.js';
+import { FtsStore, hasFtsStoreArtifacts, type SupersessionCandidateGroup } from './ftsStore.js';
+import { resolveStorageBackend, type StorageBackendKind } from './storageBackend.js';
+import { normalizePathKey } from './retrievalPrimitives.js';
 import { SEED_TAG } from './seeding.js';
 
 export const MEMORY_INDEX_START_MARKER = '<!-- HYPERSABMEMORY:MEMORY_INDEX:START -->';
@@ -364,12 +367,28 @@ export function sanitizeWorkspaceMarkdownSource(workspaceDir: string, sourcePath
 
 export class TemporalMemoryEngine {
   private workspaceDir: string;
-  private store: SqliteStore;
+  private store: SqliteStore | FtsStore;
+  private backend: StorageBackendKind;
 
-  constructor(workspaceDir: string = '.') {
+  constructor(workspaceDir: string = '.', options?: { backend?: StorageBackendKind }) {
     this.workspaceDir = workspaceDir;
     const memoryDir = path.join(workspaceDir, '.hypersabmemory');
-    this.store = new SqliteStore(memoryDir, true);
+    this.backend = resolveStorageBackend(memoryDir, options?.backend);
+    this.store = this.backend === 'fts5' ? new FtsStore(memoryDir, true) : new SqliteStore(memoryDir, true);
+  }
+
+  public getStorageBackend(): StorageBackendKind {
+    return this.backend;
+  }
+
+  public getFtsStore(): FtsStore | undefined {
+    return this.store instanceof FtsStore ? this.store : undefined;
+  }
+
+  public close(): void {
+    if (this.store instanceof FtsStore) {
+      this.store.close();
+    }
   }
 
   /**
@@ -502,6 +521,67 @@ export class TemporalMemoryEngine {
     return this.store.forget(id);
   }
 
+  /** Reversibly archives an active memory (no deletion, no age-based expiry). */
+  public archive(id: string, reason?: string): MemoryRecord | undefined {
+    return this.store.archive(id, reason);
+  }
+
+  /** Restores an archived memory back to active (never resurrects forgotten or superseded). */
+  public unarchive(id: string): MemoryRecord | undefined {
+    return this.store.unarchive(id);
+  }
+
+  /** Returns all reversibly archived records. */
+  public getArchived(): MemoryRecord[] {
+    return this.store.getArchived();
+  }
+
+  /**
+   * Read-only advisory helper listing groups of active records that share an exact
+   * normalized artifact path or exact (category, intent). Never retires anything automatically.
+   */
+  public findSupersessionCandidates(): SupersessionCandidateGroup[] {
+    const active = this.store.getActive();
+    const byArtifact = new Map<string, MemoryRecord[]>();
+    const byIntent = new Map<string, MemoryRecord[]>();
+    for (const rec of active) {
+      if ((rec.tags ?? []).includes(SEED_TAG)) continue;
+      for (const art of rec.artifacts ?? []) {
+        const key = normalizePathKey(art);
+        if (!key) continue;
+        const list = byArtifact.get(key) ?? [];
+        list.push(rec);
+        byArtifact.set(key, list);
+      }
+      if (rec.intent?.trim()) {
+        const key = `${rec.category}\0${rec.intent.trim().toLowerCase()}`;
+        const list = byIntent.get(key) ?? [];
+        list.push(rec);
+        byIntent.set(key, list);
+      }
+    }
+    const groups: SupersessionCandidateGroup[] = [];
+    for (const [key, list] of byArtifact) {
+      if (list.length < 2) continue;
+      groups.push({
+        key,
+        reason: 'shared_artifact',
+        recordIds: list.map((r) => r.id),
+        records: list.map((r) => ({ id: r.id, category: r.category, timestamp: r.timestamp, content: r.content }))
+      });
+    }
+    for (const [key, list] of byIntent) {
+      if (list.length < 2) continue;
+      groups.push({
+        key: key.replace('\0', ' · '),
+        reason: 'shared_category_intent',
+        recordIds: list.map((r) => r.id),
+        records: list.map((r) => ({ id: r.id, category: r.category, timestamp: r.timestamp, content: r.content }))
+      });
+    }
+    return groups;
+  }
+
   /**
    * Searches persistent memory records by query (active facts only).
    */
@@ -516,7 +596,8 @@ export class TemporalMemoryEngine {
    * (primary, `.bak`, `.tmp`, `.pending.json`, `.tombstones.ndjson`, or `.lock`).
    */
   public static hasStoreArtifacts(workspaceDir: string = '.'): boolean {
-    return hasMemoryStoreArtifacts(path.join(workspaceDir, '.hypersabmemory'));
+    const memoryDir = path.join(workspaceDir, '.hypersabmemory');
+    return hasMemoryStoreArtifacts(memoryDir) || hasFtsStoreArtifacts(memoryDir);
   }
 
   /**
@@ -576,12 +657,13 @@ export class TemporalMemoryEngine {
     }));
   }
 
-  /** Total vs active record counts for the dashboard stats strip. */
-  public getCounts(): { recorded: number; active: number } {
-    const all = this.store.getAll();
+  /** Total vs active record counts (plus archived breakdown) for the dashboard stats strip. */
+  public getCounts(): { recorded: number; active: number; archived: number } {
+    const c = this.store.getCounts();
     return {
-      recorded: all.length,
-      active: all.filter(r => (r.status ?? 'active') === 'active').length
+      recorded: c.recorded,
+      active: c.active,
+      archived: c.archived
     };
   }
 
@@ -600,10 +682,10 @@ export class TemporalMemoryEngine {
   public getDashboardSnapshot(limit = 24): {
     summary: string;
     records: Array<{ date: string; tag: string; text: string }>;
-    counts: { recorded: number; active: number };
+    counts: { recorded: number; active: number; archived: number };
   } {
-    const all = this.store.getAll();
-    const active = all.filter(r => (r.status ?? 'active') === 'active');
+    const counts = this.store.getCounts();
+    const active = this.store.getActive();
     return {
       summary: this.formatSummary(active),
       records: active.slice(-50).reverse().slice(0, limit).map(r => ({
@@ -612,8 +694,9 @@ export class TemporalMemoryEngine {
         text: r.content
       })),
       counts: {
-        recorded: all.length,
-        active: active.length
+        recorded: counts.recorded,
+        active: counts.active,
+        archived: counts.archived
       }
     };
   }

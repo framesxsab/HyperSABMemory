@@ -275,7 +275,7 @@ it('keeps failed Part A trials frozen on resume', async () => {
     childHomeIsolated: 'unknown' });
 }, 15000);
 
-it('P0: rejects partial telemetry (missing final usage), preserves partial measurement, and excludes unverified records from cost comparisons', async () => {
+it('P0: rejects partial telemetry (missing final usage), preserves partial measurement, and refuses retry', async () => {
   fault = 'partial usage';
   const run = () => runRealRepoBenchmark(manifest(['full']), dir);
   await expect(run()).rejects.toThrow(/Missing terminal usage/);
@@ -291,10 +291,10 @@ it('P0: rejects partial telemetry (missing final usage), preserves partial measu
   });
   await expect(run()).rejects.toThrow(/Refusing retry/);
   expect(launches).toHaveLength(1);
+});
 
-  // Unverified record returned by a custom runner is rejected by attempt.verify() and retained as unverified.
-  const out2 = mkdtempSync(join(evidence, 'unverified-'));
-  await expect(runRealRepoBenchmark(manifest(['cold', 'full']), out2, {
+it('P0: rejects unverified telemetry returned by a custom runner and persists it as unverified', async () => {
+  await expect(runRealRepoBenchmark(manifest(['cold', 'full']), dir, {
     armRunner: async (req) => {
       writeFileSync(join(req.cwd, 'value.cjs'), 'module.exports = 2');
       return {
@@ -307,14 +307,14 @@ it('P0: rejects partial telemetry (missing final usage), preserves partial measu
       };
     }
   })).rejects.toThrow(/missing final usage/);
-  const out2Journal = JSON.parse(readFileSync(join(out2, 'real-repo-journal', '00002.jsonl'), 'utf8').trim().split('\n').at(-1)!);
-  expect(out2Journal).toMatchObject({ status: 'usage-error', telemetryComplete: false, telemetryStatus: 'unverified', strictAccepted: false });
+  const row = journal(2).at(-1);
+  expect(row).toMatchObject({ status: 'usage-error', telemetryComplete: false, telemetryStatus: 'unverified', strictAccepted: false });
+});
 
-  // An imported unverified record alongside a verified record is retained in records and excluded from bootstrap cost comparisons.
-  const out3 = mkdtempSync(join(evidence, 'unverified-import-'));
+it('P0: excludes imported unverified records from bootstrap cost comparisons without relaunching', async () => {
   const impManifest = manifest(['cold', 'full']);
   const impHash = computeRealRepoManifestHash(impManifest);
-  const impRes = await runRealRepoBenchmark(impManifest, out3, {
+  const impRes = await runRealRepoBenchmark(impManifest, dir, {
     armRunner: async (req) => {
       writeFileSync(join(req.cwd, 'value.cjs'), 'module.exports = 2');
       return { model, tokens: 105, answer: 'done', tools: [], responses: [{ inputTokens: 100, cachedInputTokens: 32, outputTokens: 5, calls: [] }] };
@@ -322,19 +322,19 @@ it('P0: rejects partial telemetry (missing final usage), preserves partial measu
   });
   expect(impRes.bootstrap).toHaveLength(1);
   // Flip the 'full' row in real-repo-results.jsonl to unverified and reload to verify bootstrap exclusion.
-  const resFile = join(out3, 'real-repo-results.jsonl');
+  const resFile = join(dir, 'real-repo-results.jsonl');
   const rows = readFileSync(resFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   expect(rows[0].manifestHash).toBe(impHash);
   rows[1].telemetryComplete = false;
   rows[1].telemetryStatus = 'unverified';
   rows[1].strictAccepted = false;
   writeFileSync(resFile, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
-  const reloaded = await runRealRepoBenchmark(impManifest, out3, {
+  const reloaded = await runRealRepoBenchmark(impManifest, dir, {
     armRunner: async () => { throw Error('Must not relaunch on resume'); }
   });
   expect(reloaded.records).toHaveLength(2);
   expect(reloaded.bootstrap).toHaveLength(0);
-  const summary = JSON.parse(readFileSync(join(out3, 'real-repo-summary.json'), 'utf8'));
+  const summary = JSON.parse(readFileSync(join(dir, 'real-repo-summary.json'), 'utf8'));
   expect(summary.unverifiedTelemetry).toBe(1);
 });
 

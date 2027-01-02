@@ -11,6 +11,15 @@ import { promisify } from 'util';
 import * as fs from 'fs';
 import * as path from 'path';
 import { SqliteStore, MemoryRecord } from './sqliteStore.js';
+import { FtsStore } from './ftsStore.js';
+import { resolveStorageBackend } from './storageBackend.js';
+
+function defaultSeedStore(workspaceDir: string): SqliteStore | FtsStore {
+  const memoryDir = path.join(workspaceDir, '.hypersabmemory');
+  return resolveStorageBackend(memoryDir) === 'fts5'
+    ? new FtsStore(memoryDir, true)
+    : new SqliteStore(memoryDir, true);
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -133,7 +142,7 @@ export async function deriveBootstrapFacts(workspaceDir: string): Promise<SeedRe
 
 export async function seedWorkspace(
   workspaceDir: string,
-  store: SqliteStore = new SqliteStore(path.join(workspaceDir, '.hypersabmemory'))
+  store: SqliteStore | FtsStore = defaultSeedStore(workspaceDir)
 ): Promise<{ seeded: number; total: number }> {
   let seeded = 0;
   for (const fact of await deriveBootstrapFacts(workspaceDir)) {
@@ -147,7 +156,7 @@ export async function seedWorkspace(
 
 export function writeGenesisRecord(
   workspaceDir: string,
-  store: SqliteStore = new SqliteStore(path.join(workspaceDir, '.hypersabmemory'))
+  store: SqliteStore | FtsStore = defaultSeedStore(workspaceDir)
 ): MemoryRecord {
   return store.set({
     id: 'seed_genesis',

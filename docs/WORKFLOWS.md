@@ -1,5 +1,59 @@
 # HyperSABMemory Daily Engineering Workflows
 
+### FTS5 permission recovery (`v1.11.0`)
+
+Existing FTS5 reads and health checks skip schema initialization and journal-mode changes. SQLite can still create or access WAL and SHM sidecars. If permissions block access, stop all clients, preserve the database and sidecars together, and have the owner check the directory, `memories.db`, `memories.db-wal` and `memories.db-shm`. Never delete sidecars to force recovery. After restoring intended access, reopen with `HYPERSABMEMORY_STORAGE=fts5`, run `hypersabmemory doctor` and inspect `hypersabmemory list` before retrying a failed write. For ownership or schema errors, retain all evidence and restore a matching verified backup instead of editing metadata.
+
+## Ranked listing, reversible archival & experimental SQLite FTS5 (`v1.11.0`)
+
+JSON (`memory_store.json`) remains the default backend. Install stable `1.11.0` with `npx hypersabmemory`. Note the `remember` signature difference: CLI accepts `hypersabmemory remember <content> -c <category>`, whereas the JS API accepts `TemporalMemoryEngine.remember(category, content)`.
+
+### Ranked listing and Context Inspector
+
+- `hypersabmemory list --query "retry policy"` preserves literal substring matching in storage order.
+- `hypersabmemory list --query "backoff cap" --rank` (alias `--bm25`) runs shared BM25 + path ranking across active records. Pass `--include-archived` only when inspecting parked notes.
+- `hypersabmemory explain list_ranked "backoff cap" --json` explains ranking precedence, term contributions, delivery status, and the active `storage.backend` without leaking raw content or paths.
+
+### Reversible archival & supersession review (no auto-expiry)
+
+Old valid decisions remain active indefinitely. Park obsolete scratch notes without deleting history:
+
+```sh
+hypersabmemory archive <id> --reason "Completed migration"
+hypersabmemory archive-list
+hypersabmemory unarchive <id>
+hypersabmemory supersession-candidates --json   # read-only grouping by shared artifact or category+intent
+```
+
+Forgotten records stay terminally excluded and cannot be archived, unarchived, or superseded.
+
+### Opt-in SQLite FTS5 migration & rollback (`HYPERSABMEMORY_STORAGE=fts5`)
+
+Stop concurrent writers before migrating. JSON remains untouched if a dry-run, integrity check, or promotion (`EIO`/`ENOSPC`) fails.
+
+```sh
+# 1. Inspect current ownership and sizes
+hypersabmemory storage status --json
+
+# 2. Preview counts and tombstone verification without modifying disk
+hypersabmemory storage migrate --to-fts5 --dry-run --json
+
+# 3. Migrate with verified .pre-fts5.bak backup and PRAGMA integrity_check
+hypersabmemory storage migrate --to-fts5
+
+# 4. Run commands against SQLite FTS5 (default JSON mode fails closed on FTS5 workspaces)
+export HYPERSABMEMORY_STORAGE=fts5      # PowerShell: $env:HYPERSABMEMORY_STORAGE = 'fts5'
+hypersabmemory doctor
+hypersabmemory list --query "retry" --rank
+
+# 5. Revert safely back to default JSON (preserves .pre-json.bak backup)
+hypersabmemory storage migrate --to-json
+```
+
+If an interrupted migration leaves `.hypersabmemory/storage-migration.json` (or `.migrating` staging files), all reads and writes fail closed with `STORAGE_MIGRATION_IN_PROGRESS`; re-run the same `storage migrate --to-fts5` or `--to-json` command to finish recovery idempotently. If `storage status` reports `marker_corrupt` (including a `storage-backend.json` missing `ownershipId` or `generation`, or containing invalid values) or DB identity mismatch (`meta.ownership_id` / `meta.ownership_generation`), preserve every file and restore the matching backup — HyperSABMemory will never adopt an unverified database or regenerate replacement ownership metadata automatically. Only a genuinely unmarked legacy SQLite DB (no marker, no JSON, and zero `ownership_id`/`ownership_generation`/`backend_retired` rows in `meta`) qualifies for legacy reads or explicit `storage migrate --to-json`. If `storage status` reports `conflict_fts5_missing_db` (marker says `fts5` while `memories.db` is missing), restore the matching `memories.db` backup — `--to-fts5` will never rebuild from obsolete JSON. If `storage status` reports `conflict_json_with_fts5_artifacts` (marker says `json` while a restored or obsolete `memories.db`/`-wal`/`-shm` is present), inspect ownership and move the obsolete DB outside `.hypersabmemory/` — `--to-json` will never overwrite newer JSON. If an open SQLite handle blocks `memories.db` removal during `--to-json` (for example on Windows), the DB is already retired (`meta.backend_retired`), migration enters `cleanup_pending`, and active handles fail closed with `STORAGE_MIGRATION_IN_PROGRESS` (or `STORAGE_BACKEND_STALE` once the migration marker clears on POSIX ghost inodes) until handles close and you re-run `storage migrate --to-json` (which verifies `backend_retired` matches before unlinking). If an existing CLI, MCP, or Dashboard process was opened before migration, restart it so it binds the new `generation` / `ownershipId`. Repeated migrations against an already-verified authoritative workspace are safe no-ops (`alreadyMigrated: true`).
+
+**Backup retention and safe cleanup:** Migration preserves verified backups (`memory_store.json.pre-fts5.bak`, `memory_store.json.tombstones.ndjson.pre-fts5.bak`, and `memories.db.pre-json.bak`), keeping an extra ~`1×` copy of the store on disk (significant on `50k–100k` corpora). Never delete migration backups until you have confirmed `storage status`, `doctor`, record counts, and retrieval/recovery checks succeed with zero errors after restarting long-lived clients.
+
 ## Cooperative file claims (v1.10.0)
 
 Use the full MCP profile. File claims coordinate participating clients only. Task leases use the separate `hypersabmemory_task_claim` tool.
@@ -78,12 +132,10 @@ When your agent client has HyperSABMemory MCP wired (Antigravity, Codex CLI, Cur
 3. **Checkpoint + release / complete atomically**: `hypersabmemory_task_checkpoint({ taskId, agentId, expectedRevision, leaseGeneration, release: true | state: "reported_complete", evidencePaths, checks, ... })`.
 
 Setup for supported clients (non-destructive, workspace-local):
-- **Published `v1.5.0` IDE / MCP clients**: `npx hypersabmemory setup --mcp-only` (or `npx hypersabmemory connect` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
-- **Published `v1.5.0` Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
-- **Testing this local development candidate (do NOT use `npx hypersabmemory`, which pulls published `v1.5.0`)**:
-  - **Codex CLI**: `codex mcp add hypersabmemory-dev -- node C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js mcp`
-  - **IDE / MCP config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: point `"command": "node"` and `"args": ["C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js", "mcp"]` (or run `node C:/Users/singa/Desktop/hypermemory-frictionless-intelligence/dist/cli/index.js setup --mcp-only` after `npm run build`).
-- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`), or point the MCP entry to the local `dist/cli/index.js mcp` path when testing this candidate.
+- **IDE / MCP clients (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`)**: `npx hypersabmemory setup --mcp-only` (add `--all` or `--targets cursor,vscode,claude` for multiple editors) or `npx hypersabmemory connect`.
+- **Codex CLI**: `codex mcp add hypersabmemory -- npx -y hypersabmemory mcp` (in addition to `AGENTS.md`).
+- **Source checkout development build**: after `npm ci && npm run build`, point `"command": "node"` and `"args": ["<repo-root>/dist/cli/index.js", "mcp"]` (or run `node dist/cli/index.js setup --mcp-only` from the target workspace).
+- **Antigravity**: `.agents/skills/hypersabmemory/SKILL.md` + MCP tools via `npx hypersabmemory setup` (or `--mcp-only`).
 
 ---
 
@@ -216,7 +268,7 @@ Allowed fields: `task`, `agent`, `revision`, `state`, `summary`, `next`, `decisi
 > - Independent `start` / `resume` sessions without `--agent` or `HYPERSABMEMORY_AGENT` receive unique session-scoped IDs (`cli:<user>:<hex>`) so concurrent terminals never collide; `checkpoint` and `release` fail closed (`AGENT_ID_REQUIRED`) unless `--agent` or `HYPERSABMEMORY_AGENT` matches the lease owner.
 > - Appending `--source` or `--evidence` preserves existing pins while re-hashing any explicitly re-passed path; stale existing pins are never silently re-hashed (`STALE_REF_REFRESH_BLOCKED`).
 > - **Single-mutation lifecycle & durability boundary**: `task start` (claimed), `task release`, and `task checkpoint --input <file>` with `"release": true` now execute inside a single `TaskLedger` mutation (`createAndClaim` / `checkpointAndRelease`) under the SQLite writer lock (`BEGIN IMMEDIATE`), including concurrent duplicate-goal rejection. Because JSON file replacement and SQLite commit do not form a distributed transaction, a post-replacement coordinator failure returns `TASK_COMMIT_UNCERTAIN` with the task ID and revision — re-read with `task show` before retrying.
-> - **Opt-in adaptive context & experience lifecycle**: Default v1.5.0 context restoration is unchanged. Adaptive ranking (`adaptive: true` on `hypersabmemory_task_context`, or `adaptiveContext: true` on `restoreTaskContext`) and engineering experience (`includeExperience: true`, requiring `adaptive: true`) are independently opt-in and never automatically scan, capture, promote, or execute commands. Experience files (`.hypersabmemory/experience/<taskId>.json`, `<= 4 KiB`, schema v2 closed vocabulary + `sourceFingerprints`) are strictly workspace-contained and re-verified on every read; **older writers replacing `evidenceRefs` without the experience path unlink the report while leaving the file on disk**, and **forgetting a promoted memory removes its active projection without physically erasing the original evidence file on disk**.
+> - **Opt-in adaptive context & experience lifecycle**: Default context restoration (unchanged since the `v1.5.0` contract) stays on by default. Adaptive ranking (`adaptive: true` on `hypersabmemory_task_context`, or `adaptiveContext: true` on `restoreTaskContext`) and engineering experience (`includeExperience: true`, requiring `adaptive: true`) are independently opt-in and never automatically scan, capture, promote, or execute commands. Experience files (`.hypersabmemory/experience/<taskId>.json`, `<= 4 KiB`, schema v2 closed vocabulary + `sourceFingerprints`) are strictly workspace-contained and re-verified on every read; **older writers replacing `evidenceRefs` without the experience path unlink the report while leaving the file on disk**, and **forgetting a promoted memory removes its active projection without physically erasing the original evidence file on disk**.
 > - Recorded checks and `--remember-decisions` (`agent-reported` + `agent:<id>` tags, blocked by `STALE_SOURCES_FOR_PROMOTION` when pinned sources drifted) are always labeled as **agent-reported** (`reported_unverified` / `historical_unverified`), never as independently verified engineering facts merely because source hashes are current.
 
 ---

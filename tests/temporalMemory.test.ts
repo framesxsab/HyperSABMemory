@@ -470,7 +470,7 @@ describe('TemporalMemoryEngine — forgotten and superseded memory safety in Mem
 
     // Step 7: Fresh TemporalMemoryEngine cannot surface forgotten or superseded content via any current-memory API.
     const freshEngine = new TemporalMemoryEngine(workspace);
-    expect(freshEngine.getCounts()).toEqual({ recorded: 4, active: 2 });
+    expect(freshEngine.getCounts()).toEqual({ recorded: 4, active: 2, archived: 0 });
     expect(freshEngine.getActive().map((r) => r.id).sort()).toEqual([keepRecord.id, successorRecord.id].sort());
     expect(freshEngine.query(forgetCanary)).toEqual([]);
     expect(freshEngine.query(supersededOldTail)).toEqual([]);
